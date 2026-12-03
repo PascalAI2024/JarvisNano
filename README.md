@@ -73,7 +73,7 @@
 
 JarvisNano turns the **Waveshare ESP32-S3-Touch-AMOLED-1.75C** into a standalone, always-ready desk companion. No phone or hub is required for voice, local tools, or UI — and an optional paired ZeroChat phone or Wi-Fi desktop browser can extend it on demand.
 
-**Status:** Active release candidate (`esp32s3_touch_amoled_1_75c` on ESP-IDF 5.5.4). Host test suites (`./scripts/host-tests.sh`, 25 suites) are the offline gate; hardware acceptance items such as signed OTA, TLS/authenticated transport, and attended NVS encryption remain open release gates tracked in [`PLAN.md`](PLAN.md) and [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md). Four enclosure concepts (`Monolith`, `Cube`, `Egg`, `Radio`) live in [`hardware/enclosure/`](hardware/enclosure/README.md); live captures run on the bare 1.75C board.
+**Status:** Active release candidate (`esp32s3_touch_amoled_1_75c` on ESP-IDF 5.5.4). Host test suites (`./scripts/host-tests.sh`, 25 suites) are the offline gate; hardware acceptance items such as signed OTA, TLS/authenticated transport, and attended NVS encryption remain open release gates tracked in [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md). Four enclosure concepts (`Monolith`, `Cube`, `Egg`, `Radio`) live in [`hardware/enclosure/`](hardware/enclosure/README.md); live captures run on the bare 1.75C board.
 
 | Pillar | Capabilities |
 |---|---|

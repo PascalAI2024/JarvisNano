@@ -1,6 +1,6 @@
 # JarvisNano Roadmap
 
-Last reconciled: **2026-11-23**. This is the product milestone arc; granular tasks and physical acceptance records live in [`../PLAN.md`](../PLAN.md) and [`../CURRENT_WORK.md`](../CURRENT_WORK.md).
+Last reconciled: **2026-11-23**. This is the product milestone arc.
 
 ---
 

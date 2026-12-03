@@ -11,7 +11,7 @@ removed. PWR-button state is read from AXP2101 PKEY status latches over I2C. Sou
 [waveshareteam/ESP32-S3-Touch-AMOLED-1.75C](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C)
 BSP header + examples (see `docs/reference/`).
 
-Live debug handoff: [`../../../docs/NEXT_SESSION.md`](../../../docs/NEXT_SESSION.md).
+Live debugging: see [`docs/LIVE_DEVICE_DEBUG.md`](../../../docs/LIVE_DEVICE_DEBUG.md).
 
 ## Hardware
 

@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Contributor guide: build, test and layout notes for working in this repository.
 
 ## What this is
 
@@ -123,8 +123,7 @@ Live API fields, NVS three-file registration, IMU interrupt routing). After a
 research pass, add or update a page using `docs/reference/_TEMPLATE.md` with
 `file:line` or URL citations; mark unverified links `(not fetch-verified)`.
 
-`PLAN.md` is the actionable roadmap with acceptance gates; `docs/NEXT_SESSION.md`
-is the handoff. `DOCUMENTATION_MAP.md` gives source-of-truth order when files
+`DOCUMENTATION_MAP.md` gives source-of-truth order when files
 disagree (compiled source first). Screenshots and logs that prove a claim go in
 `docs/evidence/` after redaction. A framebuffer mirror does not prove the panel
 lit; a WAV tap does not prove the speaker was audible.

@@ -10,7 +10,7 @@ When two files disagree, trust them in this order:
 
 1. Compiled source in `main/`, `components/jr_*`, and `boards/waveshare/esp32s3_touch_amoled_1_75c/`.
 2. [`README.md`](README.md) and the canonical live documents below.
-3. [`PLAN.md`](PLAN.md) and [`CURRENT_WORK.md`](CURRENT_WORK.md) for active work, acceptance status, and explicit blockers.
+3. [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) for release gates and acceptance status.
 4. `docs/reference/` for dated subsystem probes, benchmarks, and implementation gotchas.
 5. `docs/ARCHIVE/` for superseded plans and historical decisions.
 
@@ -35,7 +35,7 @@ When two files disagree, trust them in this order:
 - [`docs/GLASS_DESIGN.md`](docs/GLASS_DESIGN.md) — Glass-2 spatial ring, 8 watch dials, and surface design.
 - [`docs/INPUT_MAP.md`](docs/INPUT_MAP.md) — physical input grammar, feedback classes, and coverage invariant.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — product arc and release milestones.
-- [`PLAN.md`](PLAN.md) & [`CURRENT_WORK.md`](CURRENT_WORK.md) — actionable tracker and physical acceptance log.
+- [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) — release gates and acceptance status.
 
 ### System & internals
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — single-owner runtime architecture.

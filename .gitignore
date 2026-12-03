@@ -49,3 +49,9 @@ credentials*
 
 # mascot-eng local image-gen venv
 .venv-mascot/
+
+# live work notes (kept privately)
+/CURRENT_WORK.md
+/PLAN.md
+/BUGLOG.md
+/docs/NEXT_SESSION.md

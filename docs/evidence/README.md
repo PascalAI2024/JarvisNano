@@ -16,7 +16,7 @@ the display gap went unnoticed.
 
 ## Redaction — required before committing
 
-Device-specific identifiers are banned from this repo (see `CLAUDE.md`). Strip
+Device-specific identifiers are banned from this repo (see `AGENTS.md`). Strip
 them from every capture: IPv4/IPv6 addresses, MAC addresses, SSIDs, bearer
 tokens, API keys. Run `./scripts/check-secrets.sh` before committing.
 

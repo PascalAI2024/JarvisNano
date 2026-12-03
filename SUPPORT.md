@@ -10,7 +10,7 @@ board, source revision, failing surface, and evidence boundary.
 - Follow [`docs/BUILD.md`](docs/BUILD.md) for the primary 1.75C build and flash.
 - Use [`docs/LIVE_DEVICE_DEBUG.md`](docs/LIVE_DEVICE_DEBUG.md) for bounded logs,
   counters, audio taps, and display mirrors.
-- Check [`PLAN.md`](PLAN.md) for known blockers before opening a duplicate.
+- Search the existing issues for known blockers before opening a duplicate.
 - Read [`docs/HARDWARE.md`](docs/HARDWARE.md) before applying board-family pin,
   power, battery, or speaker advice. The 1.75C and original 1.75 differ.
 - Camera and Android reports belong to compatibility/future tracks; identify

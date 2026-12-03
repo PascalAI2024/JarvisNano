@@ -73,7 +73,7 @@ deciding what the device does today.
 That is the implemented product loop: voice, interruption, tools, round-screen
 interaction, physical privacy, and observable recovery—without a phone brain or
 a hidden second control grammar. Final PWR/BOOT hand proof remains an explicit
-release item in [`../PLAN.md`](../PLAN.md).
+release item.
 
 ## From simulation to silicon — current truth
 
