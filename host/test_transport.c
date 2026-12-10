@@ -53,11 +53,43 @@ static void test_setup_model_pinned(void)
     cJSON *model = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "setup"), "model");
     TEST_ASSERT_TRUE(cJSON_IsString(model));
     TEST_ASSERT_EQUAL_STRING(JR_GEMINI_MODEL_PRIMARY, model->valuestring);
-    TEST_ASSERT_EQUAL_STRING("models/gemini-3.8-live", model->valuestring);
-    /* gemini-3.8-live: thinkingConfig must be omitted. */
+    TEST_ASSERT_EQUAL_STRING("models/gemini-4-live", model->valuestring);
+    /* gemini-4-live: thinkingConfig must be omitted (fast mode). */
     cJSON *gc = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "setup"), "generationConfig");
     TEST_ASSERT_NULL(cJSON_GetObjectItem(gc, "thinkingConfig"));
     cJSON_Delete(root);
+    free(j);
+}
+
+/* The fallback is the previous Live model; pinned so a change is deliberate. */
+static void test_model_fallback_pinned(void)
+{
+    TEST_ASSERT_EQUAL_STRING("models/gemini-3.8-live", JR_GEMINI_MODEL_FALLBACK);
+}
+
+/* gemini-4-live and gemini-3.8-live take no thinkingConfig even when the caller
+ * sets thinking_level: LOW and above select 4 Live's deeper mode, and 3.8 Live
+ * rejects the field. A model that predates them keeps the nested "low" default. */
+static void test_setup_thinking_config_by_model(void)
+{
+    static const char *const fast[] = { "models/gemini-4-live", "models/gemini-3.8-live" };
+    for (size_t i = 0; i < sizeof fast / sizeof fast[0]; i++) {
+        jr_gemini_config_t cfg = manual_cfg();
+        cfg.model = fast[i];
+        cfg.thinking_level = "low";
+        char *j = jr_gemini_build_setup(&cfg);
+        TEST_ASSERT_NOT_NULL(j);
+        TEST_ASSERT_NULL(strstr(j, "thinkingConfig"));
+        TEST_ASSERT_NULL(strstr(j, "thinkingLevel"));
+        TEST_ASSERT_NULL(strstr(j, "thinkingBudget"));
+        free(j);
+    }
+
+    jr_gemini_config_t legacy = manual_cfg();
+    legacy.model = "models/gemini-3.1-flash-live-preview";
+    char *j = jr_gemini_build_setup(&legacy);
+    TEST_ASSERT_NOT_NULL(j);
+    TEST_ASSERT_NOT_NULL(strstr(j, "\"thinkingConfig\":{\"thinkingLevel\":\"low\"}"));
     free(j);
 }
 
@@ -1079,6 +1111,8 @@ void transport_tests_run(void)
 {
     /* builders */
     RUN_TEST(test_setup_model_pinned);
+    RUN_TEST(test_model_fallback_pinned);
+    RUN_TEST(test_setup_thinking_config_by_model);
     RUN_TEST(test_setup_thinkingLevel_nested_not_flat);
     RUN_TEST(test_setup_manual_ptt_config);
     RUN_TEST(test_setup_auto_vad_config);

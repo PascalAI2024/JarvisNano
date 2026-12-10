@@ -143,6 +143,17 @@ size_t jr_gemini_declared_fn_count(const jr_gemini_config_t *cfg)
     return n;
 }
 
+/* Models whose setup must carry NO thinkingConfig. gemini-3.8-live rejects it.
+ * gemini-4-live runs fast when thinkingLevel is absent (or MINIMAL); LOW and
+ * above select its deeper mode, which needs NON_BLOCKING function declarations
+ * this firmware does not make. Omitting the field keeps the voice loop in fast
+ * mode whatever cfg->thinking_level holds. */
+static bool model_omits_thinking_config(const char *model)
+{
+    return strcmp(model, "models/gemini-4-live") == 0 ||
+           strcmp(model, "models/gemini-3.8-live") == 0;
+}
+
 char *jr_gemini_build_setup(const jr_gemini_config_t *cfg)
 {
     cJSON *root = cJSON_CreateObject();
@@ -157,8 +168,7 @@ char *jr_gemini_build_setup(const jr_gemini_config_t *cfg)
     cJSON *gc = cJSON_AddObjectToObject(setup, "generationConfig");
     cJSON *rm = cJSON_AddArrayToObject(gc, "responseModalities");
     cJSON_AddItemToArray(rm, cJSON_CreateString("AUDIO"));
-    /* gemini-3.8-live rejects thinkingConfig; it must be omitted. */
-    if (strcmp(model, "models/gemini-3.8-live") != 0) {
+    if (!model_omits_thinking_config(model)) {
         cJSON *tcfg = cJSON_AddObjectToObject(gc, "thinkingConfig");
         cJSON_AddStringToObject(tcfg, "thinkingLevel",
                                 (cfg && cfg->thinking_level) ? cfg->thinking_level : "low");

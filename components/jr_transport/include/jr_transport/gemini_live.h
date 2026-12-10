@@ -41,11 +41,13 @@ extern "C" {
 /* ======================================================================== *
  *  Model pin (docs/reference/gemini-live-api-v5.md §2, ADR 2026-07-07)      *
  * ======================================================================== */
-/* Primary: Gemini 3.8 Live (GA), which replaces gemini-3.1-flash-live-preview.
- * Its setup must omit thinkingConfig (see jr_gemini_build_setup). */
-#define JR_GEMINI_MODEL_PRIMARY  "models/gemini-3.8-live"
-/* Fallback: successor to the confirmed-dead -09-2025 string. */
-#define JR_GEMINI_MODEL_FALLBACK "models/gemini-2.5-flash-native-audio-preview-12-2025"
+/* Primary: Gemini 4 Live. It stays in fast mode only while thinkingLevel is
+ * absent (or MINIMAL), so its setup omits thinkingConfig (see
+ * jr_gemini_build_setup). */
+#define JR_GEMINI_MODEL_PRIMARY  "models/gemini-4-live"
+/* Fallback: Gemini 3.8 Live, the previous primary. Its setup omits
+ * thinkingConfig as well. */
+#define JR_GEMINI_MODEL_FALLBACK "models/gemini-3.8-live"
 
 /* Uplink is 16 kHz PCM16 mono; the model's downlink is a fixed 24 kHz. */
 #define JR_GEMINI_TX_RATE 16000u
@@ -188,7 +190,9 @@ typedef struct {
                                      * to ws.connect(). NULL => "" for host tests*/
     const char *model;              /* NULL => JR_GEMINI_MODEL_PRIMARY        */
     const char *system_instruction; /* NULL => omit systemInstruction         */
-    const char *thinking_level;     /* NULL => "low"; e.g. "minimal"/"low"    */
+    const char *thinking_level;     /* NULL => "low"; e.g. "minimal"/"low".
+                                     * Ignored (no thinkingConfig is sent) for
+                                     * gemini-4-live and gemini-3.8-live.        */
     const char *voice_name;         /* prebuilt voice (e.g. "Charon"); NULL => omit
                                      * speechConfig.voiceConfig, model default   */
     const char *language_code;      /* BCP-47 output-language anchor (e.g."en-US");

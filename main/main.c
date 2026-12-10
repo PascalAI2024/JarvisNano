@@ -6939,7 +6939,8 @@ void app_main(void)
      * spoken style + stay-silent-on-ambient rule so it doesn't answer itself. */
     compose_system_instruction();
     s_app.cfg.system_instruction = s_sys_instr;
-    s_app.cfg.thinking_level = "low";
+    /* thinking_level stays unset: gemini-4-live is fast with no thinkingConfig,
+     * and "low" would select its deeper mode (the builder omits it anyway). */
     /* Voice IS honored on native audio; language is NOT (see above). Do not set
      * language_code/proactive_audio: unsupported on this model, and the firmware
      * post-speech refractory is the real phantom-turn defense. */
