@@ -15,6 +15,8 @@ calls, and bounded session state. `main/main.c` supplies policy and
 
 **2026-11-27:** the primary model is now `models/gemini-3.8-live` (setup omits `thinkingConfig` for it); the fallback is unchanged.
 
+**2026-12-09:** the primary model is now `models/gemini-4-live` and the fallback pin is `models/gemini-3.8-live`. Setup omits `thinkingConfig` for both. 4 Live stays in fast mode only while `thinkingLevel` is absent (or MINIMAL); LOW and above select a deeper mode that needs non-blocking function declarations, and `thinking_budget` and XHIGH are rejected.
+
 Model availability is provider-controlled. Recheck the official catalog before
 a release rather than treating this dated research pass as an availability
 guarantee.
