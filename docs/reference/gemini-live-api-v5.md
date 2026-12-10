@@ -15,7 +15,7 @@ calls, and bounded session state. `main/main.c` supplies policy and
 
 **2026-11-27:** the primary model is now `models/gemini-3.8-live` (setup omits `thinkingConfig` for it); the fallback is unchanged.
 
-**2026-12-09:** the primary model is now `models/gemini-4-live` and the fallback pin is `models/gemini-3.8-live`. Setup omits `thinkingConfig` for both. 4 Live stays in fast mode only while `thinkingLevel` is absent (or MINIMAL); LOW and above select a deeper mode that needs non-blocking function declarations, and `thinking_budget` and XHIGH are rejected.
+**2026-12-09:** the primary model is now `models/gemini-4-live` and the fallback pin is `models/gemini-3.8-live`. Setup omits `thinkingConfig` for both. Google's [Live API thinking page](https://ai.google.dev/gemini-api/docs/live-api/thinking), fetched the same day, says 4 Live runs in its fast mode when `thinking_level` is omitted or MINIMAL. LOW, MEDIUM and HIGH select background reasoning, which requires `NON_BLOCKING` function declarations; `thinking_budget` and XHIGH are not supported. This firmware declares no `behavior`, so setup leaves the level out. Measured the same day over three tool-turn runs per setting, `low` made the model speak before it called the tool, and the median time from end of speech to the first audio after the tool was 3125 ms, against 766 ms with the level omitted.
 
 Model availability is provider-controlled. Recheck the official catalog before
 a release rather than treating this dated research pass as an availability
