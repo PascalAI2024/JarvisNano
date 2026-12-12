@@ -509,74 +509,88 @@ def command_status(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
-def wait_gemini_state(dev: Device, wanted: set[str], deadline: float) -> tuple[bool, Any]:
-    last: Any = None
-    while time.time() < deadline:
-        code, _, body = dev.get("/api/gemini/live")
-        last = body
-        if code == 200:
-            state = str(status_value(body, "phase", "state", "status") or "").upper()
-            if state in wanted:
-                return True, body
-        time.sleep(0.5)
-    return False, last
+def gemini_status(dev: Device) -> dict[str, Any] | None:
+    code, _, body = dev.get("/api/gemini/live")
+    if status_value(body, "privacy_paused") is True:
+        print_check("FAIL", "Voice privacy is on",
+                    "Hold the centre of the glass for one second to resume, then retry.")
+        return None
+    if code != 200 or not isinstance(body, dict) or body.get("ok") is False:
+        print_check("FAIL", f"Gemini live status unavailable (http={code})")
+        return None
+    if body.get("privacy_paused") is not False or not status_value(body, "phase", "state", "status"):
+        print_check("FAIL", "Cannot verify voice phase and privacy")
+        return None
+    if body.get("voice_task_running") is False:
+        print_check("FAIL", "Voice task is not running")
+        return None
+    return body
+
+
+def wait_gemini(dev: Device, body: dict[str, Any] | None, timeout: float,
+                after: int | None = None) -> dict[str, Any] | None:
+    """Wait for a free session, or for new audio after the text was queued."""
+    deadline = time.monotonic() + timeout
+    while body is not None:
+        if after is not None:
+            chunks = body.get("audio_chunks")
+            if type(chunks) is not int or chunks < after:
+                print_check("FAIL", "Gemini audio counter unavailable or reset")
+                return None
+            if chunks > after:
+                print_check("OK", "Fresh Gemini audio", f"new_chunks={chunks - after}")
+                return body
+        elif (str(status_value(body, "phase", "state", "status")).upper() == "LISTENING"
+              and body.get("ws_connected") is not False and body.get("voice_task_alive") is not False
+              and not any(body.get(k) for k in ("activity_open", "playback_pending", "terminal_pending"))):
+            return body
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print_check("FAIL", "No fresh Gemini audio" if after is not None
+                        else "Gemini did not return to listening before timeout")
+            return None
+        time.sleep(min(0.5, remaining))
+        body = gemini_status(dev)
+    return None
 
 
 def command_gemini_cycle(args: argparse.Namespace) -> int:
     dev = Device(args.host, args.timeout)
     failures = 0
-
-    initial_code, _, initial = dev.get("/api/gemini/live")
-    initially_paused = bool(initial.get("privacy_paused")) \
-        if initial_code == 200 and isinstance(initial, dict) else True
-
-    print_check("RUN", "Gemini start")
-    code, _, body = dev.post("/api/voice/control?armed=1", {})
-    print_check("OK" if 200 <= code < 300 else "FAIL",
-                f"POST /api/voice/control?armed=1 http={code}", short_json(body))
-    if not (200 <= code < 300):
+    body = gemini_status(dev)
+    if body is None:
         return 1
 
-    ok, body = wait_gemini_state(dev, {"LISTENING", "SPEAKING", "THINKING"}, time.time() + args.start_timeout)
-    print_check("OK" if ok else "FAIL", "Gemini active state", short_json(body))
-    failures += 0 if ok else 1
+    # Reuse a live session. Disarming sets the owner's physical privacy latch,
+    # which a remote resume cannot undo. Never send armed=0 as cleanup.
+    phase = str(status_value(body, "phase", "state", "status")).upper()
+    if phase in {"IDLE", "STOPPED", "BACKOFF", "FATAL"}:
+        code, _, reply = dev.post("/api/voice/control?armed=1", {})
+        if not 200 <= code < 300 or status_value(reply, "ok") is False:
+            print_check("FAIL", f"Gemini resume rejected (http={code})")
+            return 1
+        body = gemini_status(dev)
+
+    body = wait_gemini(dev, body, args.start_timeout)
+    if body is None:
+        return 1
+    print_check("OK", "Gemini listening")
 
     if args.text:
-        print_check("RUN", "Gemini text turn", args.text)
+        before = body.get("audio_chunks")
+        if type(before) is not int or before < 0:
+            print_check("FAIL", "Cannot establish Gemini audio baseline")
+            return 1
         query = urllib.parse.urlencode({"text": args.text})
-        code, _, body = dev.post(f"/api/debug/say?{query}", {})
-        print_check("OK" if 200 <= code < 300 else "FAIL",
-                    f"POST /api/debug/say http={code}", short_json(body))
-        failures += 0 if 200 <= code < 300 else 1
-        time.sleep(args.turn_wait)
-
-    code, _, body = dev.get("/api/gemini/live")
-    print_check("OK" if code == 200 else "FAIL", f"Gemini status http={code}", short_json(body))
-    if isinstance(body, dict):
-        parts = int(body.get("audio_chunks") or 0)
-        if args.text and parts <= 0:
-            print_check("WARN", "No audio parts observed after text turn", f"audio_parts={parts}")
-
-    print_check("RUN", "Gemini stop")
-    code, _, body = dev.post("/api/voice/control?armed=0", {})
-    print_check("OK" if 200 <= code < 300 else "FAIL",
-                f"POST /api/voice/control?armed=0 http={code}", short_json(body))
-    failures += 0 if 200 <= code < 300 else 1
-
-    ok, body = wait_gemini_state(dev, {"IDLE", "STOPPED"}, time.time() + args.stop_timeout)
-    print_check("OK" if ok else "FAIL", "Gemini idle after stop", short_json(body))
-    failures += 0 if ok else 1
-
-    if not initially_paused:
-        print_check("RUN", "restore always-ready voice")
-        code, _, body = dev.post("/api/voice/control?armed=1", {})
-        restored, body = wait_gemini_state(
-            dev, {"LISTENING", "SPEAKING", "THINKING"},
-            time.time() + args.start_timeout,
-        ) if 200 <= code < 300 else (False, body)
-        print_check("OK" if restored else "FAIL", "always-ready voice restored",
-                    short_json(body))
-        failures += 0 if restored else 1
+        code, _, reply = dev.post(f"/api/debug/say?{query}", {})
+        if not 200 <= code < 300 or status_value(reply, "ok") is False:
+            print_check("FAIL", f"Gemini text rejected (http={code})")
+            return 1
+        print_check("OK", "Gemini text queued")
+        body = wait_gemini(dev, gemini_status(dev), args.turn_wait, after=before)
+        if body is None or wait_gemini(dev, body, args.stop_timeout) is None:
+            return 1
+        print_check("OK", "Gemini back to listening")
 
     snapshot = collect_snapshot(dev, args.tail)
     logs = str(snapshot.get("logs", {}).get("text", ""))
@@ -1290,12 +1304,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--lines", type=int, default=120, help="lines to print")
     p_logs.set_defaults(func=command_logs)
 
-    p_cycle = sub.add_parser("gemini-cycle", help="start Gemini, optional text turn, stop, classify logs")
+    p_cycle = sub.add_parser("gemini-cycle", help="verify listening, optional text reply, classify logs")
     add_common(p_cycle)
     p_cycle.add_argument("--text", default="Say one short sentence.", help="text turn to send; empty disables")
-    p_cycle.add_argument("--turn-wait", type=float, default=6.0, help="seconds to wait after text turn")
-    p_cycle.add_argument("--start-timeout", type=float, default=12.0, help="seconds to wait for active state")
-    p_cycle.add_argument("--stop-timeout", type=float, default=12.0, help="seconds to wait for idle state")
+    p_cycle.add_argument("--turn-wait", type=float, default=6.0, help="seconds to wait for fresh reply audio")
+    p_cycle.add_argument("--start-timeout", type=float, default=12.0, help="seconds to wait for listening")
+    p_cycle.add_argument("--stop-timeout", type=float, default=12.0, help="seconds for reply to finish playing")
     p_cycle.add_argument("--report", action="store_true", help="write a report after the cycle")
     p_cycle.set_defaults(func=command_gemini_cycle)
 

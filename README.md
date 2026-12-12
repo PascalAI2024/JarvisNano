@@ -26,7 +26,7 @@
 
 The [Command Deck simulator](https://pascalai2024.github.io/JarvisNano/deck/) uses sample data and runs locally after a roughly 30 MB download. No board, account or API key required.
 
-- Choose **Reef → Open Aquarium**. Tap anywhere in the water to drop food.
+- Choose **Reef → Open Aquarium**. Tap the water to feed the fish and spark a plankton bloom. [Meet all eight species](docs/INPUT_MAP.md#nano-reef).
 - Choose **Codex → Cards → Choice → Send to panel**. Pick **TESTS** on the simulated display and look for the reply under **Physical response**.
 
 [Build a portable demo](docs/SHOWCASE.md#share-a-portable-copy) or [run the Deck offline](docs/CODEX.md#try-the-command-deck-offline).

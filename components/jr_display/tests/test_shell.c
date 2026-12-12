@@ -6607,6 +6607,110 @@ static void test_actual_presenter_runs_quiet_not_repeat(void)
           "actual task721 passes: one startup pattern refresh, one visible one-shot, zero periodic refresh");
 }
 
+/* Drive the real task without a single intervening render tick. In particular,
+ * there is no PARK_VOICE hint when the quiet one-shot is first interrupted. */
+static void wave_task_step(void)
+{
+    static uint8_t speaking[32];
+    s_fake_us += 100000;
+    switch (++s_quiet_task_passes) {
+    case 1:
+        break;
+    case 2:
+        CHECK(s_display.quiet_active && !s_parked, "start at a stopped quiet Home");
+        jr_display_set_hud_env(80, false, false, 0, 0);
+        s_display.requested_word = (uint32_t)JR_FACE_LINKING << JR_DISPLAY_CMD_FACE_SHIFT;
+        break;
+    case 3: {
+        CHECK(!s_display.quiet_active && s_parked && !s_stub_anim_visible &&
+              s_stub_refreshes > 1U && s_display.applied_face == JR_FACE_LINKING,
+              "first linking request wakes quiet Home without waiting for a render");
+        s_display.requested_word = (uint32_t)JR_FACE_LISTENING << JR_DISPLAY_CMD_FACE_SHIFT;
+        jr_display_surface_t card = {.kind = JR_DISPLAY_SURFACE_EXPRESSION, .title = "iris.wink"};
+        CHECK(jr_display_surface_present(&card) == ESP_OK, "present expression during voice");
+        break;
+    }
+    case 4:
+        CHECK(s_display.applied_face == JR_FACE_LISTENING &&
+              g_stub_render_fps == JR_DISPLAY_RENDER_FPS && jr_display_render_fps() == 6U &&
+              presenter_wait_ms(&s_display) == 42U,
+              "expression temporarily boosts presenter and engine while preserving the ladder");
+        jr_display_set_render_fps(12U);
+        CHECK(g_stub_render_fps == JR_DISPLAY_RENDER_FPS, "power change does not cut the boost short");
+        s_display.requested_word = (uint32_t)JR_FACE_THINKING << JR_DISPLAY_CMD_FACE_SHIFT;
+        break;
+    case 5:
+        CHECK(s_display.applied_face == JR_FACE_THINKING, "thinking follows voice under the reaction");
+        s_display.requested_word = ((uint32_t)JR_FACE_SPEAKING << JR_DISPLAY_CMD_FACE_SHIFT) | 210U;
+        jr_display_surface_dismiss();
+        break;
+    case 6:
+        CHECK(g_stub_render_fps == 12U && presenter_wait_ms(&s_display) == 84U,
+              "dismissal restores the latest ladder rate");
+        CHECK(s_display.applied_face == JR_FACE_SPEAKING && s_display.loaded_face == JR_FACE_RESTING &&
+              s_display.bound == &s_display.clips[JR_FACE_RESTING] && s_stub_segments == 1U &&
+              !s_display.asset_load_failures && !s_stub_anim_visible,
+              "no hidden cold read, fallback, rebind or segment programming in any voice state");
+        s_display.clips[JR_FACE_SPEAKING] =
+            (jr_display_clip_t){speaking, sizeof speaking, 8U, 7U, false};
+        jr_display_holo_set(false);
+        break;
+    case 7:
+        CHECK(!s_parked && s_display.loaded_face == JR_FACE_SPEAKING &&
+              s_stub_anim_visible && s_stub_anim_source == speaking && s_stub_segments == 2U,
+              "revealing an unchanged voice request binds and starts its correct art");
+        jr_display_holo_set(true);
+        s_stub_lock_failures = 1U;
+        break;
+    case 8:
+        CHECK(!s_parked && s_stub_lock_failures == 0U && s_stub_segments == 2U,
+              "transient park lock failure does not reprogram the face");
+        break;
+    case 9:
+        CHECK(s_parked && !s_stub_anim_visible, "retry parks the still-bound speaking clip");
+        atomic_store(&s_wave_obscured, true);
+        break;
+    default:
+        CHECK(!s_parked && s_stub_anim_visible && s_stub_anim_source == speaking &&
+              s_stub_segments == 3U,
+              "a sheet reveals and restarts an unchanged, already bound clip");
+        atomic_store(&s_wave_obscured, false);
+        longjmp(s_quiet_task_done, 1);
+    }
+}
+
+static void test_actual_presenter_defers_wave_art(void)
+{
+    const jr_glass3_mode_t mode = jr_display_glass3_get();
+    const bool holo = jr_display_holo_get();
+    quiet_fixture();
+    jr_display_glass3_set(JR_GLASS3_AUTO);
+    jr_display_holo_set(true);
+    s_space_black = s_watch_s = 0;
+    s_style_prog = 256;
+    s_parked = false;
+    s_park_want = PARK_NONE;
+    atomic_store(&s_wave_obscured, false);
+    s_display.bound = s_display.active;
+    s_display.asset_load_failures = s_display.missing_faces = 0U;
+    s_display.clips[JR_FACE_LINKING] = s_display.clips[JR_FACE_LISTENING] =
+        s_display.clips[JR_FACE_THINKING] = s_display.clips[JR_FACE_SPEAKING] = (jr_display_clip_t){0};
+    s_stub_engine_ready = true;
+    s_stub_board_get_error = s_stub_spiffs_error = ESP_OK;
+    s_stub_board_display = s_display.board;
+    s_stub_board_init_us = 0;
+    s_stub_disp_add_hook = NULL;
+    s_quiet_task_passes = 0U;
+    s_stub_notify_take_hook = wave_task_step;
+    if (setjmp(s_quiet_task_done) == 0) { display_task(&s_display); }
+    s_stub_notify_take_hook = NULL;
+    jr_display_holo_set(holo);
+    jr_display_glass3_set(mode);
+    s_stub_anim_source = NULL;
+    s_display.bound = NULL;
+    quiet_fixture();
+}
+
 /* ------------------------------------------------------------------ light -- */
 
 static bool light_eq_rest(const hud_light_t *a, const hud_light_t *b)
@@ -6779,7 +6883,7 @@ static void pk_tick(void)
 {
     s_pk_now += 70U;
     sp_fade_tick(s_pk_now, 70U, 8);
-    presenter_backdrop_tick(&s_display);
+    presenter_backdrop_tick(&s_display, s_display.requested_word);
 }
 
 static void pk_settle(void)
@@ -6997,7 +7101,7 @@ static void mt_frame(void)
 {
     s_fake_us += (int64_t)MT_FRAME_MS * 1000;
     overlay_fade_tick();                 /* sp_fade_tick and caption_tick, as panel_flush runs them */
-    presenter_backdrop_tick(&s_display);
+    presenter_backdrop_tick(&s_display, s_display.requested_word);
 }
 
 static void mt_settle(void)
@@ -7312,7 +7416,7 @@ static void test_a_face_requested_while_parked_is_the_face_that_comes_back(void)
     s_pk_now += 70U;
     sp_fade_tick(s_pk_now, 70U, 8);
     CHECK(s_park_want == 0, "the first frame home withdraws the park");
-    presenter_backdrop_tick(ctx);
+    presenter_backdrop_tick(ctx, ctx->requested_word);
     CHECK(!s_parked && s_stub_anim_visible && s_stub_anim_starts == starts + 1U,
           "the anim runs again before the slide has moved");
     CHECK(ctx->shown_face == JR_FACE_SPEAKING &&
@@ -7335,10 +7439,10 @@ static void test_park_yields_to_blank_to_a_failed_lock_and_to_a_dial(void)
 
     __atomic_store_n(&ctx->blanked, true, __ATOMIC_RELAXED);
     s_stub_anim_visible = false;
-    presenter_backdrop_tick(ctx);
+    presenter_backdrop_tick(ctx, ctx->requested_word);
     CHECK(!s_parked && !s_stub_anim_visible, "a blanked panel unparks without showing the face");
     __atomic_store_n(&ctx->blanked, false, __ATOMIC_RELAXED);
-    presenter_backdrop_tick(ctx);
+    presenter_backdrop_tick(ctx, ctx->requested_word);
     CHECK(s_parked, "and the screen parks again after the resume");
 
     /* parked STATUS -> WATCH with a dial: no flash of the anim on the way */
@@ -8278,20 +8382,20 @@ static void test_voice_motion(void)
     pk_request(JR_FACE_SPEAKING);
     pk_tick();
     jr_display_holo_set(false);
-    presenter_backdrop_tick(&s_display);
+    presenter_backdrop_tick(&s_display, s_display.requested_word);
     CHECK(!s_parked && s_stub_anim_visible, "turning off the wave reveals the playing face");
     jr_display_holo_set(true);
     pk_tick();
     jr_display_set_render_fps(12);
-    presenter_backdrop_tick(&s_display);
-    CHECK(!s_parked, "ambient cadence cancels the active voice park");
+    presenter_backdrop_tick(&s_display, s_display.requested_word);
+    CHECK(s_parked, "the wave still covers the face at ambient cadence");
     jr_display_set_render_fps(6);
     pk_tick();
-    CHECK(!s_parked, "rest never takes the active voice park");
+    CHECK(s_parked, "the wave covers the face before the power ladder catches up");
     jr_display_set_render_fps(24);
     pk_tick();
     pk_request(JR_FACE_MUTED);
-    presenter_backdrop_tick(&s_display);
+    presenter_backdrop_tick(&s_display, s_display.requested_word);
     CHECK(!s_parked, "mute releases the backdrop before the next scan");
     CHECK(!presenter_ticks_the_glass(), "muted Home uses the clip timer");
     card.kind = JR_DISPLAY_SURFACE_EXPRESSION;
@@ -8778,6 +8882,7 @@ int main(void)
     test_quiet_refuses_dynamic_owners_and_unfinished_fades();
     test_quiet_failures_retry_and_never_freeze_old_assets();
     test_actual_presenter_runs_quiet_not_repeat();
+    test_actual_presenter_defers_wave_art();
 
     test_veil_reaches_black_on_the_way_in_and_back_on_the_way_out();
     test_black_is_pixels_and_a_parked_backdrop_skips_the_fold();

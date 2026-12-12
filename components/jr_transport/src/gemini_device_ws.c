@@ -27,13 +27,10 @@
 #include "esp_heap_caps.h"
 #include "esp_websocket_client.h"
 #include "esp_crt_bundle.h"
-#include "jr_transport/gemini_live.h"
+#include "ws_rx.h"
 
 static const char *TAG = "jr_ws";
 
-/* Bound one inbound WS message; a 24 kHz base64 audio chunk is the large case.
- * Frames whose total payload exceeds this are dropped (bounded memory). */
-#define JR_WS_DEV_RX_MAX     JR_GEMINI_RX_MAX
 /* 24 was measured full: after a server stall TCP delivers the backlog at
  * once — 121 frames in one four-sentence reply, 24 deep in a few ms — and the
  * overflow was dropped BEFORE parsing, so whole chunks of speech went missing
@@ -57,8 +54,8 @@ typedef struct {
  * frames in bursts, or the voice task draining the queue too slowly. Two
  * clocks answer it — the gap between successive frame ARRIVALS (network)
  * and how long a frame WAITED in the queue before the parser took it (us).
- * Gaps over 1.5 s are turn boundaries, not stalls, and are not recorded. */
-#define JR_WS_RX_GAP_TURN_MS 2500u   /* stalls to 1.3 s were measured; see them all */
+ * Gaps over 2.5 s are turn boundaries, not stalls, and are not recorded. */
+#define JR_WS_RX_GAP_TURN_MS 2500u
 static _Atomic uint32_t s_rx_frames;
 static _Atomic uint32_t s_rx_max_gap_ms;
 static _Atomic uint32_t s_rx_queue_wait_max_ms;
@@ -95,11 +92,7 @@ static struct {
     volatile jr_ws_state_t        state;
     volatile uint64_t             last_rx_ms;
 
-    /* fragment reassembly (WEBSOCKET_EVENT_DATA may deliver a payload in parts) */
-    char   *acc;
-    size_t  acc_cap;
-    size_t  acc_have;
-    bool    acc_drop;   /* current oversize frame: swallow the rest             */
+    jr_ws_rx_t rx;       /* partial payload, transferred to the ring on completion */
     bool    inited;
 } s_ws;
 
@@ -108,22 +101,29 @@ static uint64_t now_ms(void)
     return (uint64_t)(esp_timer_get_time() / 1000);
 }
 
-static void push_frame(const char *data, size_t len)
+static void *rx_alloc(size_t bytes)
 {
-    if (s_ws.rx_ring == NULL || len == 0) {
+    void *data = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return data != NULL ? data : malloc(bytes);
+}
+
+/* The assembly allocation becomes the queue entry. No second payload
+ * allocation or full-size copy when a large audio message completes. */
+static void on_data(const esp_websocket_event_data_t *ev)
+{
+    if (ev->data_len == 0 || s_ws.rx_ring == NULL) {
         return;
     }
-    jr_ws_frame_t f;
-    f.len = len;
-    f.data = (char *)heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
-    if (f.data == NULL) {
-        f.data = (char *)malloc(len + 1);   /* PSRAM starved -> internal */
+    unsigned drops = 0;
+    char *data = jr_ws_rx_accept(&s_ws.rx, ev->payload_len, ev->payload_offset,
+                                 ev->data_ptr, ev->data_len, rx_alloc, &drops);
+    if (drops != 0) {
+        atomic_fetch_add(&s_rx_drops, drops);
     }
-    if (f.data == NULL) {
-        return;                              /* drop under OOM, never crash */
+    if (data == NULL) {
+        return;
     }
-    memcpy(f.data, data, len);
-    f.data[len] = '\0';
+    jr_ws_frame_t f = {.len = (size_t)ev->payload_len, .data = data};
     f.at_ms = (uint32_t)now_ms();
     if (s_rx_last_push_ms != 0u) {
         const uint32_t gap = f.at_ms - s_rx_last_push_ms;
@@ -132,72 +132,15 @@ static void push_frame(const char *data, size_t len)
         }
     }
     s_rx_last_push_ms = f.at_ms;
-    atomic_fetch_add(&s_rx_frames, 1u);
     if (xQueueSend(s_ws.rx_ring, &f, 0) != pdTRUE) {
         atomic_fetch_add(&s_rx_drops, 1u);
-        free(f.data);                        /* ring full -> drop-oldest-less: drop */
+        free(f.data);
         return;
     }
+    atomic_fetch_add(&s_rx_frames, 1u);
     const uint32_t waiting = (uint32_t)uxQueueMessagesWaiting(s_ws.rx_ring);
     if (waiting > atomic_load(&s_rx_queue_hwm)) {
         atomic_store(&s_rx_queue_hwm, waiting);
-    }
-}
-
-/* Reassemble one WEBSOCKET_EVENT_DATA chunk; push a complete frame to the ring. */
-static void on_data(const esp_websocket_event_data_t *ev)
-{
-    int total = ev->payload_len;
-    int off   = ev->payload_offset;
-    int dlen  = ev->data_len;
-    if (total <= 0 || dlen < 0) {
-        return;
-    }
-
-    /* Fast path: a whole small frame arrives in one event. */
-    if (off == 0 && dlen >= total) {
-        if (total < JR_WS_DEV_RX_MAX) {
-            push_frame(ev->data_ptr, (size_t)total);
-        } else {
-            ESP_LOGW(TAG, "dropping oversize frame (%d bytes)", total);
-        }
-        return;
-    }
-
-    /* Fragmented: accumulate into a heap buffer sized to the total payload. */
-    if (off == 0) {
-        s_ws.acc_have = 0;
-        s_ws.acc_drop = (total >= JR_WS_DEV_RX_MAX);
-        if (!s_ws.acc_drop) {
-            if (s_ws.acc_cap < (size_t)total + 1) {
-                char *n = (char *)heap_caps_realloc(s_ws.acc, (size_t)total + 1,
-                                                    MALLOC_CAP_SPIRAM);
-                if (n == NULL) {
-                    n = (char *)realloc(s_ws.acc, (size_t)total + 1);
-                }
-                if (n == NULL) {
-                    s_ws.acc_drop = true;   /* OOM: swallow this frame */
-                } else {
-                    s_ws.acc = n;
-                    s_ws.acc_cap = (size_t)total + 1;
-                }
-            }
-        }
-        if (s_ws.acc_drop) {
-            ESP_LOGW(TAG, "dropping oversize/OOM fragmented frame (%d bytes)", total);
-        }
-    }
-    if (!s_ws.acc_drop && s_ws.acc != NULL &&
-        (size_t)off + (size_t)dlen <= s_ws.acc_cap) {
-        memcpy(s_ws.acc + off, ev->data_ptr, (size_t)dlen);
-        s_ws.acc_have = (size_t)off + (size_t)dlen;
-    }
-    if (off + dlen >= total) {   /* last fragment */
-        if (!s_ws.acc_drop && s_ws.acc != NULL && s_ws.acc_have == (size_t)total) {
-            push_frame(s_ws.acc, s_ws.acc_have);
-        }
-        s_ws.acc_have = 0;
-        s_ws.acc_drop = false;
     }
 }
 
@@ -235,21 +178,38 @@ static void ws_event_handler(void *arg, esp_event_base_t base,
 
 /* ------------------------------ port impl ------------------------------- */
 
-static jr_err_t dev_connect(void *ctx, const char *url)
+static void dev_close(void *ctx)
 {
     (void)ctx;
+    if (s_ws.client != NULL) {
+        esp_websocket_client_stop(s_ws.client);
+        esp_websocket_client_destroy(s_ws.client);
+        s_ws.client = NULL;
+    }
+    s_ws.state = JR_WS_CLOSED;
+    /* stop/destroy has joined the producer. Do this only at an explicit
+     * session boundary, never in a disconnect callback while the consumer
+     * may still be taking the last queued audio. */
+    jr_ws_rx_reset(&s_ws.rx);
+    s_rx_last_push_ms = 0;
+    s_ws.last_rx_ms = 0;
+    if (s_ws.rx_ring != NULL) {
+        jr_ws_frame_t f;
+        while (xQueueReceive(s_ws.rx_ring, &f, 0) == pdTRUE) {
+            free(f.data);
+        }
+    }
+}
+
+static jr_err_t dev_connect(void *ctx, const char *url)
+{
     const char *use = (url != NULL && url[0] != '\0') ? url : s_ws.url;
     if (use == NULL || use[0] == '\0') {
         ESP_LOGE(TAG, "connect: no URL");
         return JR_ERR_INVALID;
     }
 
-    /* Reuse the handle across L3 reconnects: stop old, re-init fresh config. */
-    if (s_ws.client != NULL) {
-        esp_websocket_client_stop(s_ws.client);
-        esp_websocket_client_destroy(s_ws.client);
-        s_ws.client = NULL;
-    }
+    dev_close(ctx);  /* also covers reconnect without an intervening close */
 
     esp_websocket_client_config_t cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -333,8 +293,9 @@ static int dev_recv_frame(void *ctx, char *buf, size_t cap)
     memcpy(buf, f.data, n);
     buf[n] = '\0';
     free(f.data);
-    s_ws.last_rx_ms = now_ms();
-    const uint32_t waited = (uint32_t)s_ws.last_rx_ms - f.at_ms;
+    /* Dequeuing old audio is not new wire traffic. Keep the heartbeat
+     * timestamp owned by the websocket task (including its PONGs). */
+    const uint32_t waited = (uint32_t)now_ms() - f.at_ms;
     if (waited > atomic_load(&s_rx_queue_wait_max_ms)) {
         atomic_store(&s_rx_queue_wait_max_ms, waited);
     }
@@ -351,24 +312,6 @@ static uint64_t dev_last_rx_ms(void *ctx)
 {
     (void)ctx;
     return s_ws.last_rx_ms;
-}
-
-static void dev_close(void *ctx)
-{
-    (void)ctx;
-    if (s_ws.client != NULL) {
-        esp_websocket_client_stop(s_ws.client);
-        esp_websocket_client_destroy(s_ws.client);
-        s_ws.client = NULL;
-    }
-    s_ws.state = JR_WS_CLOSED;
-    /* drain any queued frames so a fresh session starts clean */
-    if (s_ws.rx_ring != NULL) {
-        jr_ws_frame_t f;
-        while (xQueueReceive(s_ws.rx_ring, &f, 0) == pdTRUE) {
-            free(f.data);
-        }
-    }
 }
 
 void jr_gemini_ws_set_headers(const char *headers_crlf)

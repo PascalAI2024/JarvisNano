@@ -43,6 +43,11 @@ jr_clock_t   jr_hal_clock(void);
 jr_display_t jr_hal_display(void);
 jr_input_t   jr_hal_input(void);
 
+/* Register a nonblocking reader of the applied panel rotation, in clockwise
+ * quarter turns (0..3, NULL for identity). Physical contacts sample it once
+ * on first touch. Injected events are already in logical screen coordinates. */
+void jr_hal_touch_set_rotation_probe(uint8_t (*probe)(void));
+
 /* Board probe for GET /api/diag/board. With watch_ms == 0 it only reports what
  * is known statically. Otherwise it arms the touch worker for watch_ms
  * (<= 4000): the worker, which owns the CST9217 bus traffic, reads the raw

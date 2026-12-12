@@ -116,6 +116,20 @@ static bool allowed(uint32_t session)
         strcmp(imu.orientation, "face_down") != 0;
 }
 
+/* Local mode owns the voice task, so the network loop's 10 Hz orientation
+ * poll never runs. Use the same fresh samples and physical axes here. Keep
+ * the separate face-down check above at full rate for recording and send. */
+static void phone_orientation(uint32_t now, bool occupied)
+{
+    static uint32_t last_ms;
+    if (now - last_ms < 100U) return;
+    last_ms = now;
+    jr_imu_t imu = {0};
+    const bool available = jr_imu_read(&imu) == ESP_OK;
+    const bool fresh = shell_imu_fresh(available, &imu);
+    shell_orientation_sample(now, fresh && !occupied, available ? &imu : NULL);
+}
+
 static void privacy(bool muted)
 {
     jr_power_t bat = {.percent = 0xff};
@@ -262,7 +276,7 @@ void phone_run(void)
     uint32_t session = 0, touched = ticks_ms(), held = 0, card_until = 0;
     uint8_t skills = 0;
     int32_t key = -2;
-    bool released = false;
+    bool released = false, touching = false;
     for (;;) {
         uint32_t now = ticks_ms();
         uint32_t live = jr_ble_session();
@@ -302,7 +316,10 @@ void phone_run(void)
         bool ask = false, voice = false;
         jr_input_event_t input;
         while (jr_input_poll(&s_app.input, &input)) {
-            if (input.flags & JR_INPUT_FLAG_SYNTHETIC || (int32_t)(now - input.emitted_ms) > 500) continue;
+            if (input.flags & JR_INPUT_FLAG_SYNTHETIC) continue;
+            if (input.kind == JR_INPUT_PRESS_UP) touching = false;
+            if ((int32_t)(now - input.emitted_ms) > 500) continue;
+            if (input.kind == JR_INPUT_PRESS_DOWN) touching = true;
             if (input.kind == JR_INPUT_SWIPE && input.direction == JR_INPUT_DIRECTION_DOWN)
                 esp_restart();
             if (input.kind == JR_INPUT_TAP) {
@@ -313,7 +330,9 @@ void phone_run(void)
                 } else ask = session && (skills & 1);
             }
         }
-        if (gpio_get_level(GPIO_NUM_0) != 0) {
+        const bool boot_down = gpio_get_level(GPIO_NUM_0) == 0;
+        phone_orientation(now, touching || boot_down);
+        if (!boot_down) {
             released = true;
             held = 0;
         } else if (released) {

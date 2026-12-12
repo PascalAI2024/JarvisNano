@@ -55,6 +55,19 @@ static const char *TAG = "jarvis_v5";
 #define JR_TILT_IMU_X_SIGN   (+1)
 #define JR_TILT_IMU_Y_SIGN   (-1)
 
+/* The sensor is fixed to the case. Convert only presentation vectors to
+ * logical screen coordinates. Face-down privacy always sees raw gravity. */
+static void glass_vector(int *x, int *y)
+{
+    const int px = *x, py = *y;
+    switch (jr_display_rotation()) {
+    case 1: *x = py;  *y = -px; break;
+    case 2: *x = -px; *y = -py; break;
+    case 3: *x = -py; *y = px;  break;
+    default: break;
+    }
+}
+
 /* The display calls this once a frame, only while CELESTIAL is on a lit panel
  * (jr_display_set_tilt_source). jr_imu knows no display and the display no
  * sensor; this is the only place the two meet. Lock-free, no bus. */
@@ -66,6 +79,7 @@ static bool tilt_source(int *x_mg, int *y_mg)
     }
     *x_mg = JR_TILT_IMU_X_SIGN * gx;
     *y_mg = JR_TILT_IMU_Y_SIGN * gy;
+    glass_vector(x_mg, y_mg);
     return true;
 }
 
@@ -3381,13 +3395,23 @@ static void shell_commit_mute(void)
 
 /* The sampler publishes at 20–100 Hz, faster than this 10 Hz poll. A stalled
  * bus leaves the last good sample readable. Count each conversion only once. */
-static bool shell_imu_fresh(bool available, const jr_imu_t *imu)
+bool shell_imu_fresh(bool available, const jr_imu_t *imu)
 {
     static uint32_t last_seq;
     if (!available || imu->sample_seq == 0U || imu->sample_seq == last_seq ||
         imu->age_ms >= 200U || imu->orientation == NULL) return false;
     last_seq = imu->sample_seq;
     return true;
+}
+
+void shell_orientation_sample(uint32_t now_ms, bool allow, const jr_imu_t *imu)
+{
+    int x = imu ? (int)(JR_LIGHT_IMU_X_SIGN * imu->gx * 1000.0f) : 0;
+    int y = imu ? (int)(JR_LIGHT_IMU_Y_SIGN * imu->gy * 1000.0f) : 0;
+    jr_display_orientation_sample(now_ms, allow && imu && !imu->shake &&
+        !atomic_load(&s_ota_active) && !jr_display_update_visible(), x, y);
+    glass_vector(&x, &y);
+    jr_display_set_light(x, y, imu != NULL);
 }
 
 /* Only an observed face-up can release a flip mute. Unknown, sideways and
@@ -3555,6 +3579,13 @@ static bool shell_apps_tilt(bool usable, uint32_t now_ms)
     static uint32_t last_ms;
     static uint8_t settled, centred;
     static int lean;
+    static uint8_t learned_turn;
+    const uint8_t turn = jr_display_rotation();
+    if (turn != learned_turn) {
+        learned_turn = turn;
+        settled = centred = 0U;
+        lean = 0;
+    }
     const int page = jr_display_apps_page();
     if (page < 0 || shell_apps_blocked(now_ms)) {
         settled = centred = 0U;
@@ -4189,10 +4220,8 @@ static void voice_task(void *arg)
                 bat.percent, bat.charging, hud_muted,
                 have_imu ? imu.roll_deg : 0.0f,
                 have_imu ? imu.pitch_deg : 0.0f);
-            jr_display_set_light(
-                (int)(JR_LIGHT_IMU_X_SIGN * imu.gx * 1000.0f),
-                (int)(JR_LIGHT_IMU_Y_SIGN * imu.gy * 1000.0f),
-                have_imu);
+            shell_orientation_sample((uint32_t)now,
+                fresh_imu && !s_hold_start_ms && !s_consent_hold_active, have_imu ? &imu : NULL);
             jr_display_power_set(
                 have_power ? bat.percent : 0xFFU,
                 have_power ? bat.millivolts : 0U,
@@ -6415,10 +6444,15 @@ static void voice_task(void *arg)
             }
         }
 
-        /* 3) diag say-mailbox */
-        if (!s_pending_text_set && s_say_q &&
+        /* 3) diag say-mailbox. A hold or flip can land after HTTP admission.
+         * Discard the entire backlog so resume cannot replay a stale turn. */
+        if (s_say_q && (!s_pending_text_set || owner_speaker_muted()) &&
             xQueueReceive(s_say_q, say, 0) == pdTRUE) {
-            handle_say(say);
+            if (owner_speaker_muted()) {
+                (void)xQueueReset(s_say_q);
+            } else {
+                handle_say(say);
+            }
         }
 
         /* 4) mic uplink while capturing (paces the loop via the codec read).
@@ -7135,6 +7169,7 @@ void app_main(void)
     }
 
     /* L0 board bring-up */
+    jr_hal_touch_set_rotation_probe(jr_display_rotation);
     esp_err_t hal_err = jr_hal_init();
     if (hal_err != ESP_OK) {
         ESP_LOGE(TAG, "jr_hal_init failed: %s — continuing headless", esp_err_to_name(hal_err));

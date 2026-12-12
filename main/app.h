@@ -71,6 +71,10 @@
 #include "jr_transport/gemini_live.h"
 #include "jr_transport/gemini_device_ws.h"
 #include "jr_imu/jr_imu.h"
+
+/* Shared by the network and Bluetooth owner loops. */
+bool shell_imu_fresh(bool available, const jr_imu_t *imu);
+void shell_orientation_sample(uint32_t now_ms, bool allow, const jr_imu_t *imu);
 #include "jr_power/jr_power.h"
 #include "jr_rtc/jr_rtc.h"
 #include "jr_wake/jr_wake.h"

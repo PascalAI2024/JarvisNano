@@ -745,26 +745,99 @@ def cmd_status() -> int:
     return 0 if not problems else 1
 
 
+def _voice_ready(state: dict[str, Any]) -> bool:
+    return (state.get("phase") == "Listening" and state.get("capturing") is True
+            and state.get("ws_connected") is True and state.get("voice_armed") is not False
+            and state.get("voice_task_alive") is not False)
+
+
+def _voice_action(action: str, encoded_text: str = "") -> int:
+    """A queued command is only an acknowledgement. Verify on the live session."""
+    if not pairing_token():
+        print("Pair this host with Nano before using voice controls.", file=sys.stderr)
+        return 3
+    try:
+        path = "/api/voice/control?armed=0"
+        before = 0
+        if action != "mute":
+            state = get_json("/api/gemini/live")
+            if state.get("privacy_paused") is not False:
+                return _voice_blocked(state)
+            if action == "listen":
+                if _voice_ready(state):
+                    print("Already listening.")
+                    return 0
+                path = "/api/voice/control?resume=1"
+            else:
+                if (not _voice_ready(state) or state.get("activity_open")
+                        or state.get("playback_pending") or state.get("terminal_pending")):
+                    print("Wait until Nano is listening between turns.", file=sys.stderr)
+                    return 1
+                before = state.get("audio_chunks")
+                if type(before) is not int or before < 0:
+                    print("Cannot verify reply audio on this firmware.", file=sys.stderr)
+                    return 1
+                path = "/api/debug/say?text=" + encoded_text
+
+        ack = json.loads(api(path, "POST", b""))
+        if ack.get("ok") is not True or (action != "say" and ack.get("queued") is not True):
+            print(f"Nano did not accept {action}.", file=sys.stderr)
+            return 1
+        deadline = time.monotonic() + (30 if action == "say" else 12)
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            state = get_json("/api/gemini/live")
+            if action == "mute":
+                if (state.get("privacy_paused") is True and state.get("capturing") is False
+                        and state.get("voice_armed") is False):
+                    print("Privacy mute confirmed.")
+                    return 0
+            elif state.get("privacy_paused") is not False:
+                return _voice_blocked(state)
+            elif action == "listen" and _voice_ready(state):
+                print("Listening.")
+                return 0
+            elif action == "say":
+                chunks = state.get("audio_chunks")
+                if type(chunks) is int and chunks > before:
+                    print("New reply audio received.")
+                    return 0
+        print(f"Timed out waiting for Nano to confirm {action}.", file=sys.stderr)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            print("Check this host's pairing with Nano.", file=sys.stderr)
+            return 3
+        print(f"Nano voice request failed (HTTP {exc.code}).", file=sys.stderr)
+    except (OSError, ValueError, AttributeError):
+        # The URL contains the prompt and diagnostics can include a transcript.
+        print("Could not verify the voice response from Nano.", file=sys.stderr)
+    return 1
+
+
+def _voice_blocked(state: dict[str, Any]) -> int:
+    if state.get("privacy_paused") is True:
+        print("Privacy mute is on. Turn Nano face up. If still muted, hold the centre "
+              "of the glass for one second to resume.", file=sys.stderr)
+    else:
+        print("Cannot verify Nano's privacy state.", file=sys.stderr)
+    return 1
+
+
 def cmd_listen() -> int:
-    api("/api/voice/control?armed=1", "POST", b"")
-    print("armed")
-    return 0
+    return _voice_action("listen")
 
 
 def cmd_mute() -> int:
-    api("/api/voice/control?armed=0", "POST", b"")
-    print("disarmed")
-    return 0
+    return _voice_action("mute")
 
 
 def cmd_say(text: str) -> int:
-    r = subprocess.run([sys.executable, os.path.join(HERE, "live-device.py"),
-                        "gemini-cycle", "--host", host(), "--text", text,
-                        "--report"], capture_output=True, text=True)
-    ok = r.stdout.count("OK ")
-    print(f"turn complete ({ok} checks passed)")
-    api("/api/voice/control?armed=1", "POST", b"")   # leave it listening
-    return 0 if ok >= 4 else 1
+    encoded = urllib.parse.quote(text, safe="")
+    # The device reads the encoded query value into char text[200] before decoding.
+    if not text.strip() or "\0" in text or len(encoded) >= 200:
+        print("Use a non-empty message under 200 URL-encoded bytes.", file=sys.stderr)
+        return 2
+    return _voice_action("say", encoded)
 
 
 def cmd_demo() -> int:

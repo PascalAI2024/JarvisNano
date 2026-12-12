@@ -37,7 +37,8 @@
 #define AQ_MAX_POLYPS      44
 #define AQ_NUM_KELP         6
 #define AQ_KELP_KNOTS      17
-#define AQ_NUM_MOTES       20
+#define AQ_COLONIES         8
+#define AQ_MAX_SPORES     128
 #define AQ_NUM_BEAMS        4
 #define AQ_NUM_LILIES       4
 #define AQ_MAX_WAKES       12
@@ -84,7 +85,7 @@ static const uint8_t s_aq_clip_half[214] = {
 };
 
 /* Growth stage scales in Q8 (256 = 1.00x). */
-static const uint16_t s_aq_stage_scale[4] = { 159u, 210u, 256u, 312u };
+static const uint16_t s_aq_stage_scale[4] = { 200u, 260u, 324u, 370u };
 
 /* ==========================================================================
  * PURE INTEGER MATH & RGB565 BLENDING PRIMITIVES
@@ -315,11 +316,28 @@ typedef struct {
 } aq_wake_t;
 
 typedef struct {
-    int16_t  x, y;
-    uint8_t  rad;
-    uint8_t  alpha;
-    uint16_t col;
-} aq_mote_t;
+    int32_t  x_q8, y_q8;
+    uint16_t age_ms, spin;
+    uint8_t  live[8], prev[8];  /* bit rows, one board per eddy */
+    uint8_t  generation;
+} aq_colony_t;
+
+typedef struct {
+    int16_t  x4, y4;            /* quarter pixels keep a slow drift smooth */
+    uint16_t core, halo;
+    uint8_t  alpha, radius, next;
+    int8_t   lean;
+} aq_spore_t;
+
+typedef struct {
+    aq_colony_t colonies[AQ_COLONIES];
+    aq_spore_t  dots[AQ_MAX_SPORES];
+    uint16_t    flow_ms;
+    uint8_t     bands[(JR_AQ_H + 7) / 8]; /* 1-based linked lists by centre */
+    uint8_t     count;
+} aq_plankton_t;
+
+_Static_assert(sizeof(aq_plankton_t) <= 2048, "plankton PSRAM budget");
 
 typedef struct {
     int16_t  x0, y0, x1, y1;
@@ -391,7 +409,7 @@ typedef struct {
     aq_ripple_t    ripples[JR_AQ_MAX_RIPPLES];
     aq_bubble_t    bubbles[JR_AQ_MAX_BUBBLES];
     aq_wake_t      wakes[AQ_MAX_WAKES];
-    aq_mote_t      motes[AQ_NUM_MOTES];
+    aq_plankton_t  plankton;
     aq_coral_seg_t coral_segs[AQ_MAX_CORAL_SEGS];
     int            coral_seg_count;
     aq_polyp_t     polyps[AQ_MAX_POLYPS];
@@ -418,7 +436,7 @@ typedef struct {
 } aq_ctx_t;
 
 /* Render-task lifetime. The simulation is never read by DMA or an ISR.
- * Keep its 6.5 KiB out of internal SRAM, even if PSRAM is exhausted. */
+ * Keep its storage out of internal SRAM, even if PSRAM is exhausted. */
 #ifdef ESP_PLATFORM
 static aq_ctx_t *s_aq_ctx;
 #define s_aq (*s_aq_ctx)
@@ -511,6 +529,9 @@ static void aq_build_terrain(uint8_t biome)
         }
         yb = aq_clamp(yb, 326, 444);
         yf = aq_clamp(yf, yb + 8, 446);
+        /* Distant shelf, steep towards the sides. Keep the feeding floor yf. */
+        const int ridge = (aq_sin(5*x + 31)*6 + aq_sin(13*x)*3 + aq_cos(29*x)*2) >> 14;
+        yb = aq_clamp(yb - 32 - (dx * dx >> 9) + ridge, 218, 380);
         s_aq.seabed_back_h[x] = (uint8_t)(JR_AQ_H - yb);
         s_aq.seabed_front_h[x] = (uint8_t)(JR_AQ_H - yf);
         if (yb < ymin) {
@@ -519,16 +540,24 @@ static void aq_build_terrain(uint8_t biome)
     }
     s_aq.seabed_y_min = (int16_t)ymin;
 
-    /* Koi radial emerald-jade pond gradient LUT indexed by (r2 >> 9) in [0..95] */
+    /* Reuse the pond's radial gradient for a deep-water shaft of moonlight. */
     for (int i = 0; i < 96; ++i) {
         /* Center r=0 (deep teal-jade), mid r=140 (rich sunlit emerald), rim r=213 (shaded mossy stone) */
         const int r_est = (int)aq_isqrt((uint32_t)i << 9);
-        if (r_est < 135) {
+        if (biome == AQ_BIOME_ABYSS) {
+            const uint16_t glacial = aq_rgb565(28, 118, 174);
+            const uint16_t blue = aq_rgb565(14, 43, 102);
+            const uint16_t navy = aq_rgb565(12, 14, 54);
+            const uint16_t violet = aq_rgb565(54, 26, 94);
+            s_aq.koi_rad_lut[i] = r_est < 76 ? aq_lerp565(glacial, blue, r_est * 255 / 76)
+                : r_est < 148 ? aq_lerp565(blue, navy, (r_est - 76) * 255 / 72)
+                : aq_lerp565(navy, violet, (r_est - 148) * 255 / 73);
+        } else if (r_est < 135) {
             const int t = (r_est * 255) / 135;
-            s_aq.koi_rad_lut[i] = aq_lerp565(aq_rgb565(3, 30, 32), aq_rgb565(9, 64, 54), t);
+            s_aq.koi_rad_lut[i] = aq_lerp565(aq_rgb565(4, 35, 49), aq_rgb565(11, 82, 75), t);
         } else {
             const int t = aq_clamp(((r_est - 135) * 255) / 78, 0, 255);
-            s_aq.koi_rad_lut[i] = aq_lerp565(aq_rgb565(9, 64, 54), aq_rgb565(4, 28, 26), t);
+            s_aq.koi_rad_lut[i] = aq_lerp565(aq_rgb565(11, 82, 75), aq_rgb565(4, 29, 34), t);
         }
     }
 }
@@ -536,22 +565,22 @@ static void aq_build_terrain(uint8_t biome)
 static void aq_add_branch_tree(int bx, int by, int h, int lean,
                                uint16_t cb, uint16_t ch, uint16_t pcol, uint8_t ph)
 {
-    const int mx = bx + lean / 2;
-    const int my = by - (h * 55) / 100;
+    const int mx = bx + lean / 2 + ph % 11 - 5;
+    const int my = by - (h * (40 + ph % 19)) / 100;
     const int tx = bx + lean;
     const int ty = by - h;
     aq_add_coral_seg(bx, by, mx, my, 7, 5, cb, ch);
     aq_add_coral_seg(mx, my, tx, ty, 5, 3, cb, ch);
     aq_add_polyp(tx, ty, 4, pcol, ph);
 
-    const int lx = mx - (h * 34) / 100;
-    const int ly = my - (h * 36) / 100;
+    const int lx = mx - (h * (21 + ph % 16)) / 100;
+    const int ly = my - (h * (22 + ph % 22)) / 100;
     aq_add_coral_seg(mx, my, lx, ly, 4, 2, cb, ch);
     aq_add_polyp(lx, ly, 4, pcol, (uint8_t)(ph + 43u));
 
-    const int rx = mx + (h * 32) / 100;
-    const int ry = my - (h * 30) / 100;
-    aq_add_coral_seg(mx, my, rx, ry, 4, 2, cb, ch);
+    const int rx = mx + (h * (19 + ph % 18)) / 100;
+    const int ry = ty + (h * (6 + ph % 15)) / 100;
+    aq_add_coral_seg((2*mx + tx)/3, (2*my + ty)/3, rx, ry, 4, 2, cb, ch);
     aq_add_polyp(rx, ry, 3, pcol, (uint8_t)(ph + 91u));
 }
 
@@ -754,9 +783,9 @@ static void aq_update_reef_palette(uint32_t now_ms, uint8_t hour, int tilt_x)
 
     if (s_aq.biome == AQ_BIOME_ABYSS) {
         s_aq.is_night = true;
-        s_aq.seabed_back_col  = aq_rgb565(5, 3, 14);
-        s_aq.seabed_front_col = aq_rgb565(9, 5, 22);
-        s_aq.seabed_rim_col   = aq_rgb565(36, 18, 86);
+        s_aq.seabed_back_col  = aq_rgb565(14, 8, 40);
+        s_aq.seabed_front_col = aq_rgb565(12, 8, 37);
+        s_aq.seabed_rim_col   = aq_rgb565(84, 78, 165);
     }
 
     /* Only the reef uses these gradients. Time of day is their sole input. */
@@ -809,46 +838,182 @@ static void aq_update_reef_palette(uint32_t now_ms, uint8_t hour, int tilt_x)
     }
 }
 
-static void aq_update_motes(uint32_t now_ms, uint8_t biome)
+/* Eight small drifting patches of Conway's Life. Off-board cells are empty.
+ * Count three-bit neighbourhoods, subtracting the centre cell once. */
+static unsigned aq_life_next(const uint8_t src[8], uint8_t dst[8])
 {
-    static const uint16_t k_mote_cols[4] = {
-        0x07FFu, /* electric cyan */
-        0xF81Fu, /* neon magenta */
-        0x99FFu, /* luminous violet */
-        0x3FF8u, /* bioluminescent mint */
-    };
-    const bool abyss = (biome == AQ_BIOME_ABYSS);
-    const int t = (int)(now_ms / 38u);
-    for (int i = 0; i < AQ_NUM_MOTES; ++i) {
-        const uint32_t h = aq_hash32((uint32_t)i * 7919u + 0xA91Bu);
-        const int cx = 64 + (int)(h % 338u);
-        const int cy = 84 + (int)((h >> 10) % 304u);
-        const int sp = 1 + (int)((h >> 20) & 1u);
-        const int dx = (aq_sin(t * sp + (int)(h & 255u)) * 18) >> 14;
-        const int dy = (aq_cos(t + (int)((h >> 8) & 255u)) * 14) >> 14;
-        const int px = cx + dx;
-        const int py = cy + dy;
-        const int ox = px - JR_AQ_CX;
-        const int oy = py - JR_AQ_CY;
-        if (ox * ox + oy * oy > 192 * 192) {
-            s_aq.motes[i].alpha = 0u;
-            continue;
+    static const uint8_t ones[8] = {0, 1, 1, 2, 1, 2, 2, 3};
+    unsigned population = 0;
+    for (int y = 0; y < 8; ++y) {
+        unsigned top = y ? src[y - 1] << 1 : 0;
+        unsigned mid = src[y] << 1;
+        unsigned bot = y < 7 ? src[y + 1] << 1 : 0;
+        unsigned row = 0;
+        for (int x = 0; x < 8; ++x, top >>= 1, mid >>= 1, bot >>= 1) {
+            const int alive = (mid >> 1) & 1;
+            const int n = ones[top & 7] + ones[mid & 7] + ones[bot & 7] - alive;
+            if (n == 3 || (alive && n == 2)) {
+                row |= 1u << x;
+                ++population;
+            }
         }
-        const int tw = (aq_sin(t * 3 + i * 37) + 16384) >> 7; /* 0..256 */
-        s_aq.motes[i].x = (int16_t)px;
-        s_aq.motes[i].y = (int16_t)py;
-        s_aq.motes[i].rad = (uint8_t)(abyss ? (2 + (i % 3)) : (1 + (i % 2)));
-        s_aq.motes[i].col = k_mote_cols[i & 3];
-        s_aq.motes[i].alpha = (uint8_t)(abyss ? (75 + ((tw * 155) >> 8))
-                                              : (35 + ((tw * 105) >> 8)));
+        dst[y] = (uint8_t)row;
+    }
+    return population;
+}
+
+/* Restore a dwindling or settled patch with wind-borne founders. Never draw
+ * from aq_rand(): the feed, fish and bubble sequences are independent. */
+static void aq_life_seed(aq_colony_t *c, unsigned kind)
+{
+    static const uint8_t founders[4][8] = {
+        {0, 0, 0x18, 0x0c, 0x08, 0, 0, 0},            /* R-pentomino */
+        {0, 0, 0x08, 0x10, 0x1c, 0, 0, 0},            /* glider */
+        {0, 0, 0x14, 0x04, 0x24, 0x1c, 0, 0},         /* seven cells */
+        {0, 0, 0x08, 0x1c, 0x14, 0, 0, 0},
+    };
+    memcpy(c->live, founders[kind & 3], sizeof c->live);
+}
+
+static void aq_spore(int x4, int y4, int opacity, unsigned id, int phase)
+{
+    /* Pairs of luminous nucleus / scattered light in native RGB565. */
+    static const uint16_t colours[3][4][2] = {
+        {{0xcff7,0x16b0}, {0x87fc,0x15f8}, {0xff50,0xfc87}, {0xbffa,0x366c}},
+        {{0x8fff,0x025f}, {0xe57f,0x881f}, {0x5ffc,0x0719}, {0xcdff,0x49ff}},
+        {{0xff3c,0xe9af}, {0xfe5a,0xf2b2}, {0xff54,0xfca8}, {0xffbe,0xfbab}},
+    };
+    aq_plankton_t *p = &s_aq.plankton;
+    const int x = x4 >> 2, y = y4 >> 2;
+    const int dx = x - JR_AQ_CX, dy = y - JR_AQ_CY;
+    if (p->count == AQ_MAX_SPORES || dx * dx + dy * dy > 206 * 206 ||
+        (s_aq.biome == AQ_BIOME_REEF && y < s_aq.men_y[x] + 5)) return;
+
+    const unsigned depth = (id >> 4) & 3u;
+    const int pulse = aq_sin(phase + (int)(id & 255u)) >> 9;
+    const int light = 133 + (int)depth * 28 + pulse + (s_aq.is_night ? 24 : 0);
+    const int alpha = (aq_min(light, 255) * opacity) >> 8;
+    if (alpha < 6) return;
+    const uint16_t *ink = colours[s_aq.biome][(id >> 8) & 3u];
+    aq_spore_t *m = &p->dots[p->count];
+    m->x4 = (int16_t)x4;
+    m->y4 = (int16_t)y4;
+    m->core = ink[0];
+    m->halo = ink[1];
+    m->alpha = (uint8_t)alpha;
+    m->radius = (uint8_t)(3 + depth + (s_aq.biome == AQ_BIOME_ABYSS));
+    m->lean = s_aq.biome == AQ_BIOME_KOI ? (int8_t)(aq_sin(phase / 2 + (int)(id & 127u)) >> 10) : 0;
+    m->next = p->bands[y >> 3];
+    p->bands[y >> 3] = ++p->count;
+}
+
+/* One tick per presented frame. Colonies ride different currents and clocks;
+ * only births and deaths fade between states, surviving cells stay luminous. */
+static void aq_update_plankton(int dt, bool shake, const aq_ripple_t *tap)
+{
+    static const int16_t anchor[AQ_COLONIES][2] = {
+        {131,132}, {247,125}, {349,168}, {89,234},
+        {192,273}, {379,274}, {152,333}, {282,301},
+    };
+    aq_plankton_t *p = &s_aq.plankton;
+    memset(p->bands, 0, sizeof p->bands);
+    p->count = 0;
+    /* Integrate only active time: no jumps on a long sleep or clock wrap. */
+    p->flow_ms = (uint16_t)((p->flow_ms + dt) % (512 * 19));
+    const int phase = p->flow_ms / 19;
+    /* Reserve first place in the bounded draw list for the feed bloom. */
+    for (int i = AQ_COLONIES - 1; i >= 0; --i) {
+        aq_colony_t *c = &p->colonies[i];
+        const int period = 570 + (i * 107) % 300;
+        const int t = phase / 2 + i * 93;
+        const int tx = anchor[i][0] * 256 + ((aq_sin(t) * 29) >> 6) + s_aq.tilt_x * (22 + i);
+        const int ty = anchor[i][1] * 256 + ((aq_cos(t + i * 29) * 18) >> 6) + s_aq.tilt_y * (17 + i);
+        if (!c->x_q8) {
+            c->x_q8 = tx;
+            c->y_q8 = ty;
+            c->age_ms = (uint16_t)((i * 277) % period);
+            c->spin = (uint16_t)(i * 10753);
+            aq_life_seed(c, (unsigned)i);
+            memcpy(c->prev, c->live, sizeof c->prev);
+        }
+        const bool bloom = tap && i == AQ_COLONIES - 1;
+        if (bloom) {
+            c->x_q8 = tap->cx * 256;
+            c->y_q8 = tap->cy * 256;
+        }
+        c->age_ms += (uint16_t)dt;
+        const bool tick = c->age_ms >= period || bloom || shake;
+        if (tick) {
+            memcpy(c->prev, c->live, sizeof c->prev);
+            c->age_ms = (shake || bloom) ? 0 : (uint16_t)(c->age_ms - period);
+            ++c->generation;
+            if (bloom || shake || c->generation % 13 == 0 || aq_life_next(c->prev, c->live) < 3) {
+                aq_life_seed(c, (unsigned)i + c->generation);
+            }
+            if (bloom) memset(c->prev, 0, sizeof c->prev);
+        }
+
+        /* Follow the wake of the nearest free swimmer. Only its mouth can
+         * graze one cell per generation; a pellet chase is never interrupted. */
+        int near = 52 * 52, mouth_x = 0, mouth_y = 0;
+        const aq_fish_sim_t *visitor = NULL;
+        for (int j = 0; j < s_aq.fish_count; ++j) {
+            const aq_fish_sim_t *f = &s_aq.fish[j];
+            if (f->target || f->savor_ms || f->species == AQ_SP_JELLY) continue;
+            const int mx = f->fx + f->facing * ((17 * f->scale_q8) >> 8);
+            const int dx = mx - (c->x_q8 >> 8), dy = f->fy - (c->y_q8 >> 8);
+            if (dx * dx + dy * dy < near) {
+                near = dx * dx + dy * dy;
+                visitor = f;
+                mouth_x = mx;
+                mouth_y = f->fy;
+            }
+        }
+        const int surge = s_aq.shake_ms >> 5;
+        const int vx = aq_clamp((tx - c->x_q8) >> 5, -226, 226) + (visitor ? visitor->vx_q8 / 5 : 0);
+        const int vy = aq_clamp((ty - c->y_q8) >> 5, -198, 198) + (visitor ? visitor->vy_q8 / 5 : 0);
+        c->x_q8 = aq_clamp(c->x_q8 + ((vx + ((aq_sin(t) * surge) >> 10)) * dt) / 42,
+                           46 * 256, (JR_AQ_W - 46) * 256);
+        c->y_q8 = aq_clamp(c->y_q8 + ((vy + ((aq_cos(t) * surge) >> 10)) * dt) / 42,
+                           72 * 256, (JR_AQ_H - 74) * 256);
+        c->spin += (uint16_t)(dt * ((i & 1) ? -(3 + surge) : 4 + surge));
+        const int sn = aq_sin(c->spin >> 8), cs = aq_cos(c->spin >> 8);
+        const int gap = 21 + (i * 7 % 9) + surge / 4;
+        const int fade = aq_min(256, c->age_ms * 256 / (period * 2 / 3));
+        bool graze = visitor && tick;
+        for (int y = 0; y < 8; ++y) {
+            unsigned bits = c->live[y] | (fade < 256 ? c->prev[y] : 0);
+            while (bits) {
+                const int x = __builtin_ctz(bits);
+                bits &= bits - 1u;
+                const unsigned mask = 1u << x;
+                const uint32_t id = aq_hash32((unsigned)(i * 64 + y * 8 + x) + 0xaa19u);
+                const int wave = phase + (int)(id & 255u);
+                const int u = (2 * x - 7) * gap + (aq_cos(wave) >> 10);
+                const int v = (2 * y - 7) * gap + (aq_sin(wave + y * 27) >> 10);
+                const int x4 = (c->x_q8 >> 6) + ((cs * u - sn * v) >> 14);
+                const int y4 = (c->y_q8 >> 6) + ((sn * u + cs * v) >> 14);
+                if (graze && (c->live[y] & mask)) {
+                    const int dx = (x4 >> 2) - mouth_x, dy = (y4 >> 2) - mouth_y;
+                    if (dx * dx + dy * dy < 10 * 10) {
+                        c->live[y] &= (uint8_t)~mask;
+                        graze = false;
+                        if (!(c->prev[y] & mask)) continue;
+                    }
+                }
+                const int opacity = (c->live[y] & mask) ? ((c->prev[y] & mask) ? 256 : fade)
+                                                        : 256 - fade;
+                aq_spore(x4, y4, opacity, id, phase);
+            }
+        }
     }
 }
 
 static void aq_update_lilies(uint32_t now_ms)
 {
-    static const int16_t k_lx[AQ_NUM_LILIES] = { 108, 372,  92, 364 };
-    static const int16_t k_ly[AQ_NUM_LILIES] = { 340, 142, 138, 342 };
-    static const int16_t k_lr[AQ_NUM_LILIES] = {  42,  34,  32,  36 };
+    static const int16_t k_lx[AQ_NUM_LILIES] = { 111, 325,  76, 379 };
+    static const int16_t k_ly[AQ_NUM_LILIES] = { 336, 106, 176, 303 };
+    static const int16_t k_lr[AQ_NUM_LILIES] = {  45,  32,  22,  36 };
     static const int16_t k_na[AQ_NUM_LILIES] = { 216,  92,  36, 152 };
 
     const int t = (int)((now_ms / 60u) & 255u);
@@ -862,7 +1027,7 @@ static void aq_update_lilies(uint32_t now_ms)
         l->notch_dir = (int16_t)((k_na[i] + ((aq_sin(t + i * 41) * 4) >> 14)) & 255);
         l->ncos = (int16_t)aq_cos(l->notch_dir);
         l->nsin = (int16_t)aq_sin(l->notch_dir);
-        l->has_lotus = (i == 0);
+        l->has_lotus = (i < 2);
     }
 }
 
@@ -1254,9 +1419,6 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
     } else {
         aq_update_reef_palette(now_ms, hour, s_aq.tilt_x);
         aq_update_kelp(now_ms, s_aq.tilt_x, biome, s_aq.is_night);
-        if (biome == AQ_BIOME_ABYSS || s_aq.is_night) {
-            aq_update_motes(now_ms, biome);
-        }
     }
 
     /* Scale step factor relative to nominal 42 ms (24 fps) frame, Q8 */
@@ -1305,12 +1467,14 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
     }
 
     /* ---- Update expanding water ripples ---------------------------------- */
+    const aq_ripple_t *tap = NULL;
     for (int i = 0; i < JR_AQ_MAX_RIPPLES; ++i) {
         aq_ripple_t *rp = &s_aq.ripples[i];
         if (!rp->active) {
             continue;
         }
         if (rp->fresh) {
+            tap = rp;
             rp->born_ms = now_ms;
             rp->fresh = false;
         }
@@ -1385,6 +1549,7 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
     }
 
     /* ---- Update all active fish physics & render caches ------------------ */
+    const bool shake = s_aq.shake_pending;
     if (s_aq.shake_pending) {
         s_aq.shake_ms = AQ_SHAKE_MS;
         s_aq.shake_pending = false;
@@ -1526,9 +1691,12 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
             const int32_t sdx = (f->x_q8 - s_aq.fish[j].x_q8) >> 8;
             const int32_t sdy = (f->y_q8 - s_aq.fish[j].y_q8) >> 8;
             const int32_t sd2 = sdx * sdx + sdy * sdy;
-            if (sd2 > 0 && sd2 < 38 * 38) {
-                ax += aq_clamp((sdx * 28) / (sd2 / 18 + 6), -36, 36);
-                ay += aq_clamp((sdy * 24) / (sd2 / 18 + 6), -30, 30);
+            /* Leave room for the tail, but let fish in separate lanes pass.
+             * Feeding fish can still converge on the same patch of water. */
+            const int span = f->target ? 39 : 60;
+            if (sd2 > 0 && sd2 + sdy * sdy < span * span) {
+                ax += aq_clamp((sdx * 32) / (sd2 / 18 + 6), -36, 36);
+                ay += aq_clamp((sdy * 54) / (sd2 / 18 + 6), -36, 36);
             }
         }
         const int32_t bdx = (f->x_q8 >> 8) - JR_AQ_CX;
@@ -1628,31 +1796,29 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         f->wag_q8 = (int16_t)((aq_sin(f->tail_q8 >> 8) * bend) >> 14);
         f->pulse_q8_val = (int16_t)((aq_sin((int32_t)((f->pulse_q8 >> 8) & 255u)) * 128) >> 14);
         f->pitch_q8 = (f->species == AQ_SP_JELLY || f->species == AQ_SP_SEAHORSE)
-            ? 0 : (int16_t)aq_clamp((f->vy_q8 * 180) / 300, -104, 104);
+            ? 0 : (int16_t)aq_clamp((f->vy_q8 * 180) / 240, -145, 145);
         f->elder_glow = (f->stage == 3u)
             ? (uint8_t)(120 + ((aq_sin((int32_t)((now_ms / 18u + (uint32_t)i * 41u) & 255u)) * 70) >> 14))
             : 0u;
 
-        /* Tight bounding box in panel pixels (species-specific half extents) */
-        int rx = 30, ry = 18;
+        /* Nose, tail and height in canonical pixels including elder glow.
+         * A koi's long tail needs no matching empty rectangle ahead of it. */
+        int nose = 20, tail = 26, ry = 18;
         switch (f->species) {
-        case AQ_SP_KOI:      rx = 38; ry = 23; break;
-        case AQ_SP_MANTA:    rx = 38; ry = 26; break;
-        case AQ_SP_JELLY:    rx = 24; ry = 32; break;
-        case AQ_SP_SEAHORSE: rx = 20; ry = 26; break;
-        case AQ_SP_TETRA:    rx = 28; ry = 14; break;
-        case AQ_SP_MANDARIN: rx = 30; ry = 20; break;
-        case AQ_SP_TANG:     rx = 32; ry = 20; break;
-        default:             rx = 30; ry = 18; break;
+        case AQ_SP_KOI:      nose = 23; tail = 33; ry = 25; break;
+        case AQ_SP_MANTA:    nose = 22; tail = 36; ry = 31; break;
+        case AQ_SP_JELLY:    nose = 22; tail = 24; ry = 40; break;
+        case AQ_SP_SEAHORSE: nose = 16; tail = 21; ry = 26; break;
+        case AQ_SP_TETRA:    nose = 20; tail = 26; ry = 17; break;
+        case AQ_SP_MANDARIN: nose = 20; tail = 26; ry = 19; break;
+        case AQ_SP_TANG:     nose = 21; tail = 30; ry = 22; break;
+        default: break;
         }
-        if (f->stage == 3u) {
-            rx += 4;
-            ry += 4;
-        }
-        const int sx = ((rx * (int)f->scale_q8) >> 8) + 3;
+        const int front = ((nose * (int)f->scale_q8) >> 8) + 3;
+        const int rear = ((tail * (int)f->scale_q8) >> 8) + 3;
         const int sy = ((ry * (int)f->scale_q8) >> 8) + 3;
-        f->bx0 = (int16_t)aq_max(f->fx - sx, 0);
-        f->bx1 = (int16_t)aq_min(f->fx + sx, JR_AQ_W - 1);
+        f->bx0 = (int16_t)aq_max(f->fx - (f->facing > 0 ? rear : front), 0);
+        f->bx1 = (int16_t)aq_min(f->fx + (f->facing > 0 ? front : rear), JR_AQ_W - 1);
         f->by0 = (int16_t)aq_max(f->fy - sy, 0);
         f->by1 = (int16_t)aq_min(f->fy + sy, JR_AQ_H - 1);
         f->heart_alpha = 0u;
@@ -1668,46 +1834,52 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
             f->heart_alpha = (uint8_t)aq_min(255, aq_min(96 + age * 2, f->savor_ms));
         }
     }
+    aq_update_plankton((int)dt_ms, shake, tap);
 }
 
 /* ==========================================================================
- * ROW RENDERERS: BACKDROPS, CORALS, KELP, MOTES, LILY PADS, EFFECTS
+ * ROW RENDERERS: BACKDROPS, CORALS, KELP, PLANKTON, LILY PADS, EFFECTS
  * ========================================================================== */
 
 static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
 {
     if (s_aq.biome == AQ_BIOME_ABYSS) {
-        /* Pure OLED #000000 above y=288; subtle deep midnight-violet glow below */
-        if (y < 288) {
-            memset(row + lo, 0, (size_t)(hi - lo + 1) * sizeof(uint16_t));
-            /* Whisper-faint bioluminescent halocline near top surface */
-            if (y >= 54 && y <= 62) {
-                const int wph = (int)((s_aq.now_ms / 24u) & 255u);
-                for (int x = lo; x <= hi; ++x) {
-                    const int wy = 58 + ((aq_sin(x * 2 + wph) * 2) >> 14) +
-                                   ((s_aq.tilt_x * (x - JR_AQ_CX)) >> 11);
-                    const int d = aq_abs(y - wy);
-                    if (d <= 1) {
-                        const uint16_t c = (d == 0) ? aq_rgb565(18, 42, 82)
-                                                    : aq_rgb565(8, 18, 42);
-                        row[x] = swap ? aq_bswap(c) : c;
-                    }
+        /* Elliptical pool of moonlight opening into an indigo trench. Mirror
+         * each half row and dither the squared radius, as in the koi pond. */
+        const int dy = y + 12;
+        const int dx = lo - JR_AQ_CX;
+        int r2 = 3 * dx * dx + dy * dy;
+        int step = 6 * dx + 3;
+        const int parity = (y & 1) * 3;
+        const int spread = 440 + 8*y; /* r² spacing grows with depth */
+        const int flip = (parity * spread) ^ ((2 ^ parity) * spread);
+        int dither = (((lo & 1) * 2) ^ parity) * spread;
+        for (int x = lo; x <= JR_AQ_CX; ++x) {
+            const int index = (r2 + dither) >> 11;
+            const uint16_t c = s_aq.koi_rad_lut[aq_min(index, 95)];
+            row[x] = swap ? aq_bswap(c) : c;
+            row[2 * JR_AQ_CX - x] = row[x];
+            r2 += step;
+            step += 6;
+            dither ^= flip;
+        }
+        if (y < 242) {
+            const int phase = (int)((s_aq.now_ms / 47u) & 255u);
+            for (int i = 0; i < 3; ++i) {
+                const int center = 183 + 52*i + (y * (i - 2) >> 3)
+                                 + (aq_sin(phase + i * 63) >> 11) + (s_aq.tilt_x >> 3);
+                const int hw = 9 + 9*i + (y >> 4);
+                const int gain = ((242 - y) << 5) / hw;
+                const int last = aq_min(hi, center + hw);
+                for (int x = aq_max(lo, center - hw); x <= last; ++x) {
+                    const int a = (hw - aq_abs(x - center)) * gain >> 8;
+                    /* Even the brightest moonlit pixel (3,29,21) plus
+                     * three shafts of at most (1,4,3) fits RGB565. */
+                    const int light = (7*a + 127) >> 8 << 11 |
+                                      (36*a + 127) >> 8 << 5 |
+                                      (30*a + 127) >> 8;
+                    row[x] = swap ? aq_bswap(aq_bswap(row[x]) + light) : row[x] + light;
                 }
-            }
-        } else {
-            const int dy = y - 418;
-            const int dy2 = dy * dy;
-            /* The radial seabed glow is symmetric about the bowl axis. */
-            for (int x = lo; x <= JR_AQ_CX; ++x) {
-                const int dx = x - JR_AQ_CX;
-                const int d2 = (dx * dx) / 2 + dy2;
-                uint16_t c = 0u;
-                if (d2 < 18000) {
-                    const int k = (18000 - d2) / 280; /* 0..64 */
-                    c = aq_rgb565(k / 3, k / 9, (k * 3) / 4);
-                }
-                row[x] = swap ? aq_bswap(c) : c;
-                row[2 * JR_AQ_CX - x] = row[x];
             }
         }
         return;
@@ -1717,21 +1889,23 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
         /* Fast DDA radial emerald-jade pond gradient with 2x2 ordered dither */
         const int dy = y - JR_AQ_CY;
         const int dy2 = dy * dy;
-        int dx = lo - JR_AQ_CX;
+        const int dx = lo - JR_AQ_CX;
         int32_t r2 = dx * dx + dy2;
+        int step = 2 * dx + 1;
         const int ybit = (y & 1) << 1;
+        int dith = ((lo & 1) ^ ybit) * 140 - 210;
+        const int flip = (ybit * 140 - 210) ^ ((1 ^ ybit) * 140 - 210);
         for (int x = lo; x <= JR_AQ_CX; ++x) {
             /* Mirrored columns share radius and Bayer dither parity. */
-            const int dith = ((x & 1) ^ ybit) * 140 - 210;
             int32_t r2d = r2 + dith;
             if (r2d < 0) { r2d = 0; }
-            int idx = (int)(r2d >> 9);
-            if (idx > 95) { idx = 95; }
+            const int idx = (int)(r2d >> 9); /* (213² + 210) >> 9 < 96 */
             const uint16_t c = s_aq.koi_rad_lut[idx];
             row[x] = swap ? aq_bswap(c) : c;
             row[2 * JR_AQ_CX - x] = row[x];
-            r2 += 2 * dx + 1;
-            dx++;
+            r2 += step;
+            step += 2;
+            dith ^= flip;
         }
         /* Subtle sunlit dappled water caustics (3 soft slow pools) */
         const int t = (int)((s_aq.now_ms / 48u) & 255u);
@@ -1771,7 +1945,7 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
         for (int x = lo; x <= hi; ++x) {
             row[x] = raw_air;
         }
-    } else if (y > s_aq.men_y_max + 5) {
+    } else if (y > s_aq.men_y_max + 24) {
         const uint16_t wn = (y + 1 < JR_AQ_H) ? s_aq.row_water[y + 1] : s_aq.row_water[y];
         const uint16_t raw_next = swap ? aq_bswap(wn) : wn;
         if (raw_next == raw_water) {
@@ -1794,6 +1968,13 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
             } else if (y <= my + 5) {
                 const unsigned a = (unsigned)((6 - (y - my)) * 42);
                 row[x] = aq_blend565(raw_water, s_aq.men_glow_col, a, swap);
+            } else if (y <= my + 24) {
+                /* Broken secondary reflections of the moving surface. */
+                const int fold = (int)s_aq.men_y[aq_min(x + 23, hi)] - my;
+                const int d = aq_abs(y - my - 10 - fold);
+                row[x] = (fold > -2 && d <= 1)
+                    ? aq_blend565(raw_water, s_aq.men_glow_col, d ? 29u : 67u, swap)
+                    : raw_water;
             } else {
                 row[x] = raw_water;
             }
@@ -1837,11 +2018,12 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
             /* Rounded-up Q16 slope preserves floor(distance * peak / hw)
              * for hw <= 54. One divide per shaft, instead of per pixel. */
             const int gain_q16 = ((peak << 16) + hw - 1) / hw;
-            if (y > s_aq.men_y_max + 5 && x0 == bx - hw && x1 == bx + hw) {
+            if (y > s_aq.men_y_max + 24 && x0 == bx - hw && x1 == bx + hw) {
                 /* Beneath the surface, both halves see the same dither
                  * unless an earlier shaft has already brightened one. */
                 for (int d = 0; d < hw; ++d) {
-                    const unsigned a = (unsigned)(((hw - d) * gain_q16) >> 16);
+                    const int core = aq_max(0, (hw >> 1) - 2*d);
+                    const unsigned a = (unsigned)(((hw - d + core) * gain_q16) >> 16);
                     if (!a) {
                         break;
                     }
@@ -1857,7 +2039,8 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
                     continue;
                 }
                 const int dist = aq_abs(x - bx);
-                const unsigned a = (unsigned)(((hw - dist) * gain_q16) >> 16);
+                const int core = aq_max(0, (hw >> 1) - 2*dist);
+                const unsigned a = (unsigned)(((hw - dist + core) * gain_q16) >> 16);
                 if (a > 0u) {
                     row[x] = aq_add565(row[x], bm->col, a, swap);
                 }
@@ -1876,23 +2059,26 @@ static void aq_render_seabed_and_corals_row(uint16_t *row, int y, int lo, int hi
     if (y >= s_aq.seabed_y_min) {
         const uint16_t b_raw = swap ? aq_bswap(s_aq.seabed_back_col)  : s_aq.seabed_back_col;
         const uint16_t f_raw = swap ? aq_bswap(s_aq.seabed_front_col) : s_aq.seabed_front_col;
-        const uint16_t r_raw = swap ? aq_bswap(s_aq.seabed_rim_col)   : s_aq.seabed_rim_col;
         for (int x = lo; x <= hi; ++x) {
             const int yf = JR_AQ_H - s_aq.seabed_front_h[x];
             const int yb = JR_AQ_H - s_aq.seabed_back_h[x];
             if (y >= yf) {
-                if (y <= yf + 1) {
-                    row[x] = aq_blend565(f_raw, s_aq.seabed_rim_col, (y == yf) ? 165u : 75u, swap);
-                } else {
-                    row[x] = f_raw;
-                }
+                const int depth = y - yf;
+                const int grain = (x * (y + 19) + 51*y) & 255;
+                const int a = aq_max(0, 108 - depth * 6) + (grain < 5 ? 67 : grain >> 4);
+                row[x] = aq_blend565(f_raw, s_aq.seabed_rim_col, (unsigned)a, swap);
             } else if (y >= yb) {
-                row[x] = (y == yb)
-                    ? aq_blend565(b_raw, s_aq.seabed_rim_col, 65u, swap) : b_raw;
+                /* A softened distant ridge and a near bank behind the coral. */
+                const int bank = (yb + 2 * yf) / 3;
+                row[x] = (y < bank) ? aq_blend565(row[x], s_aq.seabed_back_col, 116u, swap)
+                                     : b_raw;
             }
         }
-        (void)r_raw;
     }
+
+    /* Even the tallest level-five staghorn ends at y=340 (including
+     * the polyp glow, y=332). Avoid touching the two PSRAM lists above it. */
+    if (y < 320) return;
 
     /* Procedural branching coral segments (bounding-box culled per row) */
     for (int i = 0; i < s_aq.coral_seg_count; ++i) {
@@ -1906,13 +2092,17 @@ static void aq_render_seabed_and_corals_row(uint16_t *row, int y, int lo, int hi
         const int rmax = (int)(s->r0 > s->r1 ? s->r0 : s->r1);
         const int x0 = aq_max(lo, aq_min(s->x0, s->x1) - rmax - 1);
         const int x1 = aq_min(hi, aq_max(s->x0, s->x1) + rmax + 1);
-        for (int x = x0; x <= x1; ++x) {
-            int t_q8 = 0;
-            if (len2 > 0) {
-                t_q8 = (((x - (int)s->x0) * dx + (y - (int)s->y0) * dy) * 256) / len2;
-                t_q8 = aq_clamp(t_q8, 0, 256);
-            }
-            const int px = (int)s->x0 + ((dx * t_q8) >> 8);
+        /* A projection advances by dx each pixel. The rounded-up Q31
+         * reciprocal preserves floor(256*dot/len2) for these short branches
+         * (len2 < 2048). One divide per intersected row, not per sample. */
+        const uint32_t inv = len2 ? ((1u << 31) + len2 - 1u) / len2 : 0;
+        int dot = (x0 - s->x0) * dx + (y - s->y0) * dy;
+        for (int x = x0; x <= x1; ++x, dot += dx) {
+            const int t_q8 = dot <= 0 ? 0 : dot >= len2 ? 256
+                           : (int)(((uint32_t)dot * inv) >> 23);
+            /* Bow the forks outwards without moving either end of a branch. */
+            const int bend = (dy && s->r1 <= 3) ? (t_q8 * (256 - t_q8) * 3 + 8192) >> 14 : 0;
+            const int px = (int)s->x0 + ((dx * t_q8) >> 8) + (dx < 0 ? -bend : bend);
             const int py = (int)s->y0 + ((dy * t_q8) >> 8);
             const int rad = (int)s->r0 + ((((int)s->r1 - (int)s->r0) * t_q8) >> 8);
             const int ex = x - px;
@@ -1921,7 +2111,8 @@ static void aq_render_seabed_and_corals_row(uint16_t *row, int y, int lo, int hi
             const int rr = rad * rad;
             if (d2 <= rr + rad * 2) {
                 /* Top-left lit coral shading */
-                const int hi_mix = aq_clamp(128 - ex * 18 - ey * 16 + (t_q8 >> 2), 0, 255);
+                const int ridge = dy ? 0 : aq_abs(((x + (ey * ey >> 4)) & 7) - 4) * 21;
+                const int hi_mix = aq_clamp(110 - ex * 18 - ey * 16 + (t_q8 >> 2) - ridge, 0, 255);
                 const uint16_t col = aq_lerp565(s->col_base, s->col_hi, hi_mix);
                 if (d2 <= rr) {
                     row[x] = swap ? aq_bswap(col) : col;
@@ -1949,13 +2140,13 @@ static void aq_render_seabed_and_corals_row(uint16_t *row, int y, int lo, int hi
         const int peak = (boost * pulse) >> 8;
         const int gr2 = gr * gr;
         const int cr2 = (int)p->rad * (int)p->rad;
+        const uint16_t core = aq_lerp565(p->col, 0xFFFFu, 110);
         for (int x = x0; x <= x1; ++x) {
             const int dx = x - (int)p->cx;
             const int d2 = dx * dx + dy * dy;
             if (d2 < gr2) {
                 if (d2 <= cr2) {
-                    const uint16_t core = aq_lerp565(p->col, 0xFFFFu, 110);
-                    row[x] = aq_add565(row[x], core, (unsigned)aq_min(peak, 255), swap);
+                    row[x] = aq_add565(row[x], core, (unsigned)peak, swap);
                 } else {
                     const unsigned a = (unsigned)(((gr2 - d2) * peak) / (gr2 * 2));
                     row[x] = aq_add565(row[x], p->col, a, swap);
@@ -1983,9 +2174,24 @@ static void aq_render_kelp_row(uint16_t *row, int y, int lo, int hi, bool swap)
         /* Interpolate knot s in [0..16] from bottom to top */
         const int pos_q8 = (((int)k->y_bot - y) * ((AQ_KELP_KNOTS - 1) << 8)) / span;
         const int s0 = aq_clamp(pos_q8 >> 8, 0, AQ_KELP_KNOTS - 2);
-        const int frac = pos_q8 & 255;
+        const int frac = pos_q8 - (s0 << 8);
         const int cx = (int)k->kx[s0] + ((((int)k->kx[s0 + 1] - (int)k->kx[s0]) * frac) >> 8);
         const int hw = (int)k->hw[s0] + ((((int)k->hw[s0 + 1] - (int)k->hw[s0]) * frac) >> 8);
+        /* Alternating blade tips follow the same swaying stem as the frond. */
+        const int u = pos_q8 & 1023;
+        const int side = ((pos_q8 >> 10) + i) & 1 ? 1 : -1;
+        const int reach = aq_min(16, (4096 - pos_q8) >> 7);
+        const int bulge = (u * (1024 - u) * reach) >> 19;
+        const int leaf = cx + side * (((u * reach) >> 10) + bulge);
+        const int width = (3*bulge + 2) >> 2;
+        if (width) {
+            const int end = aq_min(hi, leaf + width);
+            for (int x = aq_max(lo, leaf - width); x <= end; ++x) {
+                const uint16_t c = x == leaf - width ? k->col_hi
+                                 : x <= leaf ? k->col_mid : k->col_dark;
+                row[x] = aq_blend565(row[x], c, abyss ? 190u : 213u, swap);
+            }
+        }
         const int x0 = aq_max(lo, cx - hw - 1);
         const int x1 = aq_min(hi, cx + hw + 1);
         for (int x = x0; x <= x1; ++x) {
@@ -1993,8 +2199,8 @@ static void aq_render_kelp_row(uint16_t *row, int y, int lo, int hi, bool swap)
             if (dist > hw + 1) {
                 continue;
             }
-            const uint16_t col = (x < cx) ? k->col_hi
-                               : (dist == 0 ? k->col_mid : k->col_dark);
+            const uint16_t col = (x <= cx - hw + 1) ? k->col_hi
+                               : (x <= cx + (hw >> 2) ? k->col_mid : k->col_dark);
             unsigned a = (dist <= hw) ? (abyss ? 145u : 178u) : 72u;
             if (abyss && x == cx - hw) {
                 row[x] = aq_add565(row[x], k->col_hi, 120u, swap);
@@ -2003,33 +2209,60 @@ static void aq_render_kelp_row(uint16_t *row, int y, int lo, int hi, bool swap)
             }
         }
     }
+
+    /* Overlapping, half-buried basalt stones hide the cut ends of the stems. */
+    if (y < 400) return;
+    static const int16_t rock[][4] = {
+        {143,417,29,14}, {172,422,19,10}, {208,431,33,15}, {249,428,28,14},
+        {277,435,33,12}, {318,416,30,15}, {298,421,13,8}, {234,437,19,8}
+    };
+    for (unsigned i = 0; i < sizeof rock / sizeof rock[0]; ++i) {
+        const int dy = y - rock[i][1], h = rock[i][3];
+        if (aq_abs(dy) > h) continue;
+        const int cx = rock[i][0], w = rock[i][2];
+        const int span = (int)aq_isqrt((uint32_t)((h*h - dy*dy) * w*w / (h*h)));
+        const int x1 = aq_min(hi, cx + span);
+        for (int x = aq_max(lo, cx - span); x <= x1; ++x) {
+            const int a = aq_clamp(-dy*5 - (x - cx), 0, 100);
+            const uint16_t c = aq_lerp565(abyss ? 0x0843u : 0x00A4u, s_aq.seabed_rim_col, a);
+            row[x] = swap ? aq_bswap(c) : c;
+        }
+    }
 }
 
-static void aq_render_motes_row(uint16_t *row, int y, int lo, int hi, bool swap)
+/* Each glow fits within seven rows of its centre. The band lists are
+ * immutable, so a strip can start anywhere, in either order. */
+static void aq_render_plankton_row(uint16_t *row, int y, int lo, int hi, bool swap)
 {
-    if (s_aq.biome != AQ_BIOME_ABYSS && !(s_aq.biome == AQ_BIOME_REEF && s_aq.is_night)) {
-        return;
-    }
-    for (int i = 0; i < AQ_NUM_MOTES; ++i) {
-        const aq_mote_t *m = &s_aq.motes[i];
-        if (m->alpha == 0u) {
-            continue;
-        }
-        const int gr = (int)m->rad + 3;
-        const int dy = y - (int)m->y;
-        if (aq_abs(dy) > gr) {
-            continue;
-        }
-        const int x0 = aq_max(lo, (int)m->x - gr);
-        const int x1 = aq_min(hi, (int)m->x + gr);
-        const int gr2 = gr * gr;
-        const int dy2 = dy * dy;
-        for (int x = x0; x <= x1; ++x) {
-            const int dx = x - (int)m->x;
-            const int d2 = dx * dx + dy2;
-            if (d2 < gr2) {
-                const unsigned a = (unsigned)(((gr2 - d2) * (int)m->alpha) / gr2);
-                row[x] = aq_add565(row[x], m->col, a, swap);
+    static const uint16_t falloff[8] = {0, 0, 0, 455, 256, 164, 114, 84};
+    static const uint8_t focus[8] = {0, 0, 0, 11, 8, 6, 4, 3};
+    const aq_plankton_t *p = &s_aq.plankton;
+    const bool petals = s_aq.biome == AQ_BIOME_KOI;
+    /* Clip radius 213 keeps y in [20,446], including both adjacent bins. */
+    for (int band = (y - 7) >> 3; band <= (y + 7) >> 3; ++band) {
+        for (int n = p->bands[band]; n; ) {
+            const aq_spore_t *m = &p->dots[n - 1];
+            n = m->next;
+            const int r = m->radius, dy = y * 4 - m->y4;
+            if (aq_abs(dy) >= 4 * r) continue;
+            const int x0 = aq_max(lo, (m->x4 >> 2) - r);
+            const int x1 = aq_min(hi, (m->x4 >> 2) + r);
+            const int tilt = (dy * m->lean) >> 4;
+            for (int x = x0; x <= x1; ++x) {
+                const int dx = x * 4 - m->x4;
+                const int d2 = dx * dx + dy * dy;
+                const int glow = 255 - ((d2 * falloff[r]) >> 8);
+                if (glow <= 0) continue;
+                const int a = (glow * glow * m->alpha) >> (petals ? 19 : 18);
+                uint16_t colour = aq_add565(row[x], m->halo, (unsigned)a, swap);
+                const int lens = petals ? ((dx + tilt) * (dx + tilt) + (dy * dy >> 2)) : d2;
+                const int light = 315 - lens * focus[r];
+                if (light > 0) {
+                    const unsigned amount = (unsigned)(aq_min(256, light) * m->alpha) >> 8;
+                    const uint16_t ink = petals && dy > 1 ? m->halo : m->core;
+                    colour = aq_blend565(colour, ink, amount, swap);
+                }
+                row[x] = colour;
             }
         }
     }
@@ -2073,6 +2306,578 @@ static void aq_render_wakes_row(uint16_t *row, int y, int lo, int hi, bool swap)
  * 8 PROCEDURAL FISH SPECIES RENDERERS (LOCAL Q4 SPACE, ANTI-ALIASED)
  * ========================================================================== */
 
+/* Small details are defined in sixteenths of a body pixel. A dark socket,
+ * warm iris and one bright catchlight still read on a juvenile. */
+static inline uint16_t aq_eye(uint16_t skin, int dx, int dy, uint16_t iris)
+{
+    const int d = dx * dx + dy * dy;
+    if (d > 40 * 40) return skin;
+    if (d > 33 * 33) return aq_lerp565(skin, 0x0843, (1600 - d) >> 1);
+    if (d > 28 * 28) return 0x0843;
+    if (d > 21 * 21) return iris;
+    return (dx - 7) * (dx - 7) + (dy + 9) * (dy + 9) < 12 * 12 ? 0xffff : 0x0002;
+}
+
+/* A swept, hinged pectoral fin. Origin at the gill, tip trails the pulse.
+ * The moving rays use the same local coordinates as the fin outline. */
+static inline uint16_t aq_flipper(uint16_t skin, int x, int y, int pulse,
+                                   uint16_t tip, uint16_t base)
+{
+    if (x < -132 || x > 14 || y < -46 || y > 112) return skin;
+    const int v = y + ((x * (120 + pulse / 2)) >> 8);
+    const int u = x + 56;
+    const int d = u*u + 3*v*v;
+    if (d >= 4400) return skin;
+    const unsigned ray = (unsigned)(v + (x >> 2) + 128) & 31u;
+    const uint16_t fin = aq_lerp565(base, tip, 40 - x + (ray < 8 ? 75 : 0));
+    return aq_lerp565(skin, v < -24 ? tip : fin, aq_min(218, (4400 - d) >> 2));
+}
+
+/* Dispatch once per intersected row. Keep the starting position and
+ * stride in Q8 so even the smallest fish retains fractional motion.
+ * Only the pitched species need a per-pixel vertical coordinate. */
+typedef struct {
+    uint16_t *row;
+    int first, last, start, step, y;
+    bool swap, abyss;
+} aq_span_t;
+
+static inline void aq_put(const aq_span_t *s, int x, uint16_t col,
+                          unsigned alpha, bool additive, bool edge_rim)
+{
+    if (alpha == 0u) return;
+    if (additive) {
+        s->row[x] = aq_add565(s->row[x], col, alpha, s->swap);
+    } else {
+        if (s->abyss && edge_rim) col = aq_lerp565(col, 0x07ff, 110);
+        s->row[x] = aq_blend565(s->row[x], col, alpha, s->swap);
+    }
+}
+
+static void aq_clown_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int wag = f->wag_q8;
+    const int pulse = f->pulse_q8_val;
+    const bool elder = f->stage == 3u;
+    const uint16_t aura_col = s->abyss ? 0x07ff : 0xffe8;
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        const int ly = s->y - ((lx * f->pitch_q8) >> 10);
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        /* Articulated tail bend for rear half (lx < 0) */
+        const int bend = (lx < 0) ? ((((-lx) * (-lx)) >> 9) * wag) >> 8 : 0;
+        const int by = ly + bend;
+
+        /* Deep cheek, tuck in the belly behind the last saddle. */
+        const int flank = by + ((by * aq_max(0, 35 - lx)) >> 10);
+        const int bdist = (lx * lx) / 265 + (flank * flank) / 110;
+        /* Fan caudal tail: lx in [-420..-210] */
+        bool in_tail = false;
+        int tail_alpha = 0;
+        if (lx <= -192 && lx >= -420) {
+            const int tw = 48 + ((-lx - 192) * 115) / 228;
+            const int ady = aq_abs(by);
+            const int end_curve = -414 + ((ady * ady) >> 8);
+            if (ady <= tw && lx >= end_curve) {
+                in_tail = true;
+                tail_alpha = (ady > tw - 16 || lx < end_curve + 16) ? 170 : 245;
+            }
+        }
+        /* Rounded dorsal & ventral fins */
+        const bool in_dorsal = (lx >= -160 && lx <= 100 && by <= -118 &&
+                                ((lx + 24) * (lx + 24)) / 180 + ((by + 132) * (by + 132)) / 36 <= 115);
+        const bool in_ventral = (lx >= -130 && lx <= 60 && by >= 118 &&
+                                 ((lx + 30) * (lx + 30)) / 140 + ((by - 126) * (by - 126)) / 30 <= 96);
+
+        if (bdist <= 278) {
+            alpha = (bdist <= 240) ? 255u : (unsigned)(((278 - bdist) * 255) / 38);
+            edge_rim = (bdist > 215);
+            const int shade = 185 - (by >> 1) - (bdist >> 2);
+            const int curve = (by * by) >> 9;
+            const int b1 = aq_abs(lx - 106 - curve) - 24;
+            const int b2 = aq_abs(lx + 36 + curve - (by >> 3)) - (34 - (aq_abs(by) >> 4));
+            const int b3 = aq_abs(lx + 198 - (by >> 2)) - 18;
+            const int band = aq_min(b1, aq_min(b2, b3));
+            if (band < 0) col = aq_lerp565(0x757a, 0xffff, shade + 60);
+            else if (band < 18) col = 0x18c5;
+            else col = aq_lerp565(0xb8c1, 0xff22, shade);
+            if (bdist > 226) col = aq_lerp565(col, 0x3904, (bdist - 226) * 4);
+            else if (by < -68 && by > -101 && lx > 130) col = 0xff55;
+            col = aq_flipper(col, lx - 73, by - 17, pulse, 0xff11, 0x9a02);
+            col = aq_eye(col, lx - 183, by + 30, 0xff35);
+            if (lx > 211 && aq_abs(by - 29 - ((lx - 240) >> 2)) < 8) col = 0x5983;
+        } else if (in_tail || in_dorsal || in_ventral) {
+            alpha = in_tail ? (unsigned)tail_alpha : 230u;
+            /* Black-tipped bright orange fins */
+            const bool tip = (in_tail && lx < -378 + ((by * by) >> 8)) ||
+                             (in_dorsal && by < -172) || (in_ventral && by > 158);
+            const int ray = in_tail ? by + ((by * (lx + 360)) >> 8) : lx;
+            col = tip ? 0x10a2 : (ray & 32) ? 0xfd02 : 0xfbc0;
+            edge_rim = tip;
+        } else if (elder && bdist <= 345) {
+            additive = true;
+            col = aura_col;
+            alpha = (unsigned)((((345 - bdist) * (int)f->elder_glow) / 67) >> 1);
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
+static void aq_tang_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int wag = f->wag_q8;
+    const int pulse = f->pulse_q8_val;
+    const bool elder = f->stage == 3u;
+    const uint16_t aura_col = s->abyss ? 0x07ff : 0xffe8;
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        const int ly = s->y - ((lx * f->pitch_q8) >> 10);
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        /* Surgeonfish. The tail peduncle narrows behind a deep breast.
+         * The dark palette continues unbroken into the caudal edging. */
+        const int by = ly + (lx < 0 ? (((lx * lx) >> 9) * wag) >> 8 : 0);
+        const int flank = by + ((by * aq_max(0, 40 - lx)) >> 10);
+        const int bdist = (lx * lx) / 316 + (flank * flank) / 140;
+        const int a = aq_abs(by);
+        const int tail = aq_min(36 + ((-lx - 220) * 5 >> 3) - a,
+                                lx + 372 + ((a * 5) >> 3) - ((a * a) >> 10));
+        const int dorsal = by + 236 - (((lx + 47) * (lx + 47)) >> 9);
+        if (bdist < 278) {
+            alpha = (unsigned)aq_min(255, (278 - bdist) * 7);
+            edge_rim = bdist > 230;
+            col = by < -65 ? aq_lerp565(0x015b, 0x2eff, aq_min(255, (-by - 65) * 2))
+                           : aq_lerp565(0x0137, 0x2fdf, aq_min(255, by + 65));
+            const int stripe = by + 70 - ((lx * lx) >> 10);
+            const int socket = (lx + 12) * (lx + 12) + 3 * (by + 24) * (by + 24);
+            if ((lx < 199 && stripe > -58 && stripe < 45 + ((199 - lx) >> 3)
+                 && socket > 6100) || (lx < -126 && a < 51)) col = 0x0846;
+            if (lx < -216 && a < 16 + ((-lx - 216) >> 2)) col = 0xff83;
+            if (by < -100 && bdist > 213) col = 0x6fff;
+            col = aq_flipper(col, lx - 82, by - 23, pulse, 0xffe0, 0x03fc);
+            col = aq_eye(col, lx - 202, by + 37, 0xf7fe);
+            if (lx > 254 && aq_abs(by - 23 - ((lx - 252) >> 2)) < 7) col = 0x08ac;
+        } else if (lx < -215 && tail > 0) {
+            alpha = (unsigned)aq_min(255, tail * 17);
+            const int rays = (a + ((a * (lx + 390)) >> 8)) & 31;
+            col = tail < 23 ? 0x0868 : aq_lerp565(0xfce0, 0xffec,
+                    aq_min(255, 85 + ((-lx - 223) >> 1) + (rays < 9 ? 58 : 0)));
+            edge_rim = tail < 18;
+        } else if (by < -53 && dorsal > 0 && lx > -250 + ((by + 170) >> 1) && lx < 222) {
+            alpha = (unsigned)aq_min(235, dorsal * 14);
+            col = dorsal < 18 ? 0x369f : ((lx - by / 2) & 32) ? 0x0110 : 0x01b7;
+        } else if (elder && bdist <= 345) {
+            additive = true;
+            col = aura_col;
+            alpha = (unsigned)((((345 - bdist) * (int)f->elder_glow) / 67) >> 1);
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
+static void aq_tetra_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int wag = f->wag_q8;
+    const bool elder = f->stage == 3u;
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        const int ly = s->y - ((lx * f->pitch_q8) >> 10);
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        /* A curved neon stripe, chrome belly and translucent split tail. */
+        const int by = ly + (lx < 0 ? (((lx * lx) >> 9) * wag) >> 8 : 0);
+        const int bdist = (lx * lx) / 260 + (by * by) / 36;
+        const int a = aq_abs(by);
+        const int tail = aq_min(24 + ((-lx - 210) * 9 >> 4) - a,
+                                lx + 294 + ((a * 7) >> 3));
+        const int fin = aq_min(144 - a, 75 - aq_abs(lx + (a >> 1) + (by > 0 ? 42 : 0)));
+        if (bdist < 278) {
+            alpha = (unsigned)aq_min(255, (278 - bdist) * 6);
+            edge_rim = bdist > 228;
+            const int line = by + 23 - ((lx * lx) >> 11);
+            if (line < -27) {
+                col = aq_lerp565(0x00cc, 0x55fa, aq_min(255, (-line - 26) * 5));
+            } else if (line < 17 && lx > -217) {
+                col = line < -14 ? 0x043f : line < 2 ? 0x07ff : 0xafff;
+            } else if (lx < 16 + (by >> 1)) {
+                col = aq_lerp565(0x9807, 0xff08, aq_clamp(65 + by, 0, 227));
+            } else {
+                col = aq_lerp565(0xffff, 0x5579, aq_min(255, 2 * a));
+            }
+            col = aq_eye(col, (lx - 175) * 5 / 4, (by + 16) * 5 / 4, 0xafff);
+        } else if (lx < -204 && tail > 0) {
+            alpha = (unsigned)aq_min(202, tail * 10);
+            col = tail < 17 ? 0xafff : ((a + (lx >> 2)) & 32) ? 0xfaad : 0xfd76;
+        } else if (a > 49 && fin > 0) {
+            alpha = (unsigned)aq_min(167, fin * 8);
+            col = ((lx + (a >> 1)) & 32) ? 0xbdff : 0x4cdd;
+        } else if (elder && bdist <= 360) {
+            additive = true;
+            col = 0x07ff;
+            alpha = (unsigned)((((360 - bdist) * (int)f->elder_glow) / 82) >> 1);
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
+static void aq_koi_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int pulse = f->pulse_q8_val;
+    const int seed = f->seed;
+    const bool elder = f->stage == 3u;
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        const int ly = s->y - ((lx * f->pitch_q8) >> 10);
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        /* Butterfly koi viewed from above. A travelling wave starts at
+         * the shoulder and reaches the two ribbons at different phases. */
+        const int wave = aq_sin((int)(f->tail_q8 >> 8) - ((lx + 360) >> 3));
+        const int by = ly + ((wave * aq_max(0, 180 - lx)) >> 16);
+        const int a = aq_abs(by);
+        const int half_h = lx < 0 ? 128 + ((lx * 77) >> 8)
+                         : 138 - (((lx - 74) * (lx - 74)) >> 9);
+        const int edge = aq_min(half_h - a, 316 - lx - ((a * a) >> 7));
+        const int spread = a - 107 + ((lx - 134) * (139 + pulse / 4) >> 8);
+        const int fin = 14300 - (lx - 70) * (lx - 70) - 3 * spread * spread;
+        if (lx >= -310 && edge > 0) {
+            alpha = (unsigned)aq_min(255, edge * 16);
+            edge_rim = edge < 19;
+            const int shine = aq_clamp(253 - 2 * aq_abs(by + 17), 32, 250);
+            col = aq_lerp565(0x8c98, 0xfffe, aq_min(255, shine + 52));
+            /* Seed controls the saddles and the position of a sumi mark. */
+            const int dx = lx - 74 - (int)(seed & 31u);
+            const int dy = by + ((int)((seed >> 5) & 7u) - 4) * 11;
+            const int ink = lx + (int)((seed >> 8) & 31u);
+            const int dab = (lx + 122) * (lx + 122) + (by - 24) * (by - 24);
+            if ((lx - 223) * (lx - 223) + by * by < 3000 ||
+                dx * dx + dy * dy < 6500 || (dx + 49) * (dx + 49) + (dy + 48) * (dy + 48) < 3700) {
+                col = aq_lerp565(0xa023, 0xfba1, shine);
+            } else if (dab < 8150 || (lx + 179) * (lx + 179) + 2 * (by + 12) * (by + 12) < 4380) {
+                col = aq_lerp565(0xe940, 0xff27, shine);
+            }
+            if (ink * ink + (by + 31) * (by + 31) < 1160) col = 0x1926;
+            if (lx < 149 && ((lx + ((by & 32) >> 1)) & 31) < 10 && (a & 31) < 15)
+                col = aq_lerp565(col, 0xffff, 68);
+            if (lx < 87 && lx > -220 && aq_abs(by + 8) < 9) col = aq_lerp565(col, 0xfff6, 88);
+            col = aq_eye(col, (lx - 242) * 3 / 2, (a - 64) * 3 / 2, 0xfe23);
+        } else if (lx < -274 && lx >= -524) {
+            const int reach = -lx - 274;
+            const int plume = a - ((reach * (96 + (by < 0 ? pulse : -pulse) / 6)) >> 8);
+            const int ribbon = 36 + ((reach * (248 - reach)) >> 9) - aq_abs(plume);
+            const int fan = aq_min(ribbon, 240 - reach - ((plume * plume) >> 5));
+            if (fan > 0) {
+                alpha = (unsigned)aq_min(217, fan * 12);
+                col = aq_lerp565(0xfba4, 0xfffe, aq_min(255, 72 + reach + ((plume & 16) ? 50 : 0)));
+            }
+        } else if (fin > 0 && a >= 80) {
+            alpha = (unsigned)aq_min(204, fin >> 3);
+            col = aq_lerp565(0xfcc5, 0xffff, aq_min(255, a + ((spread & 16) ? 55 : 0)));
+        } else if (elder && lx >= -274 && edge > -44) {
+            additive = true;
+            col = 0xffe8;
+            alpha = (unsigned)(((edge + 44) * (int)f->elder_glow) / 88);
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
+static void aq_mandarin_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int wag = f->wag_q8;
+    const int pulse = f->pulse_q8_val;
+    const int seed = f->seed;
+    const bool elder = f->stage == 3u;
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        const int ly = s->y - ((lx * f->pitch_q8) >> 10);
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        /* Mandarin dragonet. Turquoise contour bands wind around two
+         * orange islands. A separate dorsal sail carries a false eye. */
+        const int by = ly + (lx < 0 ? (((lx * lx) >> 9) * wag) >> 8 : 0);
+        const int flank = by + ((by * aq_max(0, 96 - lx)) >> 9);
+        const int bdist = (lx * lx) / 270 + (flank * flank) / 86;
+        const int a = aq_abs(by);
+        const int fan = aq_min(38 + ((-lx - 205) * 3 >> 2) - a, lx + 410 - ((a * a) >> 8));
+        const int sail = aq_min(266 + by - (((lx + 25) * (lx + 25)) >> 8),
+                                154 - aq_abs(lx - (by >> 2)));
+        const int vent = 196 - by - (((lx + 35) * (lx + 35)) >> 7);
+        if (bdist < 278) {
+            alpha = (unsigned)aq_min(255, (278 - bdist) * 7);
+            edge_rim = bdist > 222;
+            const int xw = lx + ((aq_sin((by >> 1) + (seed & 31u)) * 45) >> 14);
+            const int ring = (xw + 89) * (xw + 89) + 2 * (by + 14) * (by + 14);
+            const int vein = (xw + 101) & 127;
+            col = aq_lerp565(0x0191, 0x51fb, aq_min(255, 80 + a));
+            if (ring < 1860 || (ring > 6300 && vein < 46)) col = by < 42 ? 0xfc82 : 0xf9c2;
+            if ((ring > 3120 && ring < 5480) || (ring > 7200 && vein > 60 && vein < 92))
+                col = 0x07fc;
+            if (bdist > 217 && by < 0) col = 0x3ff6;
+            col = aq_flipper(col, lx - 93, by - 23, pulse, 0xff23, 0x91b6);
+            col = aq_eye(col, lx - 181, by + 42, 0xff04);
+        } else if (lx < -195 && fan > 0) {
+            alpha = (unsigned)aq_min(234, fan * 16);
+            const int ray = (a + ((a * (lx + 349)) >> 7)) & 63;
+            col = fan < 18 ? 0x07fd : ray < 18 ? 0xfe04 : ray < 39 ? 0x92df : 0x01b5;
+        } else if (by < -55 && sail > 0) {
+            alpha = (unsigned)aq_min(242, sail * 14);
+            const int spot = (lx + 48) * (lx + 48) + (by + 198) * (by + 198);
+            col = spot < 752 ? 0x08a8 : spot < 1940 ? 0xffc4 : sail < 20 ? 0x07fc :
+                  ((lx - (by >> 1)) & 32) ? 0x523b : 0x0333;
+        } else if (by > 65 && vent > 0) {
+            alpha = (unsigned)aq_min(195, vent * 10);
+            col = vent < 22 ? 0xfbe4 : 0x557e;
+        } else if (elder && bdist <= 345) {
+            additive = true;
+            col = 0x07f8;
+            alpha = (unsigned)((((345 - bdist) * (int)f->elder_glow) / 67) >> 1);
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
+static void aq_jelly_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int pulse = f->pulse_q8_val;
+    const int seed = f->seed;
+    const int ly = s->y;
+    const int j_rx = 258 + ((pulse * 29) >> 7);
+    const int j_ry = 210 - ((pulse * 27) >> 7);
+    const uint32_t j_inv_rx2 = (uint32_t)((1u << 24) / (uint32_t)(j_rx * j_rx));
+    const uint32_t j_inv_ry2 = (uint32_t)((1u << 24) / (uint32_t)(j_ry * j_ry));
+    /* A bell stroke travels down five separate filaments. The jelly never
+     * pitches, so solve the wave once for this scanline, even on the tips. */
+    int j_drift = 0;
+    int16_t j_thread[5] = {0};
+    {
+        const int reach = ly + 95;
+        if (reach < -j_ry - 38 || reach > 690) return;
+        if (reach >= 0) {
+            const int phase = (int)(f->pulse_q8 >> 8) - (reach >> 2);
+            j_drift = ((aq_sin(phase) * reach) >> 17) - (reach >> 4);
+            for (int i = 0; i < 5; ++i) {
+                j_thread[i] = (int16_t)((i - 2) * 88 + j_drift +
+                    ((aq_sin(phase + i * 43 - (reach >> 2)) * 16) >> 14));
+            }
+        }
+    }
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        /* Moon jelly. A pearl arc, translucent radial canals and a
+         * scalloped underside share the same contracting ellipsoid. */
+        const bool rose = (seed & 1u) == 0u;
+        const int ax = aq_abs(lx);
+        if (ly <= 4 && ax < j_rx + 48) {
+            const int by = ly + 70;
+            const int nx = (int)(((uint32_t)(lx * lx) * j_inv_rx2) >> 16);
+            const int norm = nx + (int)(((uint32_t)(by * by) * j_inv_ry2) >> 16);
+            const int lip = -30 - (nx >> 3) + ((aq_cos(3 * lx) * 10) >> 14) - ly;
+            const int edge = aq_min((256 - norm) >> 1, lip);
+            if (edge > -12) {
+                const uint16_t silk = rose ? 0xF47Fu : 0x4FDFu;
+                const uint16_t heart = rose ? 0x92BCu : 0x53BFu;
+                const int arc = aq_abs(norm - 218);
+                const int canal = aq_abs(ax + ((by * by) >> 9) - 119);
+                const int bud = ax - 53, base = by + 18;
+                const int petal = aq_abs(((bud * bud + base * base) >> 5) - 50);
+                const int light = aq_max(0, 186 - 2 * arc) + aq_max(0, 98 - 4 * canal)
+                                  + aq_max(0, 144 - 3 * petal);
+                const int glint = 198 - (((lx + 91) * (lx + 91) +
+                    2 * (by + j_ry - 54) * (by + j_ry - 54)) >> 4);
+                col = aq_lerp565(heart, silk, light - (by >> 1));
+                col = aq_lerp565(col, 0xF7FFu, aq_max(glint,
+                    aq_max(241 - 7 * arc, 228 - 10 * aq_abs(lip - 8))));
+                const int opacity = aq_min(249, 143 + (light >> 1) + aq_max(0, 92 - 4 * lip));
+                alpha = (unsigned)aq_min(opacity, (edge + 12) * 11);
+            } else if (edge > -48) {
+                additive = true;
+                col = rose ? 0xD2FFu : 0x46FFu;
+                alpha = (unsigned)(((48 + edge) * (65 + f->elder_glow)) >> 6);
+            }
+        }
+        if (ly >= -95 && alpha < 90u) {
+            static const int16_t ends[5] = {383, 525, 592, 468, 340};
+            const int i = aq_clamp((lx - j_drift + 220) / 88, 0, 4);
+            const int d = aq_abs(lx - j_thread[i]);
+            const int fade = aq_clamp((ends[i] - ly) * 3, 0, 235);
+            const int width = (i == 2 ? 21 : 15) - ((ly + 95) >> 6);
+            const int core = aq_min(fade, (width + 12 - d) * 10);
+            if (core > (int)alpha) {
+                additive = false;
+                alpha = (unsigned)core;
+                col = aq_lerp565((i & 1) ? 0xF49Fu : 0x47DFu, 0xF7FFu,
+                                 (width - d) * 9);
+            } else if (alpha == 0u && d < 39 && fade) {
+                additive = true;
+                col = rose ? 0xD2FFu : 0x46FFu;
+                alpha = (unsigned)(((39 - d) * fade) >> 7);
+            }
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
+static void aq_manta_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int pulse = f->pulse_q8_val;
+    const bool elder = f->stage == 3u;
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        const int ly = s->y - ((lx * f->pitch_q8) >> 10);
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        /* Top view. The shoulders hold steady while the thin wingtips
+         * bank, foreshorten and sweep aft on a delayed beat. */
+        const int v = aq_abs(ly) + ((ly * pulse) >> 11);
+        if (v > 440) continue;
+        const int bend = ((v * v) >> 8);
+        const int mx = lx + ((bend * pulse) >> 10);
+        const int front = 200 - ((bend * 5) >> 3);
+        const int back = -236 + ((v * 27) >> 4) - bend;
+        const int lead = front - mx;
+        int edge = aq_min(lead, mx - back);
+        /* Rolled cephalic lobes either side of the mouth. */
+        const int horn = mx - 176;
+        if (horn >= 0 && horn <= 136) {
+            const int axis = 63 - ((horn * (191 - horn)) >> 8);
+            edge = aq_max(edge, aq_min(125 - horn,
+                29 - (horn >> 3) - aq_abs(v - axis)));
+        }
+        if (edge > -15 && v < 401) {
+            alpha = (unsigned)aq_min(255, (edge + 15) * 9);
+            /* Ink-blue mantle, strong leading edge, two white shoulder
+             * blazes that follow the arc rather than crossing the wings. */
+            const int saddle = aq_abs(lead - 87 - (v >> 2));
+            const int blaze = aq_min(31 - saddle, aq_min(v - 47, 205 - v));
+            col = aq_lerp565(0x18CFu, 0x3479u,
+                242 - (v >> 1) - aq_abs(lead - 95) + (pulse >> 2));
+            col = aq_lerp565(col, 0x4FDFu, aq_max(244 - 4 * aq_abs(lead), 2 * v - 519));
+            col = aq_lerp565(col, 0xEFFFu, (blaze + 11) * 7);
+            if (horn >= 0) {
+                col = aq_lerp565(col, 0x9FFFu, horn * 2);
+            } else if (mx > 96 && v < 123) {
+                const int d = (mx - 151) * (mx - 151) + (v - 76) * (v - 76);
+                if (d < 25 * 25) col = d < 13 * 13 ? 0x0843u : 0x9FFFu;
+            } else if (mx < 0 && v < 115) {
+                col = aq_lerp565(col, 0x76DFu, 105 - 3 * v);
+            }
+            edge_rim = edge < 17;
+        } else if (lx < -192 && lx > -572) {
+            const int t = -lx - 192;
+            const int off = (aq_sin((f->pulse_q8 >> 8) - (t >> 2)) * t) >> 16;
+            const int hair = 31 - (t >> 5) - aq_abs(ly - off);
+            alpha = (unsigned)aq_clamp(aq_min(hair * 10, (380 - t) * 5), 0, 238);
+            col = aq_lerp565(0x3399u, 0x67DFu, t >> 1);
+        } else if (elder && edge > -53) {
+            additive = true;
+            col = 0x2E9Fu;
+            alpha = (unsigned)(((edge + 53) * f->elder_glow) >> 7);
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
+static void aq_seahorse_row(const aq_span_t *s, const aq_fish_sim_t *f)
+{
+    const int wag = f->wag_q8;
+    const int pulse = f->pulse_q8_val;
+    const bool elder = f->stage == 3u;
+    const int ly = s->y;
+    /* Seahorse. A swept neck, plated barrel and tapered stem meet
+     * the curl at its tangent, keeping the tail attached as it sways. */
+    const int ty = ly - 222;
+    const int drift = ((wag * aq_max(0, ly - 98)) >> 9);
+    const int neck = aq_clamp(ly, -167, 205);
+    const int sx = -51 + ((aq_cos(((neck + 8) * 5) >> 3) * 49) >> 14)
+                 + aq_max(0, -ly - 167);
+    const int sw = 32 + aq_max(0, 64 - (((ly + 15) * (ly + 15)) >> 8))
+                 + aq_max(0, (-ly - 69) >> 2);
+
+    for (int x = s->first, u = s->start; x <= s->last; ++x, u += s->step) {
+        const int lx = u >> 4;
+        uint16_t col = 0u;
+        unsigned alpha = 0u;
+        bool additive = false, edge_rim = false;
+        const int tx = lx - drift;
+        const int side = tx - sx;
+        int edge = aq_min(aq_min(ly + 230, -ty), sw - aq_abs(side));
+        if (ly >= -141 && ly < 69 && side < 0) {
+            const int spine = ((ly + 153) & 63);
+            edge += aq_max(0, 20 - aq_abs(spine - 16) * 2);
+        }
+        if (ty >= -116) {
+            /* Two offset half-circles turn inward into a smaller hook. */
+            const int a = (ty > 0) ? tx : tx - 25;
+            const int r = (ty > 0) ? 100 : 75;
+            const int outer = (ty > 0 ? 26 : 20) - (aq_abs(a*a + ty*ty - r*r) >> 7);
+            edge = aq_max(edge, outer);
+            if (ty >= 0) {
+                const int b = tx + 12;
+                edge = aq_max(edge, 16 - (aq_abs(b*b + ty*ty - 38*38) >> 6));
+            }
+        }
+        const int hx = lx - 9, hy = ly + 219;
+        const int head = (9700 - hx*hx - ((hy * hy * 5) >> 2)) >> 7;
+        if (ly < -114) {
+            edge = aq_max(edge, head);
+            if (lx > 46) {
+                const int tube = 23 + aq_max(0, (lx - 171) >> 1);
+                edge = aq_max(edge, aq_min(203 - lx,
+                    tube - aq_abs(ly + 220 - (lx >> 2))));
+            } else if (ly < -220) {
+                const int crest = aq_abs(lx - ((ly + 216) >> 1));
+                edge = aq_max(edge, aq_min(ly + 354, 32 + ((ly + 257) >> 2) - crest));
+                edge = aq_max(edge, aq_min(ly + 315, 19 - aq_abs(lx - ly - 196)));
+            }
+        }
+        if (edge > -12) {
+            alpha = (unsigned)aq_min(253, (edge + 12) * 11);
+            const int ridge = (ly + (side >> 2) + 512) & 63;
+            const int sun = (ly < -141) ? 145 - hy : 156 + side;
+            col = aq_lerp565(0xE9C6u, 0xFF6Du, (ty >= -76) ? 157 + edge : sun);
+            if (ly > -138 && ly < 145) {
+                col = aq_lerp565(col, 0xF382u, 115 - 6 * aq_abs(ridge - 34));
+                col = aq_lerp565(col, 0xFFF6u, 170 - 7 * aq_abs(ridge - 14));
+            }
+            col = aq_lerp565(col, 0xFF59u, 153 - 7 * edge);
+            if (head > 0) col = aq_eye(col, lx - 45, ly + 231, 0xFFF0u);
+            if (ly >= -120 && ly < 38 && side < -33) {
+                const int rib = ly + 29 - (side >> 2);
+                col = aq_lerp565(col, 0xFF51u,
+                    aq_min(-3 * (side + 33), 192 - 3 * aq_abs(rib)));
+            }
+        }
+        if (ly >= -138 && ly < 80 && side < -44 && edge < 10) {
+            /* Fluttering translucent dorsal fan with radiating ribs. */
+            const int ray = ly + 29 - (side >> 2);
+            const int fin = aq_min(side + 192 + (pulse >> 2) - ((ray * ray) >> 6),
+                                   86 - aq_abs(ray));
+            if (fin > 0) {
+                const uint16_t fan = aq_lerp565(0xFA69u, 0xFFF0u,
+                    197 - 6 * aq_abs(((ray + 135) & 31) - 16));
+                col = aq_lerp565(fan, col, (int)alpha);
+                alpha = (unsigned)aq_max((int)alpha, aq_min(193, fin * 13));
+            }
+        } else if (!alpha && elder && edge > -42) {
+            additive = true;
+            col = 0xFE8Au;
+            alpha = (unsigned)(((edge + 42) * f->elder_glow) >> 6);
+        }
+        aq_put(s, x, col, alpha, additive, edge_rim);
+    }
+}
+
 static void aq_render_fish_row(uint16_t *row, int y, int lo, int hi,
                                const aq_fish_sim_t *f, bool swap)
 {
@@ -2085,594 +2890,98 @@ static void aq_render_fish_row(uint16_t *row, int y, int lo, int hi,
         return;
     }
 
-    const int fx = (int)f->fx;
-    const int fy = (int)f->fy;
-    const int facing = (int)f->facing;
-    const int inv_s = (int)f->inv_scale_q8;
-    const int wag = (int)f->wag_q8;
-    const int pitch = (int)f->pitch_q8;
-    const int pulse = (int)f->pulse_q8_val;
-    const uint16_t seed = f->seed;
-    const uint8_t sp = f->species;
-    const bool elder = (f->stage == 3u);
-    const bool abyss = (s_aq.biome == AQ_BIOME_ABYSS);
-    const uint16_t aura_col = abyss ? 0x07FFu : 0xFFE8u;
-    const int dy_raw = y - fy;
-    const int j_rx = 248 + (pulse * 34) / 128;
-    const int j_ry = 224 - (pulse * 26) / 128;
-    const uint32_t j_inv_rx2 = (sp == AQ_SP_JELLY)
-        ? (uint32_t)((1u << 24) / (uint32_t)(j_rx * j_rx)) : 0u;
-    const uint32_t j_inv_ry2 = (sp == AQ_SP_JELLY)
-        ? (uint32_t)((1u << 24) / (uint32_t)(j_ry * j_ry)) : 0u;
-
-    for (int x = x0; x <= x1; ++x) {
-        const int dx_raw = (x - fx) * facing;
-        const int dy_p = dy_raw - ((dx_raw * pitch) >> 10);
-
-        /* Canonical Q4 fish coordinates (16 units = 1 canonical adult pixel) */
-        const int lx = (dx_raw * inv_s) >> 4;
-        const int ly = (dy_p * inv_s) >> 4;
-
-        uint16_t col = 0u;
-        unsigned alpha = 0u;
-        bool additive = false;
-        bool edge_rim = false;
-
-        if (sp == AQ_SP_CLOWN) {
-            /* Articulated tail bend for rear half (lx < 0) */
-            const int bend = (lx < 0) ? ((((-lx) * (-lx)) >> 9) * wag) >> 8 : 0;
-            const int by = ly + bend;
-
-            /* Plump clownfish body oval: rx=16 (256 Q4), ry=10 (160 Q4) */
-            const int bdist = (lx * lx) / 256 + (by * by) / 100; /* <= 256 inside */
-            /* Fan caudal tail: lx in [-420..-210] */
-            bool in_tail = false;
-            int tail_alpha = 0;
-            if (lx <= -192 && lx >= -420) {
-                const int tw = 48 + ((-lx - 192) * 115) / 228;
-                const int ady = aq_abs(by);
-                const int end_curve = -408 + ((ady * ady) >> 8);
-                if (ady <= tw && lx >= end_curve) {
-                    in_tail = true;
-                    tail_alpha = (ady > tw - 16 || lx < end_curve + 16) ? 170 : 245;
-                }
-            }
-            /* Rounded dorsal & ventral fins */
-            const bool in_dorsal = (lx >= -160 && lx <= 100 && by <= -118 &&
-                                    ((lx + 24) * (lx + 24)) / 180 + ((by + 132) * (by + 132)) / 36 <= 115);
-            const bool in_ventral = (lx >= -130 && lx <= 60 && by >= 118 &&
-                                     ((lx + 30) * (lx + 30)) / 140 + ((by - 126) * (by - 126)) / 30 <= 96);
-
-            if (bdist <= 278) {
-                alpha = (bdist <= 240) ? 255u : (unsigned)(((278 - bdist) * 255) / 38);
-                edge_rim = (bdist > 215);
-                /* Vibrant sunlit tangerine body shading */
-                const int shade = aq_clamp(128 - (by * 120) / 160, 0, 255);
-                col = aq_lerp565(0xD240u, 0xFEA0u, shade);
-
-                /* 3 crisp white vertical clownfish bands bordered in deep charcoal */
-                const int b1 = aq_abs(lx - 132);           /* head collar */
-                const int b2 = aq_abs(lx + 16 + (by >> 4));/* curved mid saddle */
-                const int b3 = aq_abs(lx + 196);           /* tail-base bar */
-                if (b1 < 22 || b2 < 26 || b3 < 15) {
-                    col = 0xF7FEu;
-                } else if (b1 < 36 || b2 < 40 || b3 < 26) {
-                    col = 0x10A2u;
-                }
-                /* Glossy eye at (+180, -34) */
-                const int ex = lx - 180;
-                const int ey = by + 34;
-                const int ed2 = ex * ex + ey * ey;
-                if (ed2 < 36 * 36) {
-                    if (ed2 < 17 * 17) {
-                        col = (ex > -4 && ey < -2 && ed2 > 5 * 5) ? 0xFFFFu : 0x0841u;
-                    } else {
-                        col = 0xF7BEu;
-                    }
-                }
-            } else if (in_tail || in_dorsal || in_ventral) {
-                alpha = in_tail ? (unsigned)tail_alpha : 230u;
-                /* Black-tipped bright orange fins */
-                const bool tip = (in_tail && lx < -378) || (in_dorsal && by < -180) ||
-                                 (in_ventral && by > 168);
-                col = tip ? 0x10A2u : 0xFC60u;
-                edge_rim = tip;
-            } else if (elder && bdist <= 345) {
-                additive = true;
-                col = aura_col;
-                alpha = (unsigned)((((345 - bdist) * (int)f->elder_glow) / 67) >> 1);
-            }
-        } else if (sp == AQ_SP_TANG) {
-            /* Regal Blue Tang: tall oval body, dark midnight palette swoosh, canary yellow tail! */
-            const int bend = (lx < 0) ? ((((-lx) * (-lx)) >> 9) * wag) >> 8 : 0;
-            const int by = ly + bend;
-            const int bdist = (lx * lx) / 316 + (by * by) / 140;
-
-            /* Vibrant canary yellow forked wedge tail */
-            bool in_tail = false;
-            if (lx <= -240 && lx >= -456) {
-                const int tw = 34 + ((-lx - 240) * 140) / 216;
-                const int ady = aq_abs(by);
-                const int fork = -456 + (tw - ady) / 3;
-                if (ady <= tw && lx >= fork) {
-                    in_tail = true;
-                }
-            }
-            const bool in_dorsal = (lx >= -190 && lx <= 120 && by <= -145 && by >= -210 &&
-                                    aq_abs(lx + 35) < 155);
-
-            if (bdist <= 278) {
-                alpha = (bdist <= 242) ? 255u : (unsigned)(((278 - bdist) * 255) / 36);
-                edge_rim = (bdist > 220);
-                const int shade = aq_clamp(140 - (by * 115) / 185, 0, 255);
-                col = aq_lerp565(0x0259u, 0x25DFu, shade); /* electric royal sapphire */
-
-                /* Iconic midnight-navy palette swoosh across upper flank */
-                const int swoosh_d = ((lx + 24) * (lx + 24)) / 240 + ((by + 36) * (by + 36)) / 68;
-                const int hole_d   = ((lx + 28) * (lx + 28)) / 100 + ((by + 16) * (by + 16)) / 28;
-                if ((swoosh_d < 130 && hole_d > 56 && lx < 180) ||
-                    (lx <= -160 && aq_abs(by) < 58)) {
-                    col = 0x0845u;
-                }
-                /* Yellow tail root & pectoral highlight */
-                if (lx < -215 && aq_abs(by) < 42) {
-                    col = 0xFFE0u;
-                } else if (lx >= 15 && lx <= 86 && by >= 36 && by <= 84) {
-                    col = aq_lerp565(col, 0xFFE0u, 150);
-                }
-                /* Eye at (+198, -42) */
-                const int ex = lx - 198;
-                const int ey = by + 42;
-                const int ed2 = ex * ex + ey * ey;
-                if (ed2 < 34 * 34) {
-                    col = (ed2 < 16 * 16) ? 0x0841u : 0xEFBFu;
-                }
-            } else if (in_tail) {
-                alpha = 248u;
-                /* Crisp canary yellow wedge with thin black edge rim */
-                const int tw = 34 + ((-lx - 240) * 140) / 216;
-                col = (aq_abs(by) > tw - 18) ? 0x0845u : 0xFFE0u;
-                edge_rim = true;
-            } else if (in_dorsal) {
-                alpha = 225u;
-                col = 0x03DFu;
-            } else if (elder && bdist <= 345) {
-                additive = true;
-                col = aura_col;
-                alpha = (unsigned)((((345 - bdist) * (int)f->elder_glow) / 67) >> 1);
-            }
-        } else if (sp == AQ_SP_TETRA) {
-            /* Neon Tetra: sleek minnow with blazing electric cyan stripe + fiery crimson rear belly */
-            const int bend = (lx < 0) ? ((((-lx) * (-lx)) >> 9) * wag) >> 8 : 0;
-            const int by = ly + bend;
-            const int bdist = (lx * lx) / 260 + (by * by) / 36;
-
-            bool in_tail = false;
-            if (lx <= -200 && lx >= -380) {
-                const int tw = 22 + ((-lx - 200) * 78) / 180;
-                const int ady = aq_abs(by);
-                const int fork = -380 + (tw - ady) / 2;
-                if (ady <= tw && lx >= fork) {
-                    in_tail = true;
-                }
-            }
-            const bool in_dorsal = (lx >= -65 && lx <= 42 && by <= -64 && by >= -118 &&
-                                    (lx + 65) > (-by - 64) * 2 / 3);
-
-            if (bdist <= 278) {
-                alpha = (bdist <= 238) ? 255u : (unsigned)(((278 - bdist) * 255) / 40);
-                edge_rim = (bdist > 210);
-                if (by < -38) {
-                    col = 0x1B94u; /* translucent dorsal blue */
-                } else if (by <= 6 && lx > -165) {
-                    col = 0x07FFu; /* BLAZING electric neon cyan stripe! */
-                    edge_rim = true;
-                } else if (lx < 32) {
-                    col = 0xF884u; /* fiery crimson rear belly & tail base! */
-                } else {
-                    col = 0xD75Eu; /* pearlescent silver front belly */
-                }
-                const int ex = lx - 182;
-                const int ey = by + 12;
-                const int ed2 = ex * ex + ey * ey;
-                if (ed2 < 28 * 28) {
-                    col = (ed2 < 13 * 13) ? 0x0841u : 0x07FFu;
-                }
-            } else if (in_tail || in_dorsal) {
-                alpha = 155u;
-                col = in_tail ? 0xFD9Au : 0x9F7Fu;
-            } else if (elder && bdist <= 360) {
-                additive = true;
-                col = 0x07FFu;
-                alpha = (unsigned)((((360 - bdist) * (int)f->elder_glow) / 82) >> 1);
-            }
-        } else if (sp == AQ_SP_KOI) {
-            /* Golden Koi: graceful sinuous elongated body, calico patches, sweeping pectoral fins */
-            const int s_wave = (aq_sin((int32_t)(((f->tail_q8 >> 8) - (uint32_t)((lx + 360) >> 4)) & 255u)) *
-                                aq_max(0, 180 - lx)) >> 15;
-            const int by = ly + (s_wave >> 1);
-
-            /* Elongated tapered koi body: fuller near head (+140), tapering smoothly to tail (-300) */
-            const int half_h = (lx >= 0)
-                ? (132 - (lx * lx) / 880)
-                : (132 - ((-lx) * 95) / 310);
-            const bool in_body = (lx >= -310 && lx <= 336 && half_h > 8 && aq_abs(by) <= half_h);
-
-            /* Flowing veil caudal tail: lx in [-520..-290] */
-            bool in_tail = false;
-            if (lx < -280 && lx >= -520) {
-                const int tw = 34 + ((-lx - 280) * 105) / 240;
-                const int ady = aq_abs(by);
-                const int fork = -520 + (tw - ady) / 2;
-                if (ady <= tw && lx >= fork) {
-                    in_tail = true;
-                }
-            }
-
-            /* Sweeping translucent pectoral fins flanking shoulders (stunning top-down!) */
-            bool in_pec = false;
-            if (lx >= -10 && lx <= 185) {
-                const int ady = aq_abs(by);
-                const int p_out = 104 + ((185 - lx) * 110) / 195;
-                const int p_in  = 96;
-                if (ady >= p_in && ady <= p_out && ((lx - 65) * (lx - 65)) / 180 + ((ady - 145) * (ady - 145)) / 50 < 120) {
-                    in_pec = true;
-                }
-            }
-
-            if (in_body) {
-                const int edge_d = half_h - aq_abs(by);
-                alpha = (edge_d >= 16) ? 255u : (unsigned)((edge_d * 255) / 16);
-                edge_rim = (edge_d < 22);
-                /* Pearlescent ivory white base with gentle dorsal shading */
-                const int sh = aq_clamp(210 - (aq_abs(by) * 90) / (half_h + 1), 80, 255);
-                col = aq_lerp565(0xBDF7u, 0xFFFFu, sh);
-
-                /* Seeded organic Kohaku / Sanke golden-amber & vermilion calico patches */
-                const int p1x = lx - (80 + (int)((seed & 15u) * 6u));
-                const int p1y = by + ((int)((seed >> 4) & 7u) - 3) * 12;
-                const int p2x = lx + (55 + (int)(((seed >> 7) & 15u) * 5u));
-                const int p2y = by - ((int)((seed >> 11) & 7u) - 3) * 10;
-                const int p3x = lx - 220;
-                const int p3y = by;
-                if (p1x * p1x + p1y * p1y * 2 < 110 * 110) {
-                    col = aq_lerp565(0xF940u, 0xFD20u, sh >> 1); /* vermilion-gold patch */
-                } else if (p2x * p2x + p2y * p2y * 2 < 128 * 128) {
-                    col = aq_lerp565(0xFA40u, 0xFEA0u, sh >> 1); /* golden-amber patch */
-                } else if (p3x * p3x + p3y * p3y < 66 * 66) {
-                    col = 0xF940u; /* crimson head tancho spot */
-                }
-                /* Subtle sumi ink accent dot */
-                const int sdx = lx + 12;
-                const int sdy = by + 32;
-                if (sdx * sdx + sdy * sdy < 30 * 30 && (seed & 1u) != 0u) {
-                    col = 0x18E3u;
-                }
-                /* Twin dark koi eyes */
-                const int ex = lx - 252;
-                if (ex * ex + (aq_abs(by) - 44) * (aq_abs(by) - 44) < 18 * 18) {
-                    col = 0x0841u;
-                }
-            } else if (in_tail || in_pec) {
-                alpha = 165u;
-                col = aq_lerp565(0xF7BEu, 0xFEA0u, in_tail ? 110 : 85);
-            } else if (elder && lx >= -340 && lx <= 360 && half_h > 0 && aq_abs(by) <= half_h + 44) {
-                additive = true;
-                col = 0xFFE8u;
-                alpha = (unsigned)((((half_h + 44 - aq_abs(by)) * (int)f->elder_glow) / 44) >> 1);
-            }
-        } else if (sp == AQ_SP_MANDARIN) {
-            /* Psychedelic Mandarin Dragonet: neon teal + tangerine + violet wavy stripes + tall crest! */
-            const int bend = (lx < 0) ? ((((-lx) * (-lx)) >> 9) * wag) >> 8 : 0;
-            const int by = ly + bend;
-            const int bdist = (lx * lx) / 270 + (by * by) / 86;
-
-            bool in_tail = false;
-            if (lx <= -205 && lx >= -410) {
-                const int tw = 46 + ((-lx - 205) * 115) / 205;
-                const int ady = aq_abs(by);
-                if (ady <= tw && lx >= -402 + ((ady * ady) >> 8)) {
-                    in_tail = true;
-                }
-            }
-            /* Tall dramatic dragonet dorsal sail & ventral fan */
-            const bool in_crest = (lx >= -160 && lx <= 115 && by <= -96 &&
-                                   by >= -248 + aq_abs(lx + 15) / 2 + ((aq_sin(lx / 4) * 18) >> 14));
-            const bool in_vent = (lx >= -140 && lx <= 65 && by >= 96 && by <= 185);
-
-            if (bdist <= 278) {
-                alpha = (bdist <= 240) ? 255u : (unsigned)(((278 - bdist) * 255) / 38);
-                edge_rim = (bdist > 218);
-                /* Psychedelic wavy zebra bands: teal / tangerine / violet */
-                const int wave_x = lx + ((aq_sin(by / 3 + (int)seed) * 42) >> 14);
-                const int band = (wave_x + 1024) / 42;
-                const int mod = band % 3;
-                if (mod == 0) {
-                    col = 0x07F8u; /* neon electric teal */
-                } else if (mod == 1) {
-                    col = 0xFC60u; /* vibrant tangerine */
-                } else {
-                    col = 0xA1BFu; /* psychedelic royal violet */
-                }
-                /* Bright amber-ringed eye */
-                const int ex = lx - 178;
-                const int ey = by + 30;
-                const int ed2 = ex * ex + ey * ey;
-                if (ed2 < 34 * 34) {
-                    col = (ed2 < 16 * 16) ? 0x0841u : 0xFD40u;
-                }
-            } else if (in_crest || in_tail || in_vent) {
-                alpha = 225u;
-                const int stripe = ((lx + by + 1024) / 34) & 1;
-                col = stripe ? 0x07FFu : (in_crest ? 0xFC60u : 0xA1BFu);
-                edge_rim = true;
-            } else if (elder && bdist <= 345) {
-                additive = true;
-                col = 0x07F8u;
-                alpha = (unsigned)((((345 - bdist) * (int)f->elder_glow) / 67) >> 1);
-            }
-        } else if (sp == AQ_SP_JELLY) {
-            /* Bioluminescent Moon Jellyfish: pulsing translucent dome + 5 sinusoidal glowing tentacles! */
-            const int ux = (dx_raw * inv_s) >> 4;
-            const int uy = (dy_raw * inv_s) >> 4;
-
-            if (uy <= 32 && uy >= -j_ry - 24) {
-                /* Pulsing dome silhouette (zero per-pixel divide via hoisted Q24 reciprocal) */
-                const int norm = (int)(((uint32_t)(ux * ux) * j_inv_rx2 +
-                                        (uint32_t)((uy + 16) * (uy + 16)) * j_inv_ry2) >> 16);
-                const int skirt = 12 + ((aq_sin(ux / 3 + (int)(f->pulse_q8 >> 8)) * 18) >> 14);
-                if (norm <= 270 && uy <= skirt) {
-                    additive = true;
-                    /* Translucent glass bell: bright neon rim + glowing violet/cyan inner rings */
-                    const uint16_t rim_c = (seed & 1u) ? 0x07FFu : 0xD39Fu;
-                    const uint16_t mid_c = (seed & 1u) ? 0x6A5Fu : 0xF8B8u;
-                    if (norm >= 190 || uy >= skirt - 24) {
-                        col = rim_c;
-                        alpha = (norm <= 248) ? 215u : (unsigned)(((270 - norm) * 215) / 22);
-                    } else {
-                        /* Inner radial bioluminescent horseshoe organ rings */
-                        const int ring_d = aq_abs(norm - 86);
-                        if (ring_d < 26 && uy < -24) {
-                            col = 0xF9FFu;
-                            alpha = 180u;
-                        } else {
-                            col = aq_lerp565(mid_c, rim_c, (norm * 255) / 256);
-                            alpha = 95u;
-                        }
-                    }
-                } else if (elder && norm <= 335 && uy <= skirt + 20) {
-                    additive = true;
-                    col = 0x07FFu;
-                    alpha = (unsigned)((((335 - norm) * (int)f->elder_glow) / 65) >> 1);
-                }
-            } else if (uy > 8 && uy <= 448) {
-                /* 5 trailing sinusoidal glowing tentacles */
-                static const int16_t k_tx[5] = { -144, -72, 0, 72, 144 };
-                const int tph = (int)((f->pulse_q8 >> 8) & 255u);
-                for (int t = 0; t < 5; ++t) {
-                    const int sway = (aq_sin(tph * 2 - uy / 4 + t * 47) * (24 + uy / 8)) >> 14;
-                    const int tx = k_tx[t] + sway;
-                    const int d = aq_abs(ux - tx);
-                    if (d <= 22) {
-                        additive = true;
-                        const int fade = aq_clamp(((456 - uy) * 210) / 448, 0, 210);
-                        alpha = (unsigned)(((24 - d) * fade) / 24);
-                        col = (t & 1) ? 0xF8B8u : 0x07FFu;
-                        break;
-                    }
-                }
-            }
-        } else if (sp == AQ_SP_MANTA) {
-            /* Graceful Manta Ray: sweeping undulating diamond wings + electric cyan trim + whip tail! */
-            const int flap = (pulse * 36) >> 7;
-            const int ady = aq_abs(ly);
-            const int wing_x_shift = (ady * flap) >> 8;
-            const int mx = lx + wing_x_shift;
-
-            /* Diamond chevron wings: widest at mx ~ 40, sweeping to wingtips at ady ~ 340 */
-            int wing_half_y = 0;
-            if (mx >= -240 && mx <= 235) {
-                if (mx >= 24) {
-                    /* Leading edge from nose (+235) back to wingtips (+24) */
-                    wing_half_y = ((235 - mx) * 340) / 211;
-                } else {
-                    /* Trailing curved edge from wingtips (+24) to tail root (-240) */
-                    wing_half_y = ((mx + 240) * 340) / 264;
-                    /* Graceful concave curve behind wings */
-                    wing_half_y = (wing_half_y * 7 + (wing_half_y * wing_half_y) / 340) / 8;
-                }
-            }
-            /* Slender whip tail: lx in [-550..-225] */
-            bool in_whip = false;
-            if (lx <= -225 && lx >= -550) {
-                const int tail_y = (aq_sin((f->tail_q8 >> 8) + (-lx >> 4)) * (-lx - 220)) >> 15;
-                in_whip = aq_abs(ly - tail_y) <= 13;
-            }
-            /* Twin cephalic head lobes at nose */
-            const bool in_horn = (mx >= 210 && mx <= 286 && ady >= 24 && ady <= 62);
-
-            if ((wing_half_y > 10 && ady <= wing_half_y) || in_horn) {
-                const int edge_d = in_horn ? 20 : (wing_half_y - ady);
-                alpha = (edge_d >= 16) ? 255u : (unsigned)((edge_d * 255) / 16);
-                edge_rim = (edge_d < 24);
-                /* Deep ocean slate-indigo back with pale shoulder chevrons & cyan wingtip trim */
-                const int sh = aq_clamp(180 - (ady >> 1), 30, 220);
-                col = aq_lerp565(0x114Bu, 0x2B95u, sh);
-                if (edge_d < 22 || ady > 290) {
-                    col = 0x07FFu; /* glowing electric cyan wingtip trim! */
-                } else if (mx >= 55 && mx <= 135 && ady >= 44 && ady <= 118 &&
-                           aq_abs((mx - 95) + (ady - 82)) < 26) {
-                    col = 0x7E7Fu; /* pale chevron shoulder markings */
-                }
-            } else if (in_whip) {
-                alpha = 220u;
-                col = 0x1A73u;
-            } else if (elder && wing_half_y > 0 && ady <= wing_half_y + 42) {
-                additive = true;
-                col = 0x07FFu;
-                alpha = (unsigned)((((wing_half_y + 42 - ady) * (int)f->elder_glow) / 42) >> 1);
-            }
-        } else {
-            /* Species 7: SEAHORSE — upright S-curved golden-amber body, snout, curled tail & fluttering fin! */
-            const int ux = lx;
-            const int uy = ly;
-
-            /* Spine centerline x_spine(uy) forming iconic upright 'S' */
-            int sx = 0, sw = 0;
-            bool in_seahorse = false;
-            if (uy >= -270 && uy <= -155) {
-                /* Head + coronet crown */
-                sx = 22;
-                sw = 76 - aq_abs(uy + 210);
-                if (sw > 14 && aq_abs(ux - sx) <= sw) {
-                    in_seahorse = true;
-                }
-                /* Elongated tubular snout extending forward */
-                if (uy >= -222 && uy <= -184 && ux >= 65 && ux <= 210) {
-                    in_seahorse = true;
-                }
-            } else if (uy > -155 && uy <= 110) {
-                /* Arched puffed chest & slender waist */
-                const int t = uy + 155; /* 0..265 */
-                sx = ((aq_sin((t * 145) / 265) * 62) >> 14) - 10;
-                sw = 56 + ((aq_sin((t * 128) / 265) * 44) >> 14) - (t / 7);
-                if (sw > 12 && aq_abs(ux - sx) <= sw) {
-                    in_seahorse = true;
-                }
-            } else if (uy > 110 && uy <= 325) {
-                /* Curled prehensile spiral tail at bottom */
-                const int t = uy - 110; /* 0..215 */
-                const int ang = (t * 195) / 215; /* curls forward */
-                const int cx_coil = 24;
-                const int cy_coil = 248;
-                const int cr = 82 - (t * 24) / 215;
-                const int tx = cx_coil - ((aq_cos(ang) * cr) >> 14);
-                const int ty = cy_coil - ((aq_sin(ang) * cr) >> 14);
-                const int td2 = (ux - tx) * (ux - tx) + (uy - ty) * (uy - ty);
-                const int tw = 34 - (t / 12);
-                if (td2 <= tw * tw) {
-                    in_seahorse = true;
-                }
-                /* Direct stem connecting waist into curl */
-                if (uy < 215 && aq_abs(ux - (-24 + (t / 4))) <= (32 - t / 14)) {
-                    in_seahorse = true;
-                }
-            }
-
-            /* Rapidly fluttering translucent dorsal fin on back */
-            const int fin_w = 56 + ((pulse * 22) >> 7);
-            const bool in_fin = (uy >= -85 && uy <= 48 && ux <= -44 && ux >= -44 - fin_w);
-
-            if (in_seahorse) {
-                alpha = 250u;
-                /* Golden-amber to coral ribbed armor segments */
-                const bool ridge = (((uy + 512) / 36) & 1) != 0;
-                col = ridge ? 0xFD20u : 0xFA64u;
-                if (ux > 24 && uy > -120 && uy < 80) {
-                    col = 0xFEEAu; /* sunlit golden belly */
-                }
-                /* Glossy seahorse eye */
-                const int ex = ux - 52;
-                const int ey = uy + 216;
-                if (ex * ex + ey * ey < 24 * 24) {
-                    col = (ex * ex + ey * ey < 11 * 11) ? 0x0841u : 0xFFFFu;
-                }
-            } else if (in_fin) {
-                alpha = 155u;
-                col = 0xFFF2u;
-            } else if (elder && uy >= -270 && uy <= 260 && aq_abs(ux - sx) <= sw + 34 && sw > 8) {
-                additive = true;
-                col = 0xFFE8u;
-                alpha = (unsigned)((((sw + 34 - aq_abs(ux - sx)) * (int)f->elder_glow) / 34) >> 1);
-            }
-        }
-
-        if (alpha > 0u) {
-            if (additive) {
-                row[x] = aq_add565(row[x], col, alpha, swap);
-            } else {
-                /* Abyss neon rim-light so all creatures pop radiantly in pitch-black water */
-                if (abyss && edge_rim) {
-                    col = aq_lerp565(col, 0x07FFu, 110);
-                }
-                row[x] = aq_blend565(row[x], col, alpha, swap);
-            }
-        }
+    const int inv = f->inv_scale_q8;
+    const int frac_x = ((f->x_q8 & 255) * inv) >> 8;
+    const int frac_y = ((f->y_q8 & 255) * inv) >> 8;
+    const aq_span_t span = {
+        .row = row, .first = x0, .last = x1,
+        .start = ((x0 - f->fx) * inv - frac_x) * f->facing,
+        .step = inv * f->facing,
+        .y = ((y - f->fy) * inv - frac_y) >> 4,
+        .swap = swap, .abyss = s_aq.biome == AQ_BIOME_ABYSS,
+    };
+    switch (f->species) {
+    case AQ_SP_CLOWN: aq_clown_row(&span, f); break;
+    case AQ_SP_TANG:  aq_tang_row(&span, f); break;
+    case AQ_SP_TETRA: aq_tetra_row(&span, f); break;
+    case AQ_SP_KOI:   aq_koi_row(&span, f); break;
+    case AQ_SP_MANDARIN: aq_mandarin_row(&span, f); break;
+    case AQ_SP_JELLY: aq_jelly_row(&span, f); break;
+    case AQ_SP_MANTA: aq_manta_row(&span, f); break;
+    case AQ_SP_SEAHORSE: aq_seahorse_row(&span, f); break;
     }
+}
+
+/* Fold into an eighth of a turn, then taper both sides to a petal point. */
+static inline bool aq_lotus_petal(int x, int y, int r)
+{
+    const int a = aq_abs(x), b = aq_abs(y);
+    const int diag = ((a + b) * 181) >> 8;
+    const int axis = aq_max(a, b);
+    const int u = aq_max(diag, axis);
+    const int v = diag > axis ? (aq_abs(a - b) * 181 >> 8) : aq_min(a, b);
+    return u <= r && 3 * v * v <= u * (r - u);
 }
 
 static void aq_render_lilies_row(uint16_t *row, int y, int lo, int hi, bool swap)
 {
-    if (s_aq.biome != AQ_BIOME_KOI) {
-        return;
-    }
+    if (s_aq.biome != AQ_BIOME_KOI) return;
 
     for (int i = 0; i < AQ_NUM_LILIES; ++i) {
         const aq_lily_t *l = &s_aq.lilies[i];
-        const int r = (int)l->rad;
-        const int dy = y - (int)l->cy;
-        if (dy < -r - 2 || dy > r + 9) {
-            continue;
-        }
-        const int x0 = aq_max(lo, (int)l->cx - r - 2);
-        const int x1 = aq_min(hi, (int)l->cx + r + 8);
+        const int r = l->rad, dy = y - l->cy;
+        if (dy < -r - 2 || dy > r + 9) continue;
+        const int x0 = aq_max(lo, l->cx - r - 2);
+        const int x1 = aq_min(hi, l->cx + r + 8);
         const int r2 = r * r;
-
+        const int shadow_y = (dy - 5) * (dy - 5) * 5 >> 2;
+        const int base_y = dy * dy * 5 >> 2;
+        const uint16_t sun = (i & 1) ? aq_rgb565(146, 187, 84) : aq_rgb565(95, 175, 90);
         for (int x = x0; x <= x1; ++x) {
-            /* Soft dark drop shadow offset (+4, +6) underneath pad */
-            const int sdx = x - ((int)l->cx + 4);
-            const int sdy = y - ((int)l->cy + 6);
-            if (sdx * sdx + sdy * sdy < r2) {
-                row[x] = aq_blend565(row[x], 0x0021u, 96u, swap);
+            const int dx = x - l->cx;
+            if ((dx - 4) * (dx - 4) + shadow_y < r2) {
+                row[x] = aq_blend565(row[x], 0x0021u, 138u, swap);
             }
 
-            const int dx = x - (int)l->cx;
-            const int d2 = dx * dx + dy * dy;
-            if (d2 <= r2) {
-                /* Crisp V-shaped lily pad notch cut out along (ncos, nsin) */
-                const int32_t dot = dx * (int32_t)l->ncos + dy * (int32_t)l->nsin;
-                const int32_t crs = aq_abs(dx * (int32_t)l->nsin - dy * (int32_t)l->ncos);
-                if (!(dot > 0 && crs * 4 < dot)) {
-                    /* Emerald pad radial shading + subtle veins + sunlit lime rim */
-                    const int frac = (d2 * 255) / (r2 + 1);
-                    uint16_t col = aq_lerp565(aq_rgb565(18, 92, 48), aq_rgb565(42, 146, 72), frac);
-                    if (frac > 224) {
-                        col = aq_rgb565(84, 186, 98); /* rim highlight */
-                    } else if (d2 > 25 && (aq_abs(dx * 2 - dy) < 2 || aq_abs(dx + dy * 2) < 2 ||
-                                           aq_abs(dx - dy) < 2)) {
-                        col = aq_lerp565(col, aq_rgb565(96, 198, 104), 85); /* leaf veins */
-                    }
-                    row[x] = swap ? aq_bswap(col) : col;
-                }
-            }
+            /* Scalloped edge, softly rolled slit and branching veins. */
+            const int d2 = dx*dx + base_y;
+            if (d2 > r2 + r) continue;
+            const int ax = aq_abs(dx), ay = aq_abs(dy);
+            const int vein = aq_min(aq_min(ax, ay),
+                                    aq_min(aq_abs(2*ax - ay), aq_abs(2*ay - ax)));
+            const int edge = r2 - d2 + vein * 8 - r;
+            if (edge < 0) continue;
+            const int dot = dx * (int)l->ncos + dy * (int)l->nsin;
+            const int cross = aq_abs(dx * (int)l->nsin - dy * (int)l->ncos);
+            const int slit = (cross * 5 - dot) >> 14;
+            if (slit < -5) continue;
+            int light = 116 - 2*dy - dx + aq_min(vein * 2, 14);
+            if (edge < 2*r || slit < 0) light += dy < 0 ? 70 : 23;
+            else if (vein < 1 && d2 > 20 && edge > r*5) light += 34;
+            const uint16_t c = aq_lerp565(aq_rgb565(7, 63, 51), sun, aq_clamp(light, 0, 255));
+            row[x] = swap ? aq_bswap(c) : c;
+        }
 
-            /* Blooming glowing pink lotus flower resting cleanly on pad #0! */
-            if (l->has_lotus) {
-                const int ldx = x - ((int)l->cx - 7);
-                const int ldy = y - ((int)l->cy + 6);
-                const int ld2 = ldx * ldx + ldy * ldy;
-                if (ld2 < 18 * 18) {
-                    if (ld2 < 5 * 5) {
-                        const uint16_t stam = (ld2 < 2 * 2) ? 0xFFF2u : 0xFFE0u;
-                        row[x] = swap ? aq_bswap(stam) : stam;
-                    } else {
-                        /* Two layered rings of pointed lotus petals (8 outer rose + 8 inner blush) */
-                        const int ax = aq_abs(ldx);
-                        const int ay = aq_abs(ldy);
-                        const int p_orth = aq_min(ax, ay);
-                        const int p_diag = aq_abs(ax - ay);
-                        const int p_dist = aq_min(p_orth, (p_diag * 181) >> 8);
-                        const int max_pw = 2 + (18 - (int)aq_isqrt((uint32_t)ld2)) / 2;
-                        if (ld2 < 12 * 12 && p_dist <= max_pw + 1) {
-                            const uint16_t ic = aq_lerp565(0xFF3Du, 0xFB38u, (ld2 * 255) / 144);
-                            row[x] = aq_blend565(row[x], ic, 245u, swap);
-                        } else if (p_dist <= max_pw) {
-                            const uint16_t oc = aq_lerp565(0xFB9Au, 0xE8F3u, (ld2 * 255) / 324);
-                            row[x] = aq_blend565(row[x], oc, 232u, swap);
-                        }
-                    }
-                }
-            }
+        if (!l->has_lotus) continue;
+        const int radius = i ? 17 : 25;
+        const int cx = l->cx + (i ? -8 : 7);
+        const int v = dy + (i ? -6 : 7);
+        if (aq_abs(v) > radius) continue;
+        const int end = aq_min(hi, cx + radius);
+        for (int x = aq_max(lo, cx - radius); x <= end; ++x) {
+            const int u = x - cx;
+            const int d2 = u*u + v*v;
+            if (d2 > radius * radius) continue;
+            uint16_t c;
+            if (d2 < (i ? 11 : 22)) {
+                c = d2 < 5 ? 0xFFF3u : 0xFE04u;
+            } else if (aq_lotus_petal((u*237 + v*98 + 128) >> 8,
+                                      (v*237 - u*98 + 128) >> 8, radius*2/3)) {
+                c = aq_lerp565(i ? 0xFEF1u : 0xFBB6u, 0xFFFEu, aq_min(255, d2 * (i ? 2 : 1)));
+            } else if (aq_lotus_petal(u, v, radius)) {
+                c = aq_lerp565(i ? 0xABF1u : 0xA854u, i ? 0xFFFFu : 0xFF9Fu, (d2 * (i ? 7 : 3)) >> 3);
+            } else continue;
+            row[x] = swap ? aq_bswap(c) : c;
         }
     }
 }
@@ -2900,8 +3209,8 @@ JR_AQ_API void jr_aquarium_rows(uint16_t *dst, int y0, int nrows, bool swap_byte
         aq_render_kelp_row(row, y, lo, hi, swap_bytes);
         aq_render_wakes_row(row, y, lo, hi, swap_bytes);
 
-        /* 3. Bioluminescent drifting plankton motes (Abyss & Reef Night) */
-        aq_render_motes_row(row, y, lo, hi, swap_bytes);
+        /* 3. Plankton, bioluminescence or drifting petals */
+        aq_render_plankton_row(row, y, lo, hi, swap_bytes);
 
         /* 4. Up to 8 articulated procedural fish (bounding-box culled per row) */
         for (int i = 0; i < (int)s_aq.fish_count; ++i) {

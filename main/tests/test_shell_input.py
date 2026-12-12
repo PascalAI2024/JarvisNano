@@ -18,7 +18,7 @@ import tempfile
 
 
 def extract_function(source: str, name: str) -> str:
-    match = re.search(r"^static (?:void|bool) " + re.escape(name) + r"\(", source,
+    match = re.search(r"^(?:static )?(?:void|bool) " + re.escape(name) + r"\(", source,
                       re.MULTILINE)
     if not match:
         raise AssertionError(f"missing production helper: {name}")
@@ -88,7 +88,7 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
     validate_dispatch(source)
     helpers = "\n\n".join(extract_function(source, name) for name in (
         "shell_caption_space", "shell_vertical_navigation", "shell_dismiss",
-        "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "tilt_source",
+        "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "glass_vector", "tilt_source",
         "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
         "shell_apps_swipe", "shell_apps_tap", "shell_apps_input", "shell_apps_tilt"))
     axes = re.findall(r"^#define JR_TILT_IMU_[XY]_SIGN\s+[^\n]+", source, re.MULTILINE)

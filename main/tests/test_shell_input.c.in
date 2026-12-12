@@ -647,6 +647,26 @@ static void test_voice_navigation_rejections(void)
     s_pairing_claim_code = 0;
 }
 
+static void test_orientation(void)
+{
+    const int up[][2] = {{0, -1000}, {1000, 0}, {0, 1000}, {-1000, 0}};
+    tilt_available = true;
+    for (unsigned step = 1; step <= 4; ++step) {
+        const unsigned turn = step % 4;
+        const int gx = up[turn][0], gy = up[turn][1];
+        jr_display_orientation_sample(step * 1000, true, gx, gy);
+        jr_display_orientation_sample(step * 1000 + 500, true, gx, gy);
+        CHECK(jr_display_rotation() == step - 1, "no mid-frame turn");
+        latch_rotation();
+        CHECK(jr_display_rotation() == turn, "apply requested orientation at frame start");
+        tilt_x = gx;
+        tilt_y = -gy;
+        int x, y;
+        CHECK(tilt_source(&x, &y) && x == 0 && y == -1000, "UP stays up at %u", turn);
+    }
+    tilt_available = false;
+}
+
 int main(void)
 {
     test_detail_down_retains_panel();
@@ -659,6 +679,7 @@ int main(void)
     test_flip_privacy();
     test_voice_tour();
     test_voice_navigation_rejections();
+    test_orientation();
     if (g_failures) {
         printf("%d failure(s) of %d checks\n", g_failures, g_checks);
         return 1;

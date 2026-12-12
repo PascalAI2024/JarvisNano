@@ -62,7 +62,40 @@ Focus and Breathe require a physical tap. To change pages one-handed, hold the d
 
 **Glass 3 shade.** Tap the upper or lower part of the left arc to raise or lower volume by 10. The right arc does the same for brightness. Tap the microphone to toggle privacy or a blank area to dismiss. The shortcut buttons appear when the panel is clear. A physical tap on Focus starts a silent 25-minute session. Breathe starts four silent box breathing cycles. An active desk mode or ringing timer takes precedence.
 
-**Nano Reef.** Tap to drop food. Swipe left or right to change habitat, up to clear algae or stir bubbles on clean glass, and down to return. The paired Command Deck can aim a drop with `POST /api/aquarium?action=feed&x=233&y=180` using the usual control headers. Supply both pixel coordinates inside the circular 466 × 466 display or omit both for the standard feed. Invalid coordinates return 400. A targeted feed returns 409 when the aquarium is hidden (`display.aquarium_visible` is false in `/api/cockpit`). A busy tank returns 503.
+#### Nano Reef
+
+![Reef, Abyss and Koi rendered by the firmware with the same sample fish](../images/showcase/nano-habitats.png)
+
+**Reef · Abyss · Koi** — Swipe left or right to change habitat. Watch the drifting points of light. Eight small patches of plankton evolve independently using Conway’s Game of Life. Fish can graze through them.
+
+| Gesture | What to watch for |
+|---|---|
+| Tap the water | Food drops and a fresh colony blooms at your fingertip. |
+| Tilt gently | The colonies drift with the current. |
+| Shake | Bubbles rise and the colonies reseed. A ringing timer or active voice turn takes priority. |
+| Swipe up | Clear algae or stir bubbles if the glass is clean. |
+| Swipe down | Leave the tank. |
+
+<details>
+<summary>Meet all eight species</summary>
+
+![Eight aquatic species rendered by Nano](../images/showcase/nano-species.png)
+
+| From left to right | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Top | Clownfish | Blue tang | Neon tetra | Golden koi |
+| Bottom | Mandarin dragonet | Moon jelly | Manta ray | Seahorse |
+
+This view shows the firmware’s pixels at 3×. Watch for the jelly’s trailing filaments and the manta’s wingbeats.
+
+</details>
+
+<details>
+<summary>Feed from the paired Command Deck</summary>
+
+Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers. Use both coordinates inside the 466 × 466 circle or omit both for a standard feed. Coordinates follow the upright view even when the case turns. Invalid coordinates return 400. A targeted feed returns 409 if `display.aquarium_visible` is false in `/api/cockpit`. A busy tank returns 503.
+
+</details>
 
 ### 2.3 Body (QMI8658C accelerometer)
 
@@ -72,6 +105,9 @@ Focus and Breathe require a physical tap. To change pages one-handed, hold the d
 | **Shake** (2 polls, 1.5 s cooldown) | Dismiss a ringing timer, cancel the active voice turn or stir bubbles in the open aquarium, in that order. |
 | **Lift after rest** | Weather glance (8 s) while awake/resting; wakes the ESP32-S3 from deep sleep via QMI8658 Wake-on-Motion (`INT1 → GPIO21`). |
 | **Tilt** | Scroll one page at a time in Apps. Elsewhere, tilt shifts the Home wave and rings, watch reflections, stars and aquarium scenery. |
+| **Turn the case** | Stand the Nano on another edge for about half a second. The picture turns in 90° steps. Laying it flat, balancing it diagonally or shaking it keeps the last clear direction. |
+
+Swipe from the top **as you see it**. Each touch keeps its starting orientation until you lift your finger. The paired mirror stays upright. Check `display.rotation_deg` in `/api/cockpit` for the angle applied to the physical glass.
 
 ---
 

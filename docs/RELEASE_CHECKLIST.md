@@ -99,14 +99,22 @@ target is the Waveshare ESP32-S3-Touch-AMOLED-1.75C.
 
 ## 6. Voice
 
-- [ ] Gemini text cycle succeeds:
+- [ ] With a physical privacy mute active, paired `jarvisctl.py listen`,
+      `say` and `live-device.py gemini-cycle` fail without unmuting.
+      A valid paired `POST /api/debug/say` returns HTTP 409 and no queued
+      prompt plays on resume.
+- [ ] Turn Nano face up. If still muted, hold the centre of the glass for
+      one second. Wait for Listening before `say`, then let the reply finish
+      before running the full cycle.
 
   ```bash
-  scripts/live-device.py gemini-cycle --host "$JARVIS_DEVICE_HOST" --text "Say one short sentence." --report
+  python3 scripts/jarvisctl.py listen
+  python3 scripts/jarvisctl.py say "Say hello."
+  python3 scripts/live-device.py gemini-cycle --host "$JARVIS_DEVICE_HOST" --text "Say one short sentence." --report
   ```
 
 - [ ] Physical voice session sends ES7210 codec frames.
-- [ ] Gemini returns `audio_parts > 0`.
+- [ ] `audio_chunks` increases for each reply and the cycle returns to Listening.
 - [ ] ES8311 playback is proven by audible output or a documented loopback/tone
       route.
 - [ ] Face state follows session state within 250 ms.

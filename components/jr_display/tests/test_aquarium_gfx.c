@@ -74,6 +74,94 @@ static void test_motion(void)
     CHECK((uint16_t)(jelly->pulse_q8 - pulse) == 5 * 512);
 }
 
+/* Render real, frozen poses at the centre, where the panel cannot hide a
+ * clipped fin. The reference row bypasses just the species bounding box.
+ * Draw the production row in two pieces to exercise the panel clip too. */
+static uint32_t check_pose(aq_fish_sim_t pose, int phase)
+{
+    enum { C = JR_AQ_CX, LO = C - 76, HI = C + 76, WATER = 0x0084 };
+    uint16_t right[JR_AQ_W], left[JR_AQ_W], reference[JR_AQ_W];
+    aq_fish_sim_t wide = pose;
+    const int nose = pose.facing > 0 ? pose.bx1 - C : C - pose.bx0;
+    const int tail = pose.facing > 0 ? C - pose.bx0 : pose.bx1 - C;
+    wide.bx0 = wide.by0 = LO;
+    wide.bx1 = wide.by1 = HI;
+    unsigned visible = 0, clipped = 0, mirrored = 0;
+    int dx = 0, dy = 0;
+    uint32_t hash = 2166136261u;
+    CHECK(pose.active && pose.fx == C && pose.fy == C);
+    CHECK(pose.bx0 > LO && pose.bx1 < HI && pose.by0 > LO && pose.by1 < HI);
+    for (int y = LO; y <= HI; ++y) {
+        for (int x = LO; x <= HI; ++x) right[x] = left[x] = WATER;
+        for (int facing = 1; facing >= -1; facing -= 2) {
+            uint16_t *row = facing > 0 ? right : left;
+            for (int x = LO; x <= HI; ++x) reference[x] = WATER;
+            pose.facing = wide.facing = facing;
+            pose.bx0 = C - (facing > 0 ? tail : nose);
+            pose.bx1 = C + (facing > 0 ? nose : tail);
+            aq_render_fish_row(reference, y, LO, HI, &wide, false);
+            aq_render_fish_row(row, y, C, HI, &pose, false);
+            aq_render_fish_row(row, y, LO, C - 1, &pose, false);
+            for (int x = LO; x <= HI; ++x) {
+                if (row[x] != reference[x]) {
+                    ++clipped;
+                    dx = aq_max(dx, aq_max(pose.bx0 - x, x - pose.bx1));
+                    dy = aq_max(dy, aq_max(pose.by0 - y, y - pose.by1));
+                }
+                if (facing == 1) {
+                    visible += row[x] != WATER;
+                    hash = (hash ^ row[x]) * 16777619u;
+                } else if (!(pose.x_q8 & 255)) {
+                    mirrored += left[x] != right[2 * C - x];
+                }
+            }
+        }
+    }
+    if (clipped || mirrored || visible < 20) {
+        printf("species %u stage %u pose %d: %u visible, %u mirrored errors, "
+               "%u clipped (extra x=%d y=%d)\n", pose.species, pose.stage,
+               phase, visible, mirrored, clipped, dx, dy);
+    }
+    CHECK(!clipped && !mirrored && visible >= 20);
+    return hash;
+}
+
+static void test_fish_poses(void)
+{
+    jr_display_aq_state_t state = tank;
+    const uint32_t now = 1152;
+    for (int stage = 0; stage < 4; ++stage) {
+        memset(&s_aq, 0, sizeof s_aq);
+        for (int i = 0; i < 8; ++i) {
+            state.fish[i].species = i;
+            state.fish[i].stage = stage;
+        }
+        jr_aquarium_step(now, 0, 0, &state);
+        uint32_t first[8] = {0};
+        for (int pose = 0; pose < 8; ++pose) {
+            for (int i = 0; i < 8; ++i) {
+                aq_fish_sim_t *f = &s_aq.fish[i];
+                f->x_q8 = JR_AQ_CX * 256 + (pose >= 4 ? 255 : 0);
+                f->y_q8 = JR_AQ_CY * 256 + (pose >= 4 ? 255 : 0);
+                f->vx_q8 = 320;
+                f->vy_q8 = (pose & 2) ? 240 : -240;
+                f->pulse_q8 = (pose & 1) ? 0xc000 : 0x4000;
+                f->tail_q8 = (pose & 4) ? (uint16_t)(f->pulse_q8 ^ 0x8000) : f->pulse_q8;
+            }
+            /* Zero elapsed time refreshes the production bounds and cached
+             * bend, pitch, glow and scale without moving our subjects. */
+            jr_aquarium_step(now, 0, 0, &state);
+            for (int i = 0; i < 8; ++i) {
+                const aq_fish_sim_t *f = &s_aq.fish[i];
+                CHECK(f->species == i && f->stage == stage && aq_abs(f->pulse_q8_val) == 128);
+                const uint32_t hash = check_pose(*f, pose);
+                if (pose == 0) first[i] = hash;
+                if (pose == 1) CHECK(hash != first[i]);
+            }
+        }
+    }
+}
+
 static int pellets_left(void)
 {
     int count = 0;
@@ -179,6 +267,120 @@ static void test_lighting_after_biome_change(void)
     CHECK(!s_aq.is_night);
 }
 
+static void test_life_rules(void)
+{
+    const uint8_t line[8] = {0, 0, 0, 0x1c};
+    const uint8_t upright[8] = {0, 0, 8, 8, 8};
+    const uint8_t edge[8] = {7};
+    const uint8_t pair[8] = {2, 2};
+    const uint8_t empty[8] = {0};
+    uint8_t a[8], b[8];
+    CHECK(aq_life_next(line, a) == 3 && !memcmp(a, upright, sizeof a));
+    CHECK(aq_life_next(a, b) == 3 && !memcmp(b, line, sizeof b));
+    CHECK(aq_life_next(edge, a) == 2 && !memcmp(a, pair, sizeof a));
+    CHECK(aq_life_next(a, b) == 0 && !memcmp(b, empty, sizeof b));
+    /* Every centre state and every arrangement of its eight neighbours. */
+    unsigned wrong = 0;
+    for (unsigned patch = 0; patch < 512; ++patch) {
+        uint8_t src[8] = {0};
+        int neighbours = 0;
+        for (int bit = 0; bit < 9; ++bit) {
+            if (patch & (1u << bit)) {
+                src[2 + bit / 3] |= 1u << (2 + bit % 3);
+                neighbours += bit != 4;
+            }
+        }
+        aq_life_next(src, a);
+        const bool expected = neighbours == 3 || (neighbours == 2 && (patch & 16));
+        wrong += ((a[3] & 8) != 0) != expected;
+    }
+    CHECK(wrong == 0);
+}
+
+static void test_plankton_inputs(void)
+{
+    memset(&s_aq, 0, sizeof s_aq);
+    jr_display_aq_state_t quiet = tank;
+    quiet.fish_count = 0;
+    jr_aquarium_step(1000, 0, 0, &quiet);
+    aq_ctx_t start = s_aq;
+    jr_aquarium_step(1042, -256, -256, &quiet);
+    const aq_colony_t left = s_aq.plankton.colonies[0];
+    s_aq = start;
+    jr_aquarium_step(1042, 256, 256, &quiet);
+    const aq_colony_t right = s_aq.plankton.colonies[0];
+    CHECK(left.x_q8 < right.x_q8 && left.y_q8 < right.y_q8);
+
+    jr_aquarium_tap(233, 185);
+    jr_aquarium_step(1084, 0, 0, &quiet);
+    const aq_colony_t *bloom = &s_aq.plankton.colonies[AQ_COLONIES - 1];
+    CHECK(aq_abs((bloom->x_q8 >> 8) - 233) < 3 && aq_abs((bloom->y_q8 >> 8) - 185) < 3);
+    CHECK(pellets_left() == 3);
+    for (int k = 1; k <= 6; ++k) jr_aquarium_step(1084 + k * 42, 0, 0, &quiet);
+    const aq_spore_t *first = &s_aq.plankton.dots[0];
+    CHECK(first->alpha > 32 && aq_abs(first->x4 / 4 - 233) < 46 && aq_abs(first->y4 / 4 - 185) < 46);
+    const aq_plankton_t before = s_aq.plankton;
+    jr_aquarium_shake();
+    jr_aquarium_step(1378, 0, 0, &quiet);
+    for (int i = 0; i < AQ_COLONIES; ++i) {
+        const aq_colony_t *c = &s_aq.plankton.colonies[i];
+        CHECK(c->generation == before.colonies[i].generation + 1 && c->age_ms == 0);
+        CHECK(!memcmp(c->prev, before.colonies[i].live, sizeof c->prev));
+    }
+}
+
+/* Verify the sparse draw index without a wall-clock threshold. Each centre
+ * occurs once and intersects at most fifteen scanlines. */
+static bool plankton_index_valid(void)
+{
+    const aq_plankton_t *p = &s_aq.plankton;
+    bool seen[AQ_MAX_SPORES] = {false};
+    int count = 0;
+    if (!p->count || p->count > AQ_MAX_SPORES) return false;
+    for (size_t band = 0; band < sizeof p->bands; ++band) {
+        for (int n = p->bands[band]; n; ) {
+            if (n > p->count || seen[n - 1]) return false;
+            seen[n - 1] = true;
+            ++count;
+            const aq_spore_t *m = &p->dots[n - 1];
+            if ((size_t)(m->y4 >> 5) != band || m->radius > 7 || !m->alpha) return false;
+            n = m->next;
+        }
+    }
+    return count == p->count;
+}
+
+static void test_plankton_clock_and_limits(void)
+{
+    const uint32_t begin = UINT32_MAX - 11111u;
+    memset(&s_aq, 0, sizeof s_aq);
+    const unsigned alloc_before = allocations;
+    jr_display_aq_state_t state = tank;
+    unsigned invalid = 0, turns = 0;
+    uint8_t generation = 0;
+    for (unsigned k = 0; k < 2400; ++k) {
+        state.biome = (k / 200) % 3;
+        if (k % 119 == 21) jr_aquarium_tap(233, 183);
+        if (k % 349 == 67) jr_aquarium_shake();
+        jr_aquarium_step(begin + k * 42, aq_sin(k) >> 6, aq_cos(k) >> 6, &state);
+        invalid += !plankton_index_valid();
+        turns += generation != s_aq.plankton.colonies[0].generation;
+        generation = s_aq.plankton.colonies[0].generation;
+    }
+    CHECK(!invalid && turns > 140 && turns < 205);
+    CHECK(allocations == alloc_before && sizeof(aq_plankton_t) <= 2048);
+    /* The fish and shake stop when their wall-time leases expire. Isolate
+     * the plankton clock from those external forces before simulating sleep. */
+    state.fish_count = 0;
+    s_aq.shake_ms = 0;
+    const aq_ctx_t saved = s_aq;
+    jr_aquarium_step(begin + 2400u * 42u, 0, 0, &state);
+    const aq_plankton_t expected = s_aq.plankton;
+    s_aq = saved;
+    jr_aquarium_step(begin + 2400u * 42u + 60000u, 0, 0, &state);
+    CHECK(!memcmp(&expected, &s_aq.plankton, sizeof expected));
+}
+
 /* Compare the entire frame to the panel's 12-row strips, and again in
  * reverse order with byte swapping and a different strip height. */
 static void test_render(int biome, int hour)
@@ -200,6 +402,17 @@ static void test_render(int biome, int hour)
     memcpy(&frozen, &s_aq, sizeof frozen);
     memset(frame, 0xa5, sizeof frame);
     jr_aquarium_rows(frame, 0, JR_AQ_H, false);
+    /* Prove the strip equality checks include visible living cells. */
+    memset(s_aq.plankton.bands, 0, sizeof s_aq.plankton.bands);
+    unsigned changed = 0;
+    for (int y = 0; y < JR_AQ_H; y += 12) {
+        const int n = aq_min(12, JR_AQ_H - y);
+        memset(strip, 0xa5, sizeof strip);
+        jr_aquarium_rows(strip, y, n, false);
+        for (int i = 0; i < n * JR_AQ_W; ++i) changed += strip[i] != frame[y * JR_AQ_W + i];
+    }
+    CHECK(changed > 150);
+    s_aq.plankton = frozen.plankton;
     tetra->heart_alpha = 0;
     jr_aquarium_rows(strip, tetra->heart_y, 1, false);
     CHECK(frame[tetra->heart_y * JR_AQ_W + tetra->fx] != strip[tetra->fx]);
@@ -237,9 +450,13 @@ int main(void)
 {
     test_storage();
     test_motion();
+    test_fish_poses();
     test_feeding();
     test_edge_and_resume();
     test_lighting_after_biome_change();
+    test_life_rules();
+    test_plankton_inputs();
+    test_plankton_clock_and_limits();
     test_render(AQ_BIOME_REEF, 14);
     test_render(AQ_BIOME_REEF, 23);
     test_render(AQ_BIOME_ABYSS, 7);

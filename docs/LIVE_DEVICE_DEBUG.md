@@ -23,6 +23,10 @@ logs outside the repository.
 
 ## Core commands
 
+Use a paired host for voice commands. **Before `say` or `gemini-cycle`, turn
+Nano face up.** If still muted, hold the centre of the glass for one second
+and wait for Listening. A hold while already listening will mute it.
+
 ```bash
 # Timestamped health/report capture
 python3 scripts/live-device.py report --host "$JARVIS_DEVICE_HOST"
@@ -37,8 +41,14 @@ python3 scripts/jarvisctl.py gestures 80
 # Bounded incident log
 python3 scripts/jarvisctl.py logs 131072
 
-# Audio metadata and optional bounded diagnostic turn
+# Audio metadata
 python3 scripts/live-device.py audio --host "$JARVIS_DEVICE_HOST" --seconds 5
+
+# Quick check between turns. Wait for Listening before sending text.
+python3 scripts/jarvisctl.py listen
+python3 scripts/jarvisctl.py say 'Say one short sentence.'
+
+# Alternatively, check a full turn and save a report
 python3 scripts/live-device.py gemini-cycle \
   --host "$JARVIS_DEVICE_HOST" \
   --text 'Say one short sentence.' \
@@ -47,6 +57,12 @@ python3 scripts/live-device.py gemini-cycle \
 # Observe without mutating
 python3 scripts/live-device.py watch --host "$JARVIS_DEVICE_HOST"
 ```
+
+`listen` checks readiness and can resume an idle session. `say` waits up to
+30 seconds for fresh reply audio. `gemini-cycle --text` also waits for the
+session to return to Listening and leaves it awake. All three stop on privacy
+mute. The firmware rejects a muted `POST /api/debug/say` with HTTP 409.
+`jarvisctl.py mute` deliberately sets the privacy latch. Resume on the glass.
 
 Reports and local display captures land under `.build_logs/live-device/`, which
 is ignored. Redact addresses, SSIDs, MACs, tokens, endpoints, and device-specific
@@ -61,7 +77,7 @@ server activity detection, and stable generations. During a clean natural turn:
 
 - codec reads and transmitted frames increase;
 - `tx_drops`, transport deaths, parse errors, and allocation failures do not;
-- `audio_parts` increases during the answer;
+- `audio_chunks` increases during the answer;
 - the device returns to Listening after completion or interruption;
 - deliberate hold/flip privacy remains set across reconnect, operator, and
   repair actions.

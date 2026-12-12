@@ -18,6 +18,7 @@
  */
 #include "unity.h"
 #include "jr_transport/gemini_live.h"
+#include "../components/jr_transport/src/ws_rx.h"
 #include "jr_core/monitors.h"
 #include "fake_ws_transport.h"
 #include "fake_clock.h"
@@ -1165,9 +1166,99 @@ static void test_split_brain_uplink_dead_downlink_alive(void)
     jr_gemini_client_deinit(&c);
 }
 
+static unsigned rx_allocations;
+static void *rx_count_alloc(size_t bytes)
+{
+    ++rx_allocations;
+    return malloc(bytes);
+}
+
+static void *rx_no_memory(size_t bytes)
+{
+    (void)bytes;
+    return NULL;
+}
+
+static void test_rx_one_allocation_transferred_to_consumer(void)
+{
+    /* 36,136 bytes of audio JSON delivered in the device's 4 KiB reads. */
+    static char payload[36136];
+    for (size_t i = 0; i < sizeof payload; ++i) { payload[i] = (char)('A' + i % 26); }
+    jr_ws_rx_t rx = {0};
+    unsigned drops = 0;
+    rx_allocations = 0;
+    char *first = NULL, *frame = NULL;
+    for (int off = 0; off < (int)sizeof payload; off += 4096) {
+        int left = (int)sizeof payload - off;
+        frame = jr_ws_rx_accept(&rx, sizeof payload, off, payload + off,
+                                left > 4096 ? 4096 : left, rx_count_alloc, &drops);
+        if (off == 0) { first = rx.data; }
+        if (left > 4096) { TEST_ASSERT_NULL(frame); }
+    }
+    TEST_ASSERT_EQUAL_UINT(1, rx_allocations);
+    TEST_ASSERT_NOT_NULL(frame);
+    TEST_ASSERT_EQUAL_PTR(first, frame);
+    TEST_ASSERT_NULL(rx.data);
+    TEST_ASSERT_EQUAL_UINT(0, rx.have);
+    /* A later single-event message and session reset cannot overwrite or
+     * free a frame which the queue owns. */
+    char *next = jr_ws_rx_accept(&rx, 2, 0, "{}", 2, rx_count_alloc, &drops);
+    jr_ws_rx_reset(&rx);
+    TEST_ASSERT_EQUAL_STRING("{}", next);
+    TEST_ASSERT_EQUAL_UINT(2, rx_allocations);
+    TEST_ASSERT_EQUAL_UINT(0, drops);
+    TEST_ASSERT_EQUAL_MEMORY(payload, frame, sizeof payload);
+    TEST_ASSERT_EQUAL_CHAR('\0', frame[sizeof payload]);
+    free(next);
+    free(frame);
+}
+
+static void test_rx_rejects_broken_or_stale_assembly(void)
+{
+    jr_ws_rx_t rx = {0};
+    unsigned drops = 0;
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 0, "ab", 2, malloc, &drops));
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 4, "ef", 2, malloc, &drops)); /* gap */
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 0, "ab", 2, malloc, &drops));
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 5, 2, "cde", 3, malloc, &drops)); /* new length */
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 0, "ab", 2, malloc, &drops));
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 1, "bcdef", 5, malloc, &drops)); /* overlap */
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 3, 0, "long", 4, malloc, &drops));
+    TEST_ASSERT_EQUAL_UINT(4, drops);
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 0, "ab", 2, malloc, &drops));
+    jr_ws_rx_reset(&rx); /* disconnect between fragments */
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 2, "cdef", 4, malloc, &drops));
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 6, 0, "ab", 2, malloc, &drops));
+    char *fresh = jr_ws_rx_accept(&rx, 3, 0, "new", 3, malloc, &drops);
+    TEST_ASSERT_EQUAL_STRING("new", fresh);
+    TEST_ASSERT_EQUAL_UINT(5, drops);
+    free(fresh);
+}
+
+static void test_rx_budget_and_oom_drop_once_then_recover(void)
+{
+    jr_ws_rx_t rx = {0};
+    unsigned drops = 0;
+    rx_allocations = 0;
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, JR_GEMINI_RX_MAX, 0, "a", 1, rx_count_alloc, &drops));
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, JR_GEMINI_RX_MAX, 1, "b", 1, rx_count_alloc, &drops));
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 4, 0, "ab", 2, rx_no_memory, &drops));
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, 4, 2, "cd", 2, rx_count_alloc, &drops));
+    TEST_ASSERT_EQUAL_UINT(0, rx_allocations);
+    TEST_ASSERT_EQUAL_UINT(2, drops);
+    TEST_ASSERT_NULL(jr_ws_rx_accept(&rx, JR_GEMINI_RX_MAX - 1, 0, "a", 1, rx_count_alloc, &drops));
+    TEST_ASSERT_NOT_NULL(rx.data);
+    TEST_ASSERT_EQUAL_UINT(1, rx_allocations);
+    jr_ws_rx_reset(&rx);
+    TEST_ASSERT_NULL(rx.data);
+}
+
 /* ---- registration (called from test_core.c main, inside UNITY_BEGIN/END) ---- */
 void transport_tests_run(void)
 {
+    RUN_TEST(test_rx_one_allocation_transferred_to_consumer);
+    RUN_TEST(test_rx_rejects_broken_or_stale_assembly);
+    RUN_TEST(test_rx_budget_and_oom_drop_once_then_recover);
     /* builders */
     RUN_TEST(test_setup_model_pinned);
     RUN_TEST(test_model_fallback_pinned);

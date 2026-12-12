@@ -374,6 +374,11 @@ static esp_err_t say_get_handler(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid ?text= encoding");
         return ESP_OK;
     }
+    if (atomic_load(&s_voice_privacy_paused) || s_flip_muted) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"privacy muted\"}");
+    }
     /* Hand off to the single-writer app task. Never report success when the
      * queue/task is unavailable; diagnostics must describe reality. */
     if (s_say_q == NULL || !s_voice_task_running ||
@@ -4801,7 +4806,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"expression_active\":%s,\"render_frames\":%u,"
         "\"actual_fps\":%u,\"render_frame_us\":%u,"
         "\"flush_completions\":%u,\"flush_errors\":%u,"
-        "\"requested_face\":%d,\"applied_face\":%d,"
+        "\"rotation_deg\":%u,\"requested_face\":%d,\"applied_face\":%d,"
         "\"canvas_active\":%s,\"canvas_ttl_ms\":%u,\"expressions\":true,"
         "\"choices_active\":%s,\"space\":\"%s\",\"watch_style\":\"%s\","
         "\"hbm\":%s,\"holo\":%s,\"hud\":%s,\"glass3_mode\":\"%s\","
@@ -4887,6 +4892,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         (unsigned)display.render_frame_us,
         (unsigned)display.flush_completions,
         (unsigned)display.flush_errors,
+        (unsigned)jr_display_rotation() * 90U,
         (int)display.requested_face, (int)display.applied_face,
         canvas_left ? "true" : "false", (unsigned)canvas_left,
         jr_display_choices_active() ? "true" : "false",

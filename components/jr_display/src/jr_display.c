@@ -20,6 +20,7 @@
 #include "showpiece_gfx.h"
 #include "glass3_ring.h"
 #include "glass3_screens.h"
+#include "upright.h"
 #if !defined(ESP_PLATFORM) && !defined(JR_DISPLAY_LINK_AQUARIUM_GFX)
 #define JR_AQ_API static
 #include "aquarium_gfx.h"
@@ -1091,13 +1092,13 @@ static void dial_cache_release(void);
  * only under the render lock like s_dial_blit, so a strip never sees it flip
  * mid-frame. A hidden anim invalidates nothing, so while parked the presenter
  * refreshes the glass every pass (see display_task) or the screen freezes.
- * The face state machine keeps running underneath: apply_face and
- * program_segment still bind and program the requested face, and anim_run is
- * the one place that starts and shows it, so unparking brings up the face
- * requested now, not the one that was up when the screen was entered. */
+ * Data screens keep the requested clip programmed. The procedural Home wave
+ * only needs the logical voice state, so defer its potentially cold clip
+ * read until a screen actually needs the face. */
 static bool s_parked;
 enum { PARK_NONE, PARK_DATA, PARK_VOICE };
 static int  s_park_want;
+static atomic_bool s_wave_obscured;   /* render-owned transition and sheet state */
 static int  s_space_black;   /* 0..256: how far the backdrop has gone to black */
 
 /* The dial copy takes the span of each row. The panel is round: the four corners of the 466 x 466
@@ -2994,6 +2995,7 @@ esp_err_t jr_display_set_brightness(uint8_t percent)
 }
 
 static uint8_t s_render_fps = JR_DISPLAY_RENDER_FPS;   /* any task (atomic) */
+static atomic_bool s_presenter_boost;
 
 esp_err_t jr_display_set_render_fps(uint8_t fps)
 {
@@ -3011,7 +3013,7 @@ esp_err_t jr_display_set_render_fps(uint8_t fps)
     if (gfx == NULL) {
         return ESP_OK;   /* not up yet: init reads s_render_fps */
     }
-    return gfx_emote_set_fps(gfx, fps);
+    return gfx_emote_set_fps(gfx, atomic_load(&s_presenter_boost) ? JR_DISPLAY_RENDER_FPS : fps);
 }
 
 uint8_t jr_display_render_fps(void)
@@ -4880,8 +4882,9 @@ static bool voice_backdrop_hidden(uint32_t cmd)
 {
     const jr_face_t face = (jr_face_t)((cmd & JR_DISPLAY_CMD_FACE_MASK) >>
                                       JR_DISPLAY_CMD_FACE_SHIFT);
-    return (face == JR_FACE_LISTENING || face == JR_FACE_THINKING || face == JR_FACE_SPEAKING) &&
-           jr_display_render_fps() == JR_DISPLAY_RENDER_FPS && !sp_privacy_muted() &&
+    return (face == JR_FACE_LINKING || face == JR_FACE_LISTENING ||
+            face == JR_FACE_THINKING || face == JR_FACE_SPEAKING) &&
+           !(cmd & JR_DISPLAY_CMD_BLANK) && !sp_privacy_muted() &&
            jr_display_hud_enabled() && jr_display_holo_get() &&
            jr_display_glass3_get() == JR_GLASS3_AUTO &&
            (__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) & (NAV_SPACE_MASK | NAV_OVL_MASK)) ==
@@ -4901,6 +4904,16 @@ static bool surface_blocks_park(int park)
         !(park == PARK_VOICE && s_surface.kind == JR_DISPLAY_SURFACE_EXPRESSION);
     taskEXIT_CRITICAL(&s_surface_mux);
     return blocks;
+}
+
+/* Check coverage on the first voice request too. A quiet Home has no
+ * running frame timer to publish PARK_VOICE before the presenter wakes. */
+static bool voice_wave_covers_face(uint32_t request)
+{
+    return !atomic_load_explicit(&s_wave_obscured, memory_order_acquire) &&
+           !jr_display_canvas_active() &&
+           diag_load(&s_display.test_pattern) == JR_DISPLAY_TEST_OFF &&
+           voice_backdrop_hidden(request) && !surface_blocks_park(PARK_VOICE);
 }
 
 /* Advance every shell ease. Called once per frame from overlay_fade_tick, on
@@ -5310,15 +5323,17 @@ static void sp_fade_tick(uint32_t now_ms, uint32_t dt_ms, int cstep)
 
     /* A settled black data screen or full-screen voice wave covers the
      * entire face. Any takeover returns the backdrop to its usual owner. */
+    atomic_store_explicit(&s_wave_obscured,
+                          s_space_to != JR_DISPLAY_SPACE_JARVIS || black || s_watch_s ||
+                          s_detail_ease || s_shade_ease || s_canvas_ease || s_ask_ease ||
+                          transition_in_flight(), memory_order_release);
     int park = PARK_NONE;
     if (to_black && black >= 256 && (from_black || s_space_prog >= 256)) {
         park = PARK_DATA;
-    } else if (s_space_to == JR_DISPLAY_SPACE_JARVIS && !black && !s_watch_s &&
-               !s_detail_ease && !s_shade_ease && !transition_in_flight() &&
-               voice_backdrop_hidden(__atomic_load_n(&s_display.requested_word, __ATOMIC_ACQUIRE))) {
+    } else if (voice_wave_covers_face(__atomic_load_n(&s_display.requested_word, __ATOMIC_ACQUIRE))) {
         park = PARK_VOICE;
     }
-    if (park && (s_canvas_ease || s_ask_ease || jr_display_canvas_active() ||
+    if (park == PARK_DATA && (s_canvas_ease || s_ask_ease || jr_display_canvas_active() ||
                  surface_blocks_park(park) ||
                  diag_load(&s_display.test_pattern) != JR_DISPLAY_TEST_OFF)) {
         park = PARK_NONE;
@@ -6146,6 +6161,47 @@ static volatile uint32_t s_tilt_word;         /* jr_tilt_pack(x, y); httpd reads
 void jr_display_set_tilt_source(jr_display_tilt_fn_t fn)
 {
     __atomic_store_n(&s_tilt_src, fn, __ATOMIC_RELEASE);
+}
+
+static _Atomic uint8_t s_wanted_turn, s_applied_turn;
+static uint16_t *s_turn_scratch; /* render task only, at most one strip */
+
+uint8_t jr_display_rotation(void)
+{
+    return atomic_load(&s_applied_turn);
+}
+
+void jr_display_orientation_sample(uint32_t now, bool valid, int x_mg, int y_mg)
+{
+    static jr_upright_t filter; /* sampled by the owner loop only */
+    const uint8_t before = atomic_load(&s_wanted_turn);
+    const uint8_t turn = jr_upright_step(&filter, now, valid, x_mg, y_mg, before);
+    if (before == turn) return;
+    filter.pending = false;
+    atomic_store(&s_wanted_turn, turn);
+    /* Wake even a still dial. A sleeping panel picks it up on wake. */
+    if ((diag_load(&s_panel_off) & 3U) == 0U) {
+        diag_store(&s_display.snapshot_refresh_requested, 1U);
+        nav_wake();
+    }
+}
+
+static void latch_rotation(void)
+{
+    const uint8_t turn = atomic_load(&s_wanted_turn);
+    if (turn == jr_display_rotation()) return;
+    if (turn && !s_turn_scratch) {
+        s_turn_scratch = heap_caps_malloc(HUD_W * JR_DISPLAY_STRIP_ROWS * sizeof(uint16_t),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_turn_scratch) {
+            /* Low memory must leave both the display and touch in sync.
+             * Re-arm the dwell instead of retrying allocation every frame. */
+            atomic_store(&s_wanted_turn, jr_display_rotation());
+            return;
+        }
+    }
+    jr_tilt_reset(&s_tilt);
+    atomic_store(&s_applied_turn, turn);
 }
 
 static void tilt_tick(uint32_t now_ms)
@@ -13072,6 +13128,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
      * strips composite at one level (no banding across strip seams). */
     const bool frame_start = x1 == 0 && y1 == 0;
     if (frame_start) {
+        if (x2 == HUD_W) latch_rotation();
         s_aq_composed = false;
         s_watch_still = watch_should_rest_still(ctx);
         overlay_fade_tick();
@@ -13151,6 +13208,23 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     }
     const bool private_strip = !foreground && x1 == 0 && x2 == HUD_W &&
         pairing_panel_strip(ctx->board.swap_color_bytes, y1, y2, outbound);
+    /* Transform last, after all compositing. The original DMA buffer still
+     * goes to the panel. No panel register changes or extra framebuffer. */
+    jr_strip_rect_t rect = {x1, y1, x2, y2};
+    const uint16_t *logical = outbound;
+    const uint8_t turn = jr_display_rotation();
+    if (turn != 0) {
+        const size_t count = (size_t)(x2 - x1) * (y2 - y1);
+        if (count > HUD_W * JR_DISPLAY_STRIP_ROWS || !s_turn_scratch) {
+            diag_store(&ctx->snapshot_frame_dropped, 1U);
+            diag_inc(&ctx->flush_errors);
+            (void)gfx_disp_flush_ready(disp, true);
+            return;
+        }
+        memcpy(s_turn_scratch, outbound, count * sizeof(uint16_t));
+        logical = s_turn_scratch;
+        rect = jr_upright_strip(turn, HUD_W, rect, logical, outbound);
+    }
     render_account(ctx, frame_start, (uint32_t)(esp_timer_get_time() - t0),
                    (uint32_t)(t0 / 1000));
     /* Wave 2 / Glass 3.7: 60 Hz V-blank TE sync right before strip 0 submission
@@ -13185,8 +13259,8 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
         return;
     }
     diag_inc(&ctx->flush_submissions);
-    esp_err_t err = esp_lcd_panel_draw_bitmap(ctx->board.panel, x1, y1, x2, y2,
-                                              outbound);
+    esp_err_t err = esp_lcd_panel_draw_bitmap(ctx->board.panel, rect.x1, rect.y1,
+                                             rect.x2, rect.y2, outbound);
     if (err != ESP_OK) {
         const uint32_t flags = __atomic_fetch_or(&tag->flags, TRANSFER_FAILED, __ATOMIC_ACQ_REL);
         transfer_discard_failed(ctx);
@@ -13201,7 +13275,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     }
     __atomic_fetch_or(&tag->flags, TRANSFER_OK, __ATOMIC_ACQ_REL);
     transfer_publish(ctx, tag);
-    snapshot_record_flush(ctx, x1, y1, x2, y2, outbound, private_strip);
+    snapshot_record_flush(ctx, x1, y1, x2, y2, logical, private_strip);
     if (x2 == HUD_W && y2 >= HUD_H) {
         dip_frame_done();      /* the last strip of a frame is submitted: the panel dip may end its dark */
         cine_frame_done();     /* advance IRIS/GLIDE capture -> animate at exact frame boundary */
@@ -13277,19 +13351,20 @@ static uint32_t rest_rim_key(const jr_display_ctx_t *ctx)
            (diag_load(&ctx->flush_errors) << 10);
 }
 
+static bool presenter_fast(void)
+{
+    return transition_in_flight() || jr_display_aquarium_active() || jr_display_expression_active();
+}
+
 static bool presenter_ticks_the_glass(void)
 {
     if (sp_stopwatch_running() || jr_display_boot_ignition_active() ||
         s_boot_ign_ease > 0 || jr_display_desk_mode_active() ||
-        transition_in_flight() || jr_display_gist_active() ||
-        jr_display_aquarium_active()) {
+        presenter_fast() || jr_display_gist_active()) {
         s_still_key = UINT32_MAX;
         return true;
     }
-    /* Studio reactions may sit on a quiet or muted clip whose own timer is
-     * slower than the presenter. Keep them at the current display cadence. */
-    if (!(s_dial_blit || s_parked || __atomic_load_n(&s_watch_tick, __ATOMIC_RELAXED) != 0u ||
-          jr_display_expression_active())) {
+    if (!(s_dial_blit || s_parked || __atomic_load_n(&s_watch_tick, __ATOMIC_RELAXED) != 0u)) {
         return false;
     }
     if (!s_rest_day && !s_parked_still) {
@@ -13329,7 +13404,7 @@ static bool presenter_ticks_the_glass(void)
 
 static uint32_t presenter_wait_ms(const jr_display_ctx_t *ctx)
 {
-    if (transition_in_flight() || jr_display_aquarium_active()) {
+    if (presenter_fast()) {
         return (1000U + JR_DISPLAY_RENDER_FPS - 1U) / JR_DISPLAY_RENDER_FPS;
     }
     if ((ctx->dream_active || ctx->quiet_active || s_rest_day || s_parked_still) &&
@@ -13621,28 +13696,21 @@ static bool presenter_quiet_tick(jr_display_ctx_t *ctx, uint32_t *last_word)
     return true;
 }
 
-/* Park or unpark the face under a data screen (presenter, once per pass,
- * BEFORE the face chain so quiet and dream see the settled state). The render
- * task only says what it wants (s_park_want); this is where the engine is
- * touched. Parking stops and hides the anim, the same calls dial_show makes.
- * Unparking runs the anim again if a face is bound, and the face it runs is
- * whatever apply_face last programmed, which kept following the requests all
- * the while parked. A baked dial does not take the anim back here: the face
- * chain right after this pass swaps it to the blit, and showing the anim for
- * that one pass would flash the face. */
-static void presenter_backdrop_tick(jr_display_ctx_t *ctx)
+/* Park before the face chain so quiet and dream see the settled state.
+ * Return true only for a full voice wave. Its presenter pass can skip
+ * binding art, even before the first render or while retrying a lock. */
+static bool presenter_backdrop_tick(jr_display_ctx_t *ctx, uint32_t request)
 {
-    const uint32_t request = __atomic_load_n(&ctx->requested_word, __ATOMIC_ACQUIRE);
     const int park = __atomic_load_n(&s_park_want, __ATOMIC_ACQUIRE);
-    const bool want = (park == PARK_DATA || (park == PARK_VOICE && voice_backdrop_hidden(request))) &&
-                      !(request & JR_DISPLAY_CMD_BLANK) &&
+    const bool wave = !s_dial_blit && voice_wave_covers_face(request);
+    const bool want = wave || (park == PARK_DATA && !(request & JR_DISPLAY_CMD_BLANK) &&
                       !__atomic_load_n(&ctx->blanked, __ATOMIC_RELAXED) &&
-                      !s_dial_blit && !ctx->dream_active && !ctx->quiet_active;
+                      !s_dial_blit && !ctx->dream_active && !ctx->quiet_active);
     if (want == s_parked) {
-        return;
+        return wave;
     }
     if (gfx_emote_lock(ctx->gfx) != ESP_OK) {
-        return;                         /* retried on the next pass */
+        return wave;                   /* retried on the next pass */
     }
     if (want) {
         (void)gfx_anim_stop(ctx->anim);
@@ -13650,7 +13718,7 @@ static void presenter_backdrop_tick(jr_display_ctx_t *ctx)
         s_parked = true;
     } else {
         s_parked = false;
-        if (ctx->active != NULL && !s_dial_blit &&
+        if (ctx->active != NULL && ctx->last_end >= 0 && !s_dial_blit &&
                 !__atomic_load_n(&ctx->blanked, __ATOMIC_RELAXED) &&
                 watch_dial_face() == JR_FACE_COUNT) {
             if (anim_run(ctx) != ESP_OK) {
@@ -13660,6 +13728,7 @@ static void presenter_backdrop_tick(jr_display_ctx_t *ctx)
     }
     gfx_disp_refresh_all(ctx->disp);
     (void)gfx_emote_unlock(ctx->gfx);
+    return wave;
 }
 
 /* The slot a baked dial's decoded frame lives in, -1 for anything else. */
@@ -14482,7 +14551,6 @@ static void display_task(void *arg)
     uint32_t last_word = UINT32_MAX;
     uint32_t last_test_pattern = UINT32_MAX;
     uint64_t last_diag_ms = 0;
-    bool trans_fps_boost = false;
     for (;;) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(presenter_wait_ms(ctx)));
         uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
@@ -14490,13 +14558,11 @@ static void display_task(void *arg)
         if (diag_load(&ctx->init_state) == JR_DISPLAY_INIT_READY) {
             gist_expire_check((uint32_t)now_ms);
             {
-                const bool want_boost = transition_in_flight() || jr_display_aquarium_active();
-                if (want_boost && !trans_fps_boost && ctx->gfx != NULL) {
-                    (void)gfx_emote_set_fps(ctx->gfx, JR_DISPLAY_RENDER_FPS);
-                    trans_fps_boost = true;
-                } else if (!want_boost && trans_fps_boost && ctx->gfx != NULL) {
-                    (void)gfx_emote_set_fps(ctx->gfx, jr_display_render_fps());
-                    trans_fps_boost = false;
+                const bool want_boost = presenter_fast();
+                if (ctx->gfx != NULL && atomic_load(&s_presenter_boost) != want_boost) {
+                    atomic_store(&s_presenter_boost, want_boost);
+                    (void)gfx_emote_set_fps(ctx->gfx, want_boost ? JR_DISPLAY_RENDER_FPS
+                                                                : jr_display_render_fps());
                 }
             }
             presenter_pattern_tick(ctx, &last_test_pattern);
@@ -14512,6 +14578,7 @@ static void display_task(void *arg)
              * the effective word differs from the last one applied. The
              * composition root's own request still decides staleness. */
             const jr_face_t requested_face = face;
+            const bool wave = presenter_backdrop_tick(ctx, word);
             {
                 const jr_face_t dial = watch_dial_face();
                 if (dial != JR_FACE_COUNT) {
@@ -14521,7 +14588,6 @@ static void display_task(void *arg)
                 }
             }
 
-            presenter_backdrop_tick(ctx);
             s_rest_day = watch_should_rest_still(ctx);
             s_parked_still = data_screen_should_rest_still(ctx);
 
@@ -14537,6 +14603,19 @@ static void display_task(void *arg)
                     }
                 }
                 last_word = word;
+            } else if (wave) {
+                /* Feed the wave immediately. Keep the vendor binding intact
+                 * and force a real apply on reveal, even for the same word.
+                 * Always fall through to presenter_glass_tick after quiet. */
+                if (diag_load(&ctx->applied_face) != (uint32_t)face || ctx->blanked) {
+                    diag_inc(&ctx->state_changes);
+                }
+                diag_store(&ctx->applied_face, face);
+                __atomic_store_n(&ctx->applied_bucket, -1, __ATOMIC_RELAXED);
+                __atomic_store_n(&ctx->blanked, false, __ATOMIC_RELAXED);
+                ctx->last_end = -1;
+                ctx->apply_retry_gate_ms = 0U;
+                last_word = UINT32_MAX;
             } else {
                 bool changed = word != last_word;
 #ifdef ESP_PLATFORM

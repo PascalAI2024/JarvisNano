@@ -297,6 +297,11 @@ void jr_display_set_light(int gx_mg, int gy_mg, bool valid);
 typedef bool (*jr_display_tilt_fn_t)(int *x_mg, int *y_mg);
 void jr_display_set_tilt_source(jr_display_tilt_fn_t fn);
 
+/* Feed the raw UP vector in physical glass coordinates (+x right, +y down).
+ * Touch and tilt use the applied clockwise quarter-turns, never a candidate. */
+void jr_display_orientation_sample(uint32_t now, bool valid, int x_mg, int y_mg);
+uint8_t jr_display_rotation(void);
+
 /* Genuine idle DREAM intent. Local foreground/OTA guards still win. This
  * publishes a packed bit; panel work remains on the presenter/render tasks.
  * The composition root must disable this throughout OTA image probation. */

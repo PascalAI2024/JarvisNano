@@ -200,6 +200,8 @@ run_c_suites() {
         jr_display_canvas_tests "$ROOT/components/jr_display/tests/build/jr_display_canvas_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
         jr_display_companion_tests "$ROOT/components/jr_display/tests/build/jr_display_companion_tests"
+    run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
+        jr_display_upright_tests "$ROOT/components/jr_display/tests/build/jr_display_upright_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build"         jr_display_glass_tests "$ROOT/components/jr_display/tests/build/jr_display_glass_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build"         jr_display_icon_tests "$ROOT/components/jr_display/tests/build/jr_display_icon_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build"         jr_display_glass3_ring_tests "$ROOT/components/jr_display/tests/build/jr_display_glass3_ring_tests"
@@ -216,6 +218,8 @@ run_c_suites() {
     run_production_python_c_suite jr_ota_sleep_fence_tests main/tests/test_ota_sleep_fence.py
     run_production_python_c_suite jr_ui_cue_tests main/tests/test_ui_cue.py
     run_production_python_c_suite jr_voice_expression_tests main/tests/test_voice_expression.py
+    run_production_python_c_suite jr_say_privacy_tests main/tests/test_say_privacy.py
+    run_production_python_c_suite jr_touch_rotation_tests components/jr_hal/tests/test_touch_rotation.py
     run_production_python_c_suite jr_board_gate_tests main/tests/test_board_gate.py
     run_production_python_c_suite jr_imu_wom_tests components/jr_imu/tests/test_wom.py
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py
@@ -288,6 +292,8 @@ else
 fi
 run_python_suite test_jarvis_desk scripts/test_jarvis_desk.py
 run_python_suite test_jarvis_doctor scripts/test_jarvis_doctor.py
+run_python_suite test_jarvisctl_voice scripts/test_jarvisctl_voice.py
+run_python_suite test_live_device scripts/test_live_device.py
 run_python_suite test_tools_budget scripts/test_tools_budget.py
 
 echo

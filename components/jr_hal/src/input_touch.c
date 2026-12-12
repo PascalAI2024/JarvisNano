@@ -12,6 +12,7 @@
 #include "jr_hal/hal.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -85,6 +86,29 @@ typedef struct {
 static const char *TAG = "jr_hal_touch";
 static touch_input_ctx_t s_input;
 static portMUX_TYPE s_input_lock = portMUX_INITIALIZER_UNLOCKED;
+
+typedef uint8_t (*touch_rotation_probe_t)(void);
+static _Atomic(touch_rotation_probe_t) s_rotation_probe;
+
+void jr_hal_touch_set_rotation_probe(uint8_t (*probe)(void))
+{
+    atomic_store(&s_rotation_probe, probe);
+}
+
+/* Undo the clockwise panel rotation after the driver's fixed board mirrors.
+ * Their 466 - raw formula can yield 466 for raw zero. Bound before inversion. */
+static void touch_logical_point(uint8_t rotation, uint16_t *x, uint16_t *y)
+{
+    const uint16_t last = 465;
+    const uint16_t px = *x > last ? last : *x;
+    const uint16_t py = *y > last ? last : *y;
+    switch (rotation) {
+    case 1:  *x = py;        *y = last - px; break;
+    case 2:  *x = last - px; *y = last - py; break;
+    case 3:  *x = last - py; *y = px;        break;
+    default: *x = px;        *y = py;        break;
+    }
+}
 
 static uint16_t touch_abs_delta(int16_t value)
 {
@@ -385,6 +409,7 @@ static void touch_worker(void *arg)
     }
 
     bool gesture_active = false;
+    uint8_t gesture_rotation = 0;
     bool gesture_confirmed = false;
     bool action_sent = false;
     bool moved_beyond_tap = false;
@@ -416,6 +441,15 @@ static void touch_worker(void *arg)
         uint16_t x = last_x;
         uint16_t y = last_y;
         bool touching = touch_read_point(touch, &x, &y);
+        if (touching) {
+            /* Keep a single coordinate system through confirmation, motion
+             * and release debounce, even if the panel turns mid-swipe. */
+            if (!gesture_active) {
+                touch_rotation_probe_t probe = atomic_load(&s_rotation_probe);
+                gesture_rotation = probe ? probe() : 0;
+            }
+            touch_logical_point(gesture_rotation, &x, &y);
+        }
         touch_probe_step(touch);
 
         if (touching) {
