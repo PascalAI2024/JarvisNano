@@ -774,6 +774,9 @@ static void test_render_clock_counts_frames_and_latches_a_second(void)
     CHECK(jr_display_get_diag(&d) == ESP_OK, "diag reads");
     CHECK(d.render_us == 1600U, "render_us %u, wanted 1600", (unsigned)d.render_us);
     CHECK(d.render_frames == 4U, "render_frames %u, wanted 4", (unsigned)d.render_frames);
+    CHECK(render_rate_x10(7U, 0U, 1100U) == 64U, "6.36 fps rounds to 6.4");
+    CHECK(render_rate_x10(4U, UINT32_MAX - 1U, 1000U) == 60U, "frame counter wraps");
+    CHECK(render_rate_x10(4U, 4U, 2000U) == 0U, "idle reports zero");
     CHECK(d.render_frame_us == 400U, "render_frame_us %u, wanted 400 (three whole frames)",
           (unsigned)d.render_frame_us);
     /* a strip that is not a frame start moves the cost, not the count */
@@ -7425,6 +7428,55 @@ static void test_a_face_requested_while_parked_is_the_face_that_comes_back(void)
     pk_reset();
 }
 
+static void test_only_the_visible_tank_parks_the_home_clip(void)
+{
+    pk_reset();
+    const bool hud = jr_display_hud_enabled();
+    const uint32_t env = s_hud_env_word;
+    const int clock_ease = s_clock_ease;
+    s_clock_ease = 0;
+    const jr_display_aq_state_t tank = { .active = true, .biome = 2 };
+    jr_display_set_hud_enabled(true);
+    jr_display_set_hud_env(80, false, true, 0.f, 0.f);
+    pk_request(JR_FACE_MUTED);
+    jr_display_aquarium_set(&tank);
+    pk_tick();
+    CHECK(!s_parked && s_stub_anim_visible, "pending tank keeps Home visible");
+    enum { OUTER_ROWS = 18 };  /* privacy r=218 at y=15, water starts at y=20 */
+    uint16_t top[HUD_W * OUTER_ROWS] = {0};
+    s_aq_composed = false;
+    apply_hud_overlay(&s_display, 0, 0, HUD_W, OUTER_ROWS, top);
+    atomic_store(&s_aq_visible, s_aq_composed);
+    pk_tick();
+    CHECK(s_parked && !s_stub_anim_visible && presenter_ticks_the_glass() && presenter_fast(),
+          "visible tank drives the glass without the clip timer");
+    uint16_t parked[HUD_W * OUTER_ROWS] = {0};
+    apply_hud_overlay(&s_display, 0, 0, HUD_W, OUTER_ROWS, parked);
+    bool rim = false;
+    for (int i = 0; i < OUTER_ROWS * HUD_W; ++i) rim |= top[i] != 0;
+    CHECK(rim && !top[0] && !memcmp(top, parked, sizeof top),
+          "parking preserves every privacy rim pixel on a clean black backdrop");
+    jr_display_nav_shade(true);
+    presenter_backdrop_tick(&s_display, s_display.requested_word);
+    CHECK(!s_parked && s_stub_anim_visible, "control shade immediately recovers the face");
+    jr_display_nav_shade(false);
+    pk_tick();
+    CHECK(s_parked, "closing controls returns to water");
+    jr_display_set_hud_enabled(false);
+    pk_tick();
+    CHECK(!s_parked && s_stub_anim_visible, "disabled HUD cannot leave a hidden face");
+    jr_display_set_hud_enabled(true);
+    pk_tick();
+    jr_display_aquarium_set(NULL);
+    pk_tick();
+    CHECK(!s_parked && s_stub_anim_visible, "closing the tank resumes the muted face");
+    s_aq_composed = false;
+    jr_display_set_hud_enabled(hud);
+    s_hud_env_word = env;
+    s_clock_ease = clock_ease;
+    pk_reset();
+}
+
 static void test_park_yields_to_blank_to_a_failed_lock_and_to_a_dial(void)
 {
     jr_display_ctx_t *ctx = &s_display;
@@ -8899,6 +8951,7 @@ int main(void)
     test_a_new_label_swaps_in_at_the_cut_and_not_before();
     test_other_owners_of_the_backdrop_withdraw_the_park();
     test_a_face_requested_while_parked_is_the_face_that_comes_back();
+    test_only_the_visible_tank_parks_the_home_clip();
     test_park_yields_to_blank_to_a_failed_lock_and_to_a_dial();
     test_snapshot_scratch_reclaim();
     test_snapshot_mirror_blacks_out_the_corners();

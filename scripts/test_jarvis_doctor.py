@@ -75,6 +75,19 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(req.get_header("X-jarvisnano-token"), "t" * 32)
             self.assertFalse(req.has_header("X-jarvisnano-control"))
 
+    def test_render_cadence_uses_tenths_including_a_stationary_screen(self):
+        first, last = cockpit(0, 2), cockpit(1, 2)
+        first["display"]["render_fps_x10"] = 64
+        last["display"]["render_fps_x10"] = 0
+        status, report = self.invoke(health(), first, last, args=("--json", "--watch", "1"))
+        self.assertEqual(status, 0)
+        watch = report["watch"]
+        self.assertEqual((watch["fps_source"], watch["fps_min"], watch["fps_max"]), ("render", 0, 6.4))
+        self.assertEqual(report["display"]["actual_fps"], 2)
+        self.assertEqual(doctor._display(cockpit())["fps_source"], "engine")
+        first["display"]["render_fps_x10"] = "private-data"
+        self.assertEqual(doctor._display(first)["fps"], 2)
+
     def test_privacy_and_probation_are_observations(self):
         h, c = health("privacy-muted"), cockpit(fps=2)
         h["ota"]["state"] = "pending-verify"

@@ -734,13 +734,15 @@ def cmd_status() -> int:
     except Exception:  # noqa: BLE001 - an older image has no such route
         audio = "  playback: (no /api/device/health playback counters)"
     verdict = "HEALTHY" if not problems else "ATTENTION: " + ", ".join(problems)
+    tenths = d.get("render_fps_x10")
+    rate = f"{tenths / 10:.1f} render" if type(tenths) is int else f"{d.get('actual_fps')} engine"
     print(f"{verdict}\n"
           f"  phase={g.get('phase')} mic_rms={g.get('mic_rms')} "
           f"deaths={g.get('deaths')}\n"
           f"  internal={g.get('free_internal_heap')}B "
           f"largest={g.get('largest_internal_block')}B "
           f"psram={g.get('free_psram')}B "
-          f"display={d.get('actual_fps')}fps\n"
+          f"display={rate} fps\n"
           f"{audio}")
     return 0 if not problems else 1
 
@@ -2099,8 +2101,10 @@ def cmd_bench(argv: list[str]) -> int:
     def _measure(label: str) -> None:
         time.sleep(0.35)
         d1 = get_json("/api/display")
+        started = time.monotonic()
         time.sleep(max(0.4, args.settle - 0.35))
         d = get_json("/api/display")
+        elapsed = time.monotonic() - started
         l1 = (list(d1.get("layer_us") or []) + [0, 0, 0, 0, 0])[:5]
         l2 = (list(d.get("layer_us") or []) + [0, 0, 0, 0, 0])[:5]
         df_l = (int(d.get("render_frames", 0)) - int(d1.get("render_frames", 0))) & 0xFFFFFFFF
@@ -2110,7 +2114,8 @@ def cmd_bench(argv: list[str]) -> int:
             layers_ms = [int(x) / 1000.0 for x in l2]
         row: dict[str, Any] = {
             "name": label,
-            "fps": d.get("actual_fps", 0),
+            "fps": (round(df_l / elapsed, 1) if elapsed > 0 and "render_frames" in d1
+                    and "render_frames" in d else d.get("actual_fps", 0)),
             "frame_ms": (d.get("render_frame_us") or 0) / 1000.0,
             "layers_ms": layers_ms,
             "flush_err": d.get("flush_errors", 0),

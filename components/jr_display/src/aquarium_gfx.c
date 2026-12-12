@@ -193,21 +193,21 @@ static inline uint16_t aq_lerp565(uint16_t c0, uint16_t c1, int t)
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-static inline uint16_t aq_blend565(uint16_t under, uint16_t over, unsigned a, bool swap)
+static inline uint16_t aq_mix64(uint16_t under, uint16_t over, unsigned wo, bool swap)
 {
-    if (a == 0u) {
-        return under;
-    }
-    if (a >= 255u) {
-        return swap ? aq_bswap(over) : over;
-    }
-    const uint32_t wo = (a + 2u) >> 2; /* 0..64 */
     const uint32_t wu = 64u - wo;
     const uint32_t u = swap ? aq_bswap(under) : under;
     const uint32_t rb = ((u & 0xF81Fu) * wu + (uint32_t)(over & 0xF81Fu) * wo + 0x10020u) >> 6;
     const uint32_t g  = ((u & 0x07E0u) * wu + (uint32_t)(over & 0x07E0u) * wo + (32u << 5)) >> 6;
     const uint16_t out = (uint16_t)((rb & 0xF81Fu) | (g & 0x07E0u));
     return swap ? aq_bswap(out) : out;
+}
+
+static inline uint16_t aq_blend565(uint16_t under, uint16_t over, unsigned a, bool swap)
+{
+    if (a == 0u) return under;
+    if (a >= 255u) return swap ? aq_bswap(over) : over;
+    return aq_mix64(under, over, (a + 2u) >> 2, swap);
 }
 
 static inline uint16_t aq_add565(uint16_t under, uint16_t over, unsigned a, bool swap)
@@ -421,7 +421,7 @@ typedef struct {
     /* Per-frame precomputed row/column caches */
     uint16_t row_water[JR_AQ_H];
     uint16_t row_air[AQ_AIR_END_Y + 1];
-    uint16_t koi_rad_lut[96];
+    uint16_t koi_rad_lut[2][96];  /* native and panel order */
     uint8_t  men_y[JR_AQ_W];    /* 34..128 from the top */
     int16_t  men_y_min;
     int16_t  men_y_max;
@@ -433,6 +433,12 @@ typedef struct {
     uint16_t seabed_back_col;
     uint16_t seabed_front_col;
     uint16_t seabed_rim_col;
+    /* Only store the annulus, not a second framebuffer. Rows retain immutable
+     * masks until the algae level changes, independent of the water beneath. */
+    uint8_t moss_level;
+    uint16_t moss_start[JR_AQ_H];
+    uint8_t moss_half[JR_AQ_H];
+    uint8_t moss[27480]; /* Sum of span widths from the 213 px clip table. */
 } aq_ctx_t;
 
 /* Render-task lifetime. The simulation is never read by DMA or an ISR.
@@ -549,17 +555,50 @@ static void aq_build_terrain(uint8_t biome)
             const uint16_t blue = aq_rgb565(14, 43, 102);
             const uint16_t navy = aq_rgb565(12, 14, 54);
             const uint16_t violet = aq_rgb565(54, 26, 94);
-            s_aq.koi_rad_lut[i] = r_est < 76 ? aq_lerp565(glacial, blue, r_est * 255 / 76)
+            s_aq.koi_rad_lut[0][i] = r_est < 76 ? aq_lerp565(glacial, blue, r_est * 255 / 76)
                 : r_est < 148 ? aq_lerp565(blue, navy, (r_est - 76) * 255 / 72)
                 : aq_lerp565(navy, violet, (r_est - 148) * 255 / 73);
         } else if (r_est < 135) {
             const int t = (r_est * 255) / 135;
-            s_aq.koi_rad_lut[i] = aq_lerp565(aq_rgb565(4, 35, 49), aq_rgb565(11, 82, 75), t);
+            s_aq.koi_rad_lut[0][i] = aq_lerp565(aq_rgb565(4, 35, 49), aq_rgb565(11, 82, 75), t);
         } else {
             const int t = aq_clamp(((r_est - 135) * 255) / 78, 0, 255);
-            s_aq.koi_rad_lut[i] = aq_lerp565(aq_rgb565(11, 82, 75), aq_rgb565(4, 29, 34), t);
+            s_aq.koi_rad_lut[0][i] = aq_lerp565(aq_rgb565(11, 82, 75), aq_rgb565(4, 29, 34), t);
+        }
+        s_aq.koi_rad_lut[1][i] = aq_bswap(s_aq.koi_rad_lut[0][i]);
+    }
+}
+
+/* The two stationary waves that texture the glass depend on position only.
+ * Pack the colour in bit 7 and the exact 6-bit blend weight below it.
+ * Count both spans in full, including the thin transparent inside edge. */
+static void aq_build_moss(uint8_t level)
+{
+    if (level <= 15u || level == s_aq.moss_level) return;
+    const int strength = ((int)level - 15) * 145 / 85;
+    const int inner = 192 * 192;
+    size_t pos = 0;
+    for (int y = JR_AQ_CY - JR_AQ_R_CLIP; y <= JR_AQ_CY + JR_AQ_R_CLIP; ++y) {
+        const int dy = y - JR_AQ_CY;
+        const int outer = s_aq_clip_half[aq_abs(dy)];
+        const int half = dy*dy < inner ? (int)aq_isqrt((uint32_t)(inner - dy*dy)) : 0;
+        s_aq.moss_start[y] = (uint16_t)pos;
+        s_aq.moss_half[y] = (uint8_t)half;
+        const int n = half ? 2 * (outer - half + 1) : 2 * outer + 1;
+        if (pos + n > sizeof s_aq.moss) {
+            s_aq.moss_level = 0;
+            return;
+        }
+        for (int i = 0; i < n; ++i) {
+            const int dx = half && i >= n/2 ? half + i - n/2 : i - outer;
+            const int x = JR_AQ_CX + dx;
+            const int w = 136 + ((aq_sin((x + y) * 2) * 58 + aq_cos((x - 2*y) * 3) * 44) >> 14);
+            const int fade = aq_clamp((dx*dx + dy*dy - inner) * 255 / (212*212 - inner), 0, 255);
+            const unsigned a = (unsigned)(strength * fade * w) >> 16;
+            s_aq.moss[pos++] = a <= 2u ? 0u : ((a + 2u) >> 2) | (w > 150 ? 128u : 0u);
         }
     }
+    s_aq.moss_level = level;
 }
 
 static void aq_add_branch_tree(int bx, int by, int h, int lean,
@@ -1412,6 +1451,7 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
 
     /* Precompute biome geometry & palettes */
     aq_build_terrain(biome);
+    aq_build_moss(algae);
     aq_build_corals(biome, coral);
     if (biome == AQ_BIOME_KOI) {
         s_aq.is_night = false;
@@ -1854,11 +1894,11 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
         const int spread = 440 + 8*y; /* r² spacing grows with depth */
         const int flip = (parity * spread) ^ ((2 ^ parity) * spread);
         int dither = (((lo & 1) * 2) ^ parity) * spread;
+        const uint16_t *palette = s_aq.koi_rad_lut[swap];
         for (int x = lo; x <= JR_AQ_CX; ++x) {
             const int index = (r2 + dither) >> 11;
-            const uint16_t c = s_aq.koi_rad_lut[aq_min(index, 95)];
-            row[x] = swap ? aq_bswap(c) : c;
-            row[2 * JR_AQ_CX - x] = row[x];
+            const uint16_t c = palette[aq_min(index, 95)];
+            row[x] = row[2 * JR_AQ_CX - x] = c;
             r2 += step;
             step += 6;
             dither ^= flip;
@@ -1895,14 +1935,14 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
         const int ybit = (y & 1) << 1;
         int dith = ((lo & 1) ^ ybit) * 140 - 210;
         const int flip = (ybit * 140 - 210) ^ ((1 ^ ybit) * 140 - 210);
+        const uint16_t *palette = s_aq.koi_rad_lut[swap];
         for (int x = lo; x <= JR_AQ_CX; ++x) {
             /* Mirrored columns share radius and Bayer dither parity. */
             int32_t r2d = r2 + dith;
             if (r2d < 0) { r2d = 0; }
             const int idx = (int)(r2d >> 9); /* (213² + 210) >> 9 < 96 */
-            const uint16_t c = s_aq.koi_rad_lut[idx];
-            row[x] = swap ? aq_bswap(c) : c;
-            row[2 * JR_AQ_CX - x] = row[x];
+            const uint16_t c = palette[idx];
+            row[x] = row[2 * JR_AQ_CX - x] = c;
             r2 += step;
             step += 2;
             dith ^= flip;
@@ -2937,24 +2977,25 @@ static void aq_render_lilies_row(uint16_t *row, int y, int lo, int hi, bool swap
         const int shadow_y = (dy - 5) * (dy - 5) * 5 >> 2;
         const int base_y = dy * dy * 5 >> 2;
         const uint16_t sun = (i & 1) ? aq_rgb565(146, 187, 84) : aq_rgb565(95, 175, 90);
-        for (int x = x0; x <= x1; ++x) {
+        /* Advance the rotating slit by addition. Only the exposed crescent
+         * and notch need the shadow blend; the rest is opaque leaf. */
+        const int ns = l->nsin, nc = l->ncos;
+        int dot = (x0 - l->cx) * nc + dy * ns;
+        int cross = (x0 - l->cx) * ns - dy * nc;
+        for (int x = x0; x <= x1; ++x, dot += nc, cross += ns) {
             const int dx = x - l->cx;
-            if ((dx - 4) * (dx - 4) + shadow_y < r2) {
-                row[x] = aq_blend565(row[x], 0x0021u, 138u, swap);
-            }
-
-            /* Scalloped edge, softly rolled slit and branching veins. */
             const int d2 = dx*dx + base_y;
-            if (d2 > r2 + r) continue;
             const int ax = aq_abs(dx), ay = aq_abs(dy);
             const int vein = aq_min(aq_min(ax, ay),
                                     aq_min(aq_abs(2*ax - ay), aq_abs(2*ay - ax)));
             const int edge = r2 - d2 + vein * 8 - r;
-            if (edge < 0) continue;
-            const int dot = dx * (int)l->ncos + dy * (int)l->nsin;
-            const int cross = aq_abs(dx * (int)l->nsin - dy * (int)l->ncos);
-            const int slit = (cross * 5 - dot) >> 14;
-            if (slit < -5) continue;
+            const int slit = (aq_abs(cross) * 5 - dot) >> 14;
+            if (d2 > r2 + r || edge < 0 || slit < -5) {
+                if ((dx - 4) * (dx - 4) + shadow_y < r2) {
+                    row[x] = aq_blend565(row[x], 0x0021u, 138u, swap);
+                }
+                continue;
+            }
             int light = 116 - 2*dy - dx + aq_min(vein * 2, 14);
             if (edge < 2*r || slit < 0) light += dy < 0 ? 70 : 23;
             else if (vein < 1 && d2 > 20 && edge > r*5) light += 34;
@@ -3121,30 +3162,17 @@ static void aq_render_algae_and_rim_row(uint16_t *row, int y, int lo, int hi, bo
     const int dy = y - JR_AQ_CY;
     const int dy2 = dy * dy;
 
-    /* Rim algae moss haze strictly inside r in [192..212] when algae > 15 */
-    if (s_aq.algae > 15u) {
-        const int alg_str = ((int)(s_aq.algae - 15u) * 145) / 85; /* 0..145 */
-        const int r_in2 = 192 * 192;
-        const int in_half = (r_in2 > dy2) ? (int)aq_isqrt((uint32_t)(r_in2 - dy2)) : -1;
-        const int nsegs = (in_half >= 0) ? 2 : 1;
-        for (int s = 0; s < nsegs; ++s) {
-            const int x0 = (nsegs == 1) ? lo : (s == 0 ? lo : aq_max(lo, JR_AQ_CX + in_half));
-            const int x1 = (nsegs == 1) ? hi : (s == 0 ? aq_min(hi, JR_AQ_CX - in_half) : hi);
-            for (int x = x0; x <= x1; ++x) {
-                const int dx = x - JR_AQ_CX;
-                const int d2 = dx * dx + dy2;
-                if (d2 < r_in2) {
-                    continue;
-                }
-                /* Organic mottled moss pattern using cheap fast sine waves */
-                const int w = 136 + ((aq_sin((x + y) * 2) * 58 + aq_cos((x - y * 2) * 3) * 44) >> 14);
-                const int rad_fade = aq_clamp(((d2 - r_in2) * 255) / (212 * 212 - r_in2), 0, 255);
-                const unsigned a = (unsigned)((alg_str * rad_fade * w) >> 16);
-                if (a > 2u) {
-                    const uint16_t mcol = (w > 150) ? aq_rgb565(42, 118, 48)
-                                                    : aq_rgb565(26, 86, 36);
-                    row[x] = aq_blend565(row[x], mcol, a, swap);
-                }
+    if (s_aq.algae > 15u && s_aq.moss_level == s_aq.algae) {
+        const uint8_t *mask = s_aq.moss + s_aq.moss_start[y];
+        const int half = s_aq.moss_half[y];
+        for (int span = 0; span < (half ? 2 : 1); ++span) {
+            const int first = span ? JR_AQ_CX + half : lo;
+            const int last = half && !span ? JR_AQ_CX - half : hi;
+            for (int x = first; x <= last; ++x) {
+                const unsigned m = *mask++;
+                if (!m) continue;
+                const uint16_t colour = m & 128u ? aq_rgb565(42, 118, 48) : aq_rgb565(26, 86, 36);
+                row[x] = aq_mix64(row[x], colour, m & 63u, swap);
             }
         }
     }

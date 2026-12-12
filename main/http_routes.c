@@ -4804,7 +4804,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"expression_calls\":%u,\"last_expression\":\"%s\"},"
         "\"display\":{\"init\":\"%s\",\"view\":\"%s\","
         "\"expression_active\":%s,\"render_frames\":%u,"
-        "\"actual_fps\":%u,\"render_frame_us\":%u,"
+        "\"actual_fps\":%u,\"render_fps_x10\":%u,\"render_frame_us\":%u,"
         "\"flush_completions\":%u,\"flush_errors\":%u,"
         "\"rotation_deg\":%u,\"requested_face\":%d,\"applied_face\":%d,"
         "\"canvas_active\":%s,\"canvas_ttl_ms\":%u,\"expressions\":true,"
@@ -4889,6 +4889,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         voice_glass_view(), jr_display_expression_active() ? "true" : "false",
         (unsigned)display.render_frames,
         (unsigned)display.actual_fps,
+        (unsigned)display.render_fps_x10,
         (unsigned)display.render_frame_us,
         (unsigned)display.flush_completions,
         (unsigned)display.flush_errors,
@@ -5228,7 +5229,7 @@ static esp_err_t display_diag_handler(httpd_req_t *req)
         "\"requests\":%u,\"state_changes\":%u,\"segment_sets\":%u,"
         "\"asset_load_failures\":%u,\"flush_submissions\":%u,"
         "\"flush_completions\":%u,\"flush_errors\":%u,\"actual_fps\":%u,"
-        "\"render_us\":%u,\"render_frames\":%u,\"render_frame_us\":%u,"
+        "\"render_us\":%u,\"render_frames\":%u,\"render_fps_x10\":%u,\"render_frame_us\":%u,"
         "\"layer_us\":[%u,%u,%u,%u,%u],"
         "\"space\":%u,\"overlay\":%u,\"knob\":%u,"
         "\"light\":{\"gx_mg\":%d,\"gy_mg\":%d,"
@@ -5255,7 +5256,7 @@ static esp_err_t display_diag_handler(httpd_req_t *req)
         (unsigned)d.flush_submissions, (unsigned)d.flush_completions,
         (unsigned)d.flush_errors, (unsigned)d.actual_fps,
         (unsigned)d.render_us, (unsigned)d.render_frames,
-        (unsigned)d.render_frame_us,
+        (unsigned)d.render_fps_x10, (unsigned)d.render_frame_us,
         (unsigned)d.layer_us[0], (unsigned)d.layer_us[1],
         (unsigned)d.layer_us[2], (unsigned)d.layer_us[3],
         (unsigned)d.layer_us[4],

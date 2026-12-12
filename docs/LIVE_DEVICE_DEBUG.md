@@ -103,9 +103,20 @@ listen, microphone capture, or documented loopback.
 - Use `/api/diag/panel-touch?action=start` and the randomized physical challenge
   when a human must bind software state to the panel and touch hardware.
 
-Healthy Jarvis/Watch cadence is roughly 15–16 FPS. The controls surface remains
-a known optimization target; treat `flush_errors > 0`, a stalled frame ID, or a
-shrinking internal block as a fault, not cosmetic noise.
+**Which FPS should I trust?** Open **Device status → Render rate** while the
+animation is running. Both `/api/display` and `/api/cockpit` (under `display`)
+expose the counters below.
+
+| Signal | How to read it |
+|---|---|
+| `render_fps_x10` | Frame starts over the last sample, about one second. Divide by ten. A quiet screen can legitimately read zero. |
+| `render_frames` | For a longer run, divide the change in this counter by elapsed seconds. Skip the opening transition. |
+| `render_frame_us` | Time spent composing one frame, averaged across a short window. It excludes time waiting for the panel. |
+| `actual_fps` | Legacy engine rate over 100 handler calls. It can lag behind a screen change. Health and OTA checks still use it. |
+
+A stalled frame count during visible motion, rising `flush_errors` or a steadily
+shrinking internal memory block warrants investigation. Use the physical panel
+to check tearing and brightness.
 
 ### Input proof
 

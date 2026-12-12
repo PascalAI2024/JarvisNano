@@ -55,7 +55,7 @@ def _fields(source, numbers="", flags=""):
 
 def _display(cockpit):
     raw = cockpit["display"]
-    data = _fields(raw, "actual_fps render_frame_us render_frames flush_completions flush_errors",
+    data = _fields(raw, "actual_fps render_fps_x10 render_frame_us render_frames flush_completions flush_errors",
                    "expressions expression_active aquarium_visible")
     data["init"] = _enum(raw.get("init"), "starting ready failed stopped")
     data["space"] = _enum(raw.get("space"), "jarvis watch weather status desk activity")
@@ -63,6 +63,9 @@ def _display(cockpit):
                          "jarvis watch weather status desk activity apps apps2 apps3 reef controls details")
     if data["actual_fps"] is None or data["flush_errors"] is None:
         raise ValueError
+    tenths = data["render_fps_x10"]
+    data["fps_source"] = "render" if tenths is not None else "engine"
+    data["fps"] = tenths / 10 if tenths is not None else data["actual_fps"]
     return data
 
 
@@ -132,9 +135,12 @@ def _watch(read, first, seconds, started):
     reset = None not in times and any(b < a for a, b in zip(times, times[1:]))
     elapsed = (times[-1] - times[0]) if None not in times and not reset else None
     frames = delta([s["render_frames"] for s in samples])
-    fps = [s["actual_fps"] for s in samples]
+    # Do not mix engine calls with frame starts, even across a reboot.
+    measured = all(s["render_fps_x10"] is not None for s in samples)
+    fps = [s["fps" if measured else "actual_fps"] for s in samples]
     return {
         "samples": len(samples), "elapsed_ms": elapsed, "uptime_reset": reset,
+        "fps_source": "render" if measured else "engine",
         "fps_min": min(fps), "fps_max": max(fps), "fps_mean": round(sum(fps) / len(fps), 2),
         "render_us_max_sampled": max((s["render_frame_us"] for s in samples
                                       if s["render_frame_us"] is not None), default=None),
@@ -208,7 +214,7 @@ def _print(report):
 
     print(f"Nano     {report['verdict'].upper()}  /  {report['health']}")
     line("OTA", "ota", "{running}  {state}  active {active}  next boot {boot}")
-    line("Display", "display", "{view}  {actual_fps} fps  {render_frame_us} us/frame  "
+    line("Display", "display", "{view}  {fps} {fps_source} fps  {render_frame_us} us/frame  "
          "{flush_completions} flushes  {flush_errors} errors  expression active {expression_active}")
     line("Memory", "memory", "{largest_internal} B largest internal block  {free_psram} B PSRAM free")
     line("Voice", "voice", "{phase}  armed {voice_armed}  privacy {privacy_paused}  connected {ws_connected}")
@@ -220,7 +226,7 @@ def _print(report):
     line("Voice FX", "tools", "{expression_calls} expression calls  last voice request {last_expression}")
     line("Power", "power", "{percent}%  USB {usb}  charging {charging}  {cpu_mhz} MHz  {mood}")
     if "watch" in report:
-        line("Motion", "watch", "{samples} samples  {fps_min}-{fps_max} fps (mean {fps_mean})  "
+        line("Motion", "watch", "{samples} samples  {fps_min}-{fps_max} {fps_source} fps (mean {fps_mean})  "
              "{frames} frames ({render_fps} fps)  {render_us_max_sampled} us max sampled average  "
              "{flushes} flushes  {flush_errors} new errors  expression seen {expression_seen}  "
              "new voice expression calls {expression_calls_delta}")

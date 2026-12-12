@@ -446,9 +446,48 @@ static void test_render(int biome, int hour)
     CHECK(!memcmp(&frozen, &s_aq, sizeof frozen));
 }
 
+static void test_glass_mask(void)
+{
+    memset(&s_aq, 0, sizeof s_aq);
+    jr_display_aq_state_t state = tank;
+    const uint8_t levels[] = { 15, 16, 82, 82, 0, 82, 100 };
+    for (unsigned i = 0; i < sizeof levels; ++i) {
+        state.algae = levels[i];
+        state.biome = (uint8_t)(i % 3);
+        jr_aquarium_step(2500 + 42*i, 0, 0, &state);
+        if (state.algae <= 15) continue;
+        CHECK(s_aq.moss_level == state.algae);
+        const int strength = (state.algae - 15) * 145 / 85;
+        size_t index = 0;
+        unsigned mismatch = 0;
+        for (int y = 0; y < JR_AQ_H; ++y) {
+            int lo, hi;
+            if (!aq_clip_row(y, &lo, &hi)) continue;
+            mismatch += index != s_aq.moss_start[y];
+            const int dy = y - JR_AQ_CY;
+            for (int x = lo; x <= hi; ++x) {
+                const int dx = x - JR_AQ_CX;
+                if (aq_abs(dx) < s_aq.moss_half[y]) continue;
+                const int d2 = dx*dx + dy*dy;
+                const int w = 136 + ((aq_sin((x+y)*2)*58 + aq_cos((x-2*y)*3)*44) >> 14);
+                const int fade = aq_clamp((d2 - 192*192)*255 / (212*212 - 192*192), 0, 255);
+                const unsigned a = (unsigned)(strength * fade * w) >> 16;
+                const uint16_t col = w > 150 ? aq_rgb565(42,118,48) : aq_rgb565(26,86,36);
+                if (index >= sizeof s_aq.moss) { CHECK(false); return; }
+                const unsigned m = s_aq.moss[index++];
+                const uint16_t cached = aq_mix64(0x63af, m & 128u ? aq_rgb565(42,118,48) :
+                                                 aq_rgb565(26,86,36), m & 63u, true);
+                mismatch += cached != aq_blend565(0x63af, col, a <= 2 ? 0 : a, true);
+            }
+        }
+        CHECK(index == sizeof s_aq.moss && !mismatch);
+    }
+}
+
 int main(void)
 {
     test_storage();
+    test_glass_mask();
     test_motion();
     test_fish_poses();
     test_feeding();

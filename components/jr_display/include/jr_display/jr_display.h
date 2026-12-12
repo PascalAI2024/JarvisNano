@@ -178,7 +178,8 @@ typedef struct {
     uint32_t flush_submissions;
     uint32_t flush_completions;
     uint32_t flush_errors;
-    uint32_t actual_fps;
+    uint32_t actual_fps;      /* vendor engine rate used by health and OTA */
+    uint32_t render_fps_x10;  /* compositor frame starts/s in tenths, 0 at rest */
     uint32_t current_asset_bytes;
     uint32_t free_psram_bytes;
     uint32_t task_stack_hwm;

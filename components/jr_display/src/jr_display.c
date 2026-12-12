@@ -201,6 +201,7 @@ typedef struct {
     volatile uint32_t flush_completions;
     volatile uint32_t flush_errors;
     volatile uint32_t actual_fps;
+    volatile uint32_t render_fps_x10;
     volatile uint32_t current_asset_bytes;
     volatile uint32_t free_psram_bytes;
     volatile uint32_t task_stack_hwm;
@@ -12969,6 +12970,14 @@ static uint32_t s_render_win_ms;
 static uint32_t s_render_win_us;
 static uint32_t s_render_win_frames;
 
+/* Sample from the presenter, so an idle compositor also reports zero.
+ * The frame counter wraps. One frame start can span many DMA transfers. */
+static uint32_t render_rate_x10(uint32_t frames, uint32_t previous, uint64_t elapsed_ms)
+{
+    const uint32_t delta = frames - previous;
+    return elapsed_ms ? (uint32_t)((delta * 10000ULL + elapsed_ms / 2U) / elapsed_ms) : 0U;
+}
+
 static void render_account(jr_display_ctx_t *ctx, bool frame_start,
                            uint32_t us, uint32_t now_ms)
 {
@@ -13696,6 +13705,18 @@ static bool presenter_quiet_tick(jr_display_ctx_t *ctx, uint32_t *last_word)
     return true;
 }
 
+/* Only a composed tank on settled Home can hide the clip. The engine clears
+ * every strip to black before drawing children, so the HUD still owns the
+ * privacy rim outside the water. Keep the current face bound for the shade
+ * and let presenter_fast drive the water independently of the clip timer. */
+static bool presenter_tank_covers_face(void)
+{
+    return jr_display_aquarium_active() && jr_display_hud_enabled() &&
+           jr_display_nav_space() == JR_DISPLAY_SPACE_JARVIS &&
+           !atomic_load_explicit(&s_wave_obscured, memory_order_acquire) &&
+           jr_display_aquarium_visible();
+}
+
 /* Park before the face chain so quiet and dream see the settled state.
  * Return true only for a full voice wave. Its presenter pass can skip
  * binding art, even before the first render or while retrying a lock. */
@@ -13703,7 +13724,8 @@ static bool presenter_backdrop_tick(jr_display_ctx_t *ctx, uint32_t request)
 {
     const int park = __atomic_load_n(&s_park_want, __ATOMIC_ACQUIRE);
     const bool wave = !s_dial_blit && voice_wave_covers_face(request);
-    const bool want = wave || (park == PARK_DATA && !(request & JR_DISPLAY_CMD_BLANK) &&
+    const bool tank = park != PARK_DATA && !wave && presenter_tank_covers_face();
+    const bool want = wave || ((park == PARK_DATA || tank) && !(request & JR_DISPLAY_CMD_BLANK) &&
                       !__atomic_load_n(&ctx->blanked, __ATOMIC_RELAXED) &&
                       !s_dial_blit && !ctx->dream_active && !ctx->quiet_active);
     if (want == s_parked) {
@@ -13711,6 +13733,11 @@ static bool presenter_backdrop_tick(jr_display_ctx_t *ctx, uint32_t request)
     }
     if (gfx_emote_lock(ctx->gfx) != ESP_OK) {
         return wave;                   /* retried on the next pass */
+    }
+    if (want && tank && !presenter_tank_covers_face()) {
+        /* A long scan can finish after controls have already opened. */
+        (void)gfx_emote_unlock(ctx->gfx);
+        return false;
     }
     if (want) {
         (void)gfx_anim_stop(ctx->anim);
@@ -14550,7 +14577,8 @@ static void display_task(void *arg)
 
     uint32_t last_word = UINT32_MAX;
     uint32_t last_test_pattern = UINT32_MAX;
-    uint64_t last_diag_ms = 0;
+    uint64_t last_diag_ms = (uint64_t)(esp_timer_get_time() / 1000);
+    uint32_t last_diag_frames = diag_load(&ctx->render_frames);
     for (;;) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(presenter_wait_ms(ctx)));
         uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
@@ -14680,7 +14708,13 @@ static void display_task(void *arg)
         }
 
         if (now_ms - last_diag_ms >= 1000U) {
-            last_diag_ms = now_ms;
+            /* A dial load may have blocked since the top of this pass. */
+            const uint64_t sample_ms = (uint64_t)(esp_timer_get_time() / 1000);
+            const uint32_t frames = diag_load(&ctx->render_frames);
+            diag_store(&ctx->render_fps_x10,
+                       render_rate_x10(frames, last_diag_frames, sample_ms - last_diag_ms));
+            last_diag_frames = frames;
+            last_diag_ms = sample_ms;
             diag_store(&ctx->task_stack_hwm, uxTaskGetStackHighWaterMark(NULL));
             const size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
             diag_store(&ctx->free_psram_bytes, free_psram);
@@ -14765,6 +14799,7 @@ esp_err_t jr_display_get_diag(jr_display_diag_t *out_diag)
     out_diag->flush_completions = diag_load(&s_display.flush_completions);
     out_diag->flush_errors = diag_load(&s_display.flush_errors);
     out_diag->actual_fps = diag_load(&s_display.actual_fps);
+    out_diag->render_fps_x10 = diag_load(&s_display.render_fps_x10);
     out_diag->current_asset_bytes = diag_load(&s_display.current_asset_bytes);
     out_diag->free_psram_bytes = diag_load(&s_display.free_psram_bytes);
     out_diag->task_stack_hwm = diag_load(&s_display.task_stack_hwm);
