@@ -20,7 +20,7 @@ bool jr_tool_needs_gateway(const char *name)
         "add_note", "list_notes", "clear_notes", "daily_briefing",
         "set_ui_sounds", "set_sunlight",
         "set_desk_mode", "start_breathe", "complete_note",
-        "set_battery_care", "show_gist", "aquarium", "second_opinion",
+        "set_battery_care", "show_gist", "show_expression", "aquarium", "second_opinion",
     };
     for (size_t i = 0; i < sizeof kLocal / sizeof kLocal[0]; ++i) {
         if (strcmp(name, kLocal[i]) == 0) {
@@ -90,6 +90,9 @@ static const char kWithGateway[] =
     "set_glass (orrery, reactor), aquarium (Nano Reef), set_ui_sounds, "
     "set_sunlight, set_battery_care, device_status, and show_gist(kind, "
     "eyebrow, hero, detail, footer) to pin replies on glass for 20 s.\n\n"
+    "For a tour use set_glass screen=tour, then next on request. For tips use help.\n"
+    "You can make faces. Use show_expression(mood, style) when asked or for "
+    "an occasional fitting reaction. Default to Cyber. Never claim a failed display.\n\n"
     "Capabilities, when asked: web search, news, weather, Wikipedia, crypto, "
     "stocks, FX, time zones, translation, research, memory, calendar, work "
     "board, agent jobs, timers, desk modes, stopwatch, inbox, briefings, "
@@ -97,11 +100,8 @@ static const char kWithGateway[] =
 
 /* Without one: what the device has, and what it must not offer. */
 static const char kNoGateway[] =
-    "This device is not connected to Sir's company gateway, so the Jarvis "
-    "tools are not available here: you cannot search the web or the news, "
-    "recall cloud memory, read his calendar or work board, or hand a "
-    "job to his agents. Never offer any of that, never say you will try, "
-    "and never offer to delegate.\n\n"
+    "You are not connected to the company gateway. Never offer web or news "
+    "search, cloud memory, calendar, work board or delegation.\n\n"
     "What you do have: current_time, the time now; weather_here, the "
     "weather this device holds for its own place, %s, which answers at "
     "once with no arguments (a question about the weather is answered from "
@@ -110,12 +110,15 @@ static const char kNoGateway[] =
     "for countdowns, on-air/focus/breathe modes, and laps; add_note, "
     "list_notes, complete_note, and clear_notes for local desk inbox; "
     "daily_briefing for a live summary; set_glass (incl. orrery planetarium "
-    "and reactor spectrum dials), aquarium for the Nano Reef fish tank, "
+    "and reactor), aquarium for the Nano Reef fish tank, "
     "set_ui_sounds, set_sunlight, set_battery_care, set_volume, "
     "set_brightness, and device_status for this device; ask_user to offer "
     "Sir a choice on the glass; and show_gist(kind, eyebrow, hero, detail, "
     "footer) to keep numbers, prices, events, or concise answers readable "
     "on the glass for 20 s after speaking.\n\n"
+    "For a tour use set_glass screen=tour, then next on request. For tips use help.\n"
+    "You can make faces. Use show_expression(mood, style) when asked or for "
+    "an occasional fitting reaction. Default to Cyber. Never claim a failed display.\n\n"
     "When Sir asks what you can do, say that, in a sentence. Anything else "
     "you cannot do from here: say so in one short sentence, and answer from "
     "what you know if you can.";

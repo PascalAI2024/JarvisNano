@@ -1,7 +1,9 @@
 # JarvisNano showcase
 
+[Explore the site](https://pascalai2024.github.io/JarvisNano/) · [Take the guided tour](https://pascalai2024.github.io/JarvisNano/deck/#tour) · [Compare bench results](https://pascalai2024.github.io/JarvisNano/#lab)
+
 The landing page lives in [showcase](../showcase/). Its `./deck/` link opens
-the full offline Command Deck with sample readings, four guided tours, the
+the full offline Command Deck with sample readings, a five-stop walkthrough, four scene tours, the
 interactive Reef and 112 expression sounds. The deck is about 30 MB. Visitors
 only need that download when they open the demo. No Nano, pairing key or API
 account is needed.

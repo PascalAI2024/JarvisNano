@@ -189,6 +189,7 @@ typedef struct {
     wave_knot_t knot[97];
     uint32_t ms;
     int radius, tx, ty;
+    int16_t low, high;
     jr_wave_mode_t mode;
     uint8_t bands[16], amp;
 } wave_frame_t;
@@ -226,18 +227,24 @@ static void wave_prepare(wave_frame_t *f, uint32_t ms, int r, jr_wave_mode_t mod
     const int lift = mode == JR_WAVE_THINK ? 70 + breath / 14 :
                      (audio && mode != JR_WAVE_REACTOR) ? 9 + (amp * 93 >> 8) :
                      46 + (breath >> 4) + (amp >> 3);
-    const uint32_t phase = ms * (mode == JR_WAVE_THINK ? 36u : audio ? 25u : 11u);
+    /* Keep the same travelling carrier across LISTEN -> THINK -> SPEAK.
+     * Multiplying absolute uptime by a new speed would teleport the crests
+     * on each handoff. Colour, height and harmonics carry the state. */
+    const bool reactor = mode == JR_WAVE_REACTOR;
+    const uint32_t phase = ms * (reactor ? 25u : 16u);
     const int dy = sp_clamp(ty, -256, 256) * r / 400;
     const int dx = sp_clamp(tx, -256, 256) * 31;
+    f->low = f->high = SP_CY16;
     for (int i = 0; i <= r/2; ++i) {
         wave_knot_t *k = &f->knot[i];
         const int u = (i * 2048) / r; /* 0..1024 */
         const int edge = (32768 - glass_cos_q15((uint32_t)u * 64u)) >> 8;
         const int window = ((u * (1024 - u)) >> 11) + (edge >> 1);
         const int bin = u * 15, b = bin >> 10;
-        const int accent = bands[b] + (b < 15 ? ((bands[b+1] - bands[b]) * (bin & 1023) >> 10) : 0);
+        const int band = bands[b] + (b < 15 ? ((bands[b+1] - bands[b]) * (bin & 1023) >> 10) : 0);
+        const int accent = reactor ? band : (band * (amp + 1)) >> 8;
         const int h = (r * window * (lift + (accent >> 3))) >> 12;
-        const uint32_t a = (uint32_t)(u * (audio ? 146 : 110) + dx);
+        const uint32_t a = (uint32_t)(u * (reactor ? 146 : 132) + dx);
         const int swell = glass_sin_q15(a - phase);
         const int counter = glass_sin_q15(phase + a + 10000u);
         const int harmonic = glass_sin_q15(3u * a - 2u * phase);
@@ -246,6 +253,10 @@ static void wave_prepare(wave_frame_t *f, uint32_t ms, int r, jr_wave_mode_t mod
         k->y16[0] = (int16_t)(y + ((h * (swell + bend)) >> 15));
         k->y16[1] = (int16_t)(y + ((h * (counter - bend)) >> 16));
         k->y16[2] = (int16_t)(y + ((h * (glass_sin_q15(2u*a + phase) - swell)) >> 16));
+        for (int j = 0; j < 3; ++j) {
+            if (f->low > k->y16[j]) f->low = k->y16[j];
+            if (f->high < k->y16[j]) f->high = k->y16[j];
+        }
         k->light = (uint8_t)sp_clamp(24 + (window * 270 >> 8), 0, 255);
         const int stop = u == 1024 ? 3 : u >> 8;
         k->color = sp_lerp565(pal[stop], pal[stop + 1], u - stop * 256);
@@ -262,6 +273,7 @@ void jr_showpiece_wave_rows(uint16_t *dst, int y0, int nrows, bool swap,
     if (!r || y1 <= 233-r || y0 >= 233+r) return;
     static wave_frame_t frame;
     wave_prepare(&frame, ms, r, mode, tx, ty, bands, amp);
+    if (y0*16 > frame.high+176 || y1*16 < frame.low-176) return;
     strength = sp_clamp(strength, 0, 255);
     static const uint8_t energy[] = {228,85,59,42,162,41,57,81,212};
     for (int i = 0; i < r/2; ++i) {

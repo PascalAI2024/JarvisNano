@@ -13,7 +13,7 @@ flowchart LR
         Core["jr_core (Session · Timers · Notes · Desk Modes · Rest Ladder)"]
         Wake["jr_wake (WakeNet9 'Jarvis' Task)"]
         Transport["jr_transport (Gemini Live WSS)"]
-        Tools["Tools (24 local + second opinion + 6 gateway)"]
+        Tools["Tools (25 local + optional second opinion + 6 gateway)"]
         Glass["jr_display (Glass 3.7 · 10 Dials · Cortex · Codex Cards · 60 Hz TE)"]
         HTTP["HTTP Control Plane + Embedded Command Deck & Diag Lab"]
     end
@@ -36,7 +36,7 @@ flowchart LR
     HTTP --> Glass
 ```
 
-## 2. Voice Turn & Offline-First Tool Flow
+## 2. Voice Turn & Tool Routing
 
 ```mermaid
 sequenceDiagram
@@ -52,8 +52,8 @@ sequenceDiagram
     A->>A: 24->16 kHz AEC + WakeNet9 detect
     A->>G: 16 kHz PCM realtimeInput
     G-->>C: Server VAD + function call
-    alt Local tool (24 built-in)
-        C->>L: Execute on-device (timer/desk/note/care/glass/status)
+    alt Local tool (25 built-in)
+        C->>L: Execute on-device (timer/desk/note/care/glass/expression/status)
         L-->>C: Local JSON result
     else Second opinion requested and budget available
         C->>G: Standalone text over separate MEDIUM connection
@@ -66,6 +66,8 @@ sequenceDiagram
     G-->>D: 24 kHz PCM -> Adaptive Jitter Buffer
     D->>U: ES8311 audio + DAC-synced speech cadence halo
 ```
+
+A [guided tour](PROTOCOL.md#voice-navigation) advances one step per user turn. For a [voice reaction](PROTOCOL.md#voice-expressions), the board checks privacy and screen ownership before accepting a five-second silent face.
 
 ## 3. Adaptive Power & Deep-Sleep Ladder
 

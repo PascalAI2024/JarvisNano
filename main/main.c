@@ -270,15 +270,18 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
     {
         .name = "set_glass",
         .description =
-            "Switch the device's ring screen (jarvis, watch, weather, status, "
-            "activity) and/or persist one of the 10 watch styles (jarvis, diver, "
-            "dress, pilot, minimal, future, skeleton, celestial, orrery, reactor).",
+            "Navigate Nano on request. For training call tour, for current-screen "
+            "help call help. Speak the returned tip, then WAIT. One step per "
+            "user turn. Only change the dial on request. Never pair with a face "
+            "or card. If busy, explain briefly and stop.",
         .params = {
             {
                 .name = "screen",
                 .type = JR_GEMINI_PT_STRING,
                 .description =
-                    "Target ring screen: jarvis, watch, weather, status, or activity.",
+                    "home, watch, weather, desk (Codex), activity (Inbox), status, "
+                    "reef, apps, apps2, apps3, controls, details, next, previous, "
+                    "back, next_dial, prev_dial, help, tour, repeat, stop.",
                 .required = false,
             },
             {
@@ -295,9 +298,10 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
     {
         .name = "device_status",
         .description =
-            "Read live local device status in 0 ms: battery, charging, USB, "
-            "Wi-Fi RSSI, chip temperature, volume, brightness, watch style, "
-            "screen, muted state, uptime, and active timers.",
+            "Check local battery, charging, USB, Wi-Fi RSSI, temperature, volume, "
+            "brightness, watch style, screen, mic privacy, uptime, timers, "
+            "display FPS, render cost, flush errors, internal memory in bytes, "
+            "declared tool count and whether show_expression can run now.",
         .arg_name = NULL,
         .arg_desc = NULL,
     },
@@ -575,6 +579,25 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
         },
         .param_count = JR_GEMINI_PARAM_COUNT(3),
     },
+    {
+        .name = "show_expression",
+        .description =
+            "Animate your face on Nano's screen for 5 seconds, silently. "
+            "Use for requests like 'give me a wink' or a fitting spontaneous "
+            "reaction. Pick the nearest mood. A busy screen takes priority.",
+        .arg_name = "mood",
+        .arg_desc =
+            "One of hello, curious, thinking, happy, proud, oops, sleepy, love, "
+            "listening, scanning, wink, laughing, alert, working, success, party.",
+        .params = {{
+            .name = "style",
+            .type = JR_GEMINI_PT_STRING,
+            .description =
+                "One of cyber (default), vintage, clay, nova, ruby, vega, iris.",
+            .required = false,
+        }},
+        .param_count = JR_GEMINI_PARAM_COUNT(1),
+    },
     /* Keep last. Fast only drops this declaration at session setup. */
     {
         .name = "second_opinion",
@@ -640,6 +663,7 @@ static const char s_device_tool_labels[][13] = {
     "BAT CARE",     /* set_battery_care */
     "GIST",         /* show_gist      */
     "REEF",         /* aquarium       */
+    "EXPRESSION",   /* show_expression */
     "REASON",       /* second_opinion */
 };
 
@@ -3080,7 +3104,9 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
         /* Glass 3.7: Plain-language tool thinking caption — always plain words
          * plus ON DEVICE / GATEWAY scope, never raw snake_case tool names. */
         if (cmd->tool_name != NULL && cmd->tool_name[0] != '\0' &&
-            strcmp(cmd->tool_name, "show_gist") != 0) {
+            strcmp(cmd->tool_name, "show_gist") != 0 &&
+            strcmp(cmd->tool_name, "set_glass") != 0 &&
+            strcmp(cmd->tool_name, "show_expression") != 0) {
             char think_cap[64];
             if (jr_tool_plain_caption(cmd->tool_name, think_cap,
                                       sizeof think_cap) > 0U) {
@@ -6905,7 +6931,7 @@ static void init_nvs(void)
  * on the app task at every SEND_SETUP; the cfg pointer never moves. */
 /* PSRAM, not .bss: the persona grew past 2.5 KB and internal RAM is the
  * scarce pool. Allocated once; the transport reads it per session. */
-#define SYS_INSTR_CAP 3584U
+#define SYS_INSTR_CAP 4096U
 static char *s_sys_instr;
 static void compose_system_instruction(void)
 {
@@ -6951,7 +6977,13 @@ static void compose_system_instruction(void)
         "television, music, other people talking to each other. When in "
         "doubt, answer briefly.\n"
         "- Never narrate that you are listening or thinking.\n\n"
-        "";
+        "Your round screen is your animated face: 16 expressions in 7 styles "
+        "(112 combinations). Call show_expression for a requested look. If "
+        "asked whether you have expressions, say yes and demonstrate an Iris "
+        "wink unless asked to just explain. Occasionally react naturally, e.g. "
+        "a proud smile for good news. Use at most once per reply. Skip routine "
+        "tasks, serious moments and replies needing another card. Speak "
+        "normally. If the screen is busy, don't retry or claim it showed.\n\n";
     char when[160] = "";
     time_t tt = time(NULL);
     struct tm tmv;
@@ -6966,6 +6998,8 @@ static void compose_system_instruction(void)
      * used right now (jr_core/tool_policy.h): with none it is told, plainly,
      * what the device itself offers and not to offer the rest. */
     char tools[1600];
+    _Static_assert(sizeof kPersona + sizeof tools + sizeof when <= SYS_INSTR_CAP,
+                   "persona, tools and clock must fit every session setup");
     if (jr_tool_instruction(device_gateway_usable(), JR_WEATHER_PLACE,
                             tools, sizeof tools) == 0U) {
         ESP_LOGE(TAG, "tool instruction did not fit");

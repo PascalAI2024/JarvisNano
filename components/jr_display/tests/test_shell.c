@@ -8150,6 +8150,74 @@ static void test_wave3_oled_luminous_screens_strip_invariance(void)
     free(whole); free(strips); free(alt);
 }
 
+static void test_voice_motion(void)
+{
+    uint8_t loud[16];
+    memset(loud, 255, sizeof loud);
+    wave_voice_t v = {0};
+    uint32_t ms = UINT32_MAX - 50u;
+    wave_voice_tick(&v, ms, JR_FACE_LISTENING, 0, loud);
+    wave_voice_tick(&v, ms += 42u, JR_FACE_LISTENING, 255, loud);
+    const int attack = v.amp;
+    CHECK(attack > 125 && attack < 155 && v.bands[15] == attack,
+          "the first syllable registers within a frame (%d)", attack);
+    wave_voice_tick(&v, ms, JR_FACE_LISTENING, 0, loud);
+    CHECK(v.amp == attack, "repainting a strip must not advance the envelope");
+    wave_voice_tick(&v, ms += 42u, JR_FACE_LISTENING, 0, loud);
+    CHECK(v.amp > attack * 2 / 3 && v.amp < attack && v.bands[15] == v.amp,
+          "bridge a missing sample across uptime wrap");
+    int travel = 0;
+    for (int i = 0; i < 24; ++i) {
+        const int prev = v.amp;
+        wave_voice_tick(&v, ms += 42u, JR_FACE_LISTENING, (i & 1) ? 0 : 255, loud);
+        travel += abs(v.amp - prev);
+    }
+    CHECK(travel < 24 * 255 / 4 && v.amp > 75,
+          "24 fps alternating codec samples stay lively without slamming end stops (%d)", travel);
+    wave_voice_tick(&v, ms += 42u, JR_FACE_SPEAKING, 0, loud);
+    CHECK(!v.amp && !v.bands[15], "DAC pre-roll cannot inherit microphone energy");
+    wave_voice_tick(&v, ms += 42u, JR_FACE_SPEAKING, 255, loud);
+    wave_voice_tick(&v, ms += 42u, JR_FACE_MUTED, 255, loud);
+    CHECK(!v.amp && !v.bands[0], "mute clears voice immediately");
+    wave_voice_tick(&v, ms += 42u, JR_FACE_SPEAKING, 255, loud);
+    wave_voice_tick(&v, ms += 400u, JR_FACE_SPEAKING, 0, loud);
+    CHECK(!v.amp && !v.bands[10], "stale energy is discarded on wake");
+
+    pk_reset();
+    const uint8_t fps = jr_display_render_fps();
+    const jr_glass3_mode_t mode = jr_display_glass3_get();
+    jr_display_set_render_fps(24);
+    jr_display_set_hud_env(80, false, false, 0.f, 0.f);
+    jr_display_glass3_set(JR_GLASS3_AUTO);
+    jr_display_holo_set(true);
+    s_clock_word = 0u;
+    s_clock_ease = 0;
+    pk_request(JR_FACE_SPEAKING);
+    pk_tick();
+    CHECK(s_parked && !s_stub_anim_visible && presenter_ticks_the_glass(),
+          "voice presenter drives full-screen Home without decoding a hidden face");
+    jr_display_holo_set(false);
+    presenter_backdrop_tick(&s_display);
+    CHECK(!s_parked && s_stub_anim_visible, "turning off the wave reveals the playing face");
+    jr_display_holo_set(true);
+    pk_tick();
+    jr_display_set_render_fps(12);
+    presenter_backdrop_tick(&s_display);
+    CHECK(!s_parked, "ambient cadence cancels the active voice park");
+    jr_display_set_render_fps(6);
+    pk_tick();
+    CHECK(!s_parked, "rest never takes the active voice park");
+    jr_display_set_render_fps(24);
+    pk_tick();
+    pk_request(JR_FACE_MUTED);
+    presenter_backdrop_tick(&s_display);
+    CHECK(!s_parked, "mute releases the backdrop before the next scan");
+    jr_display_set_render_fps(fps);
+    jr_display_holo_set(false);
+    jr_display_glass3_set(mode);
+    pk_reset();
+}
+
 static void test_wave4_showpiece_shell_integration(void)
 {
     const size_t px = (size_t)HUD_W * HUD_H;
@@ -8169,15 +8237,16 @@ static void test_wave4_showpiece_shell_integration(void)
     for (int i = 0; i < 16; ++i) { loud[i] = 220u; }
     jr_display_spectrum_set(loud);
 
-    /* 2. JARVIS Home + 3D Geodesic Holo Core: draws crisp nodes/edges inside r<=92,
-     *    respects warm champagne-gold when privacy_muted, and is strip-invariant! */
+    /* 2. Full-screen Home, including the fused rim and its travelling wave. */
+    const jr_glass3_mode_t old_mode = jr_display_glass3_get();
+    jr_display_glass3_set(JR_GLASS3_AUTO);
     stage_space(JR_DISPLAY_SPACE_JARVIS);
     s_watch_s = 0;
     s_clock_ease = 0;
     s_ask_ease = 0;
     s_space_on = false;
     s_display.applied_face = JR_FACE_SPEAKING;
-    s_display.requested_amplitude = 200u;
+    display_present_cb(&s_display, JR_FACE_SPEAKING, 200u);
     s_fake_us = 6500000LL;
     s_fade_prev_ms = 6500u;
     jr_display_set_hud_env(80, false, false, 0.f, 0.f);
@@ -8186,6 +8255,10 @@ static void test_wave4_showpiece_shell_integration(void)
     apply_hud_overlay(&s_display, 0, 0, HUD_W, HUD_H, whole);
     for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
         const int y2 = y + STRIP_ROWS > HUD_H ? HUD_H : y + STRIP_ROWS;
+        if (y == STRIP_ROWS) {
+            display_present_cb(&s_display, JR_FACE_SPEAKING, 0u);
+            jr_display_spectrum_set(NULL);
+        }
         apply_hud_overlay(&s_display, 0, y, HUD_W, y2, strips + (size_t)y * HUD_W);
     }
     CHECK(memcmp(whole, strips, px * sizeof *whole) == 0,
@@ -8223,6 +8296,8 @@ static void test_wave4_showpiece_shell_integration(void)
           (unsigned long long)rsum, (unsigned long long)bsum);
 
     /* 3. WATCH:ORRERY + WATCH:REACTOR through full apply_hud_overlay path */
+    jr_display_glass3_set(old_mode);
+    jr_display_spectrum_set(loud);
     jr_display_holo_set(false);
     CHECK(!jr_display_holo_get(), "holo toggled back off");
     static const struct { jr_watch_style_t st; jr_face_t dial; const char *name; } sp[] = {
@@ -8641,6 +8716,7 @@ int main(void)
     test_celestial_quiet_rest_hbm_and_te_stats();
     test_wave3_oled_luminous_screens_strip_invariance();
     test_wave4_showpiece_shell_integration();
+    test_voice_motion();
     test_foreground_owns_scan();
     test_apps_render_and_hits();
 

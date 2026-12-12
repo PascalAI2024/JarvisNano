@@ -22,7 +22,7 @@ to explore ten watch faces, Nano Reef and the six Codex Studio presets.
 
 ---
 
-## 1. Run the 29 host suites
+## 1. Run the host suites
 
 From the repository root, run the [host test runner](../scripts/host-tests.sh)
 before building or committing.
@@ -32,13 +32,13 @@ before building or committing.
 ./scripts/host-tests.sh -q       # quiet mode: failures and summary only
 ```
 
-| Suites | Location | Coverage |
-| ---: | --- | --- |
-| 13 | `components/jr_display/tests` | HUD, shell and cards, aquarium motion and feeding, frame hashes, expressions, canvas ownership, companion rest, glass primitives, icons, Glass 3 ring and screens, panel transport and vendor retries |
-| 10 | `main/tests` | Input, charge, display timing and mirror compression, paired aquarium controls, companion orchestration and integration, sleep, OTA admission, UI cues and board gate |
-| 2 | `components/jr_imu/tests` and `components/jr_probe/tests` | Wake-on-motion handshake and board JSON |
-| 2 | `host/` and `components/jr_tools/host` | Core, DSP, Gemini transport, tool templates and allowlist |
-| 2 | `scripts/` | Desk CLI and tool budgets |
+| Location | Coverage |
+| --- | --- |
+| `components/jr_display/tests` | HUD, shell and cards, aquarium motion and feeding, frame hashes, expressions, canvas ownership, companion rest, glass primitives, icons, Glass 3 ring and screens, panel transport and vendor retries |
+| `main/tests` | Input, charge, display timing and mirror compression, paired aquarium controls, companion orchestration and integration, sleep, OTA admission, UI cues, voice reactions and board gate |
+| `components/jr_imu/tests` and `components/jr_probe/tests` | Wake-on-motion handshake and board JSON |
+| `host/` and `components/jr_tools/host` | Core, DSP, Gemini transport, tool templates and allowlist |
+| `scripts/` | Desk CLI, read-only diagnostics and tool budgets |
 
 Run the Command Deck syntax and interaction checks separately, along with
 the repository checks.

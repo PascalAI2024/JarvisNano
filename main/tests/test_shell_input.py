@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run production main.c shell policies against actual display behavior.
+"""Run touch, tilt and voice navigation against actual display behavior.
 
 The C template reuses the display suite's actual jr_display.c and IDF stubs.
 Static policies are extracted from main.c instead of reimplementing routing.
+Voice requests use the firmware's JSON parser, screen helpers and full handler.
 Dispatch validation fails closed if the input loop bypasses those policies.
 Generated source and binaries are temporary unless --output-dir is supplied.
 """
@@ -96,6 +97,17 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
     for typename in ("desk_mode_req_t", "voice_control_request_t"):
         end = app.index("} " + typename + ";") + len(typename) + 3
         helpers = app[app.rindex("typedef ", 0, end):end] + "\n" + helpers
+    tools = (root / "main/device_tools.c").read_text(encoding="utf-8")
+    if not re.search(r"else if \(set_glass\) \{\s*device_navigate\(cmd, slot, now_ms\);", tools):
+        raise AssertionError("set_glass bypasses tested voice navigation")
+    start = tools.index("const char *device_glass_space_name(")
+    parsers = tools[start:tools.index("/* ---- NVS-persisted quick desk notes", start)]
+    result = app[app.index("#define LOCAL_TOOL_ERROR_CAP"):
+                 app.index("} local_tool_result_t;") + len("} local_tool_result_t;")]
+    nav = (root / "main/voice_navigation.c").read_text(encoding="utf-8")
+    # Use the test shell's IDF stubs and globals in place of app.h.
+    assert nav.count('#include "app.h"') == 1
+    helpers += "\n\n" + "\n\n".join((result, parsers, nav.replace('#include "app.h"', "")))
     call = "static void desk_mode_apply_now(const desk_mode_req_t *, uint32_t, bool);"
     helpers = helpers.replace("static void shell_start_preset(", call + "\nstatic void shell_start_preset(")
     if mutation == "detail-down-advances":
@@ -126,6 +138,8 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
                "-Wno-unused-function", "-D_GNU_SOURCE", str(generated),
                str(root / "components/jr_core/src/timer.c"),
                str(root / "components/jr_core/src/desk_mode.c"),
+               str(root / "components/jr_core/src/mood.c"),
+               str(root / "components/jr_transport/vendor/cJSON/cJSON.c"),
                str(root / "components/jr_display/src/hud_render.c"),
                str(root / "components/jr_display/src/showpiece_gfx.c"),
                str(root / "components/jr_display/src/glass3_ring.c"),
@@ -141,11 +155,12 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
         "components/jr_display/include", "components/jr_display/src",
         "components/jr_display/tests", "components/jr_ports/include",
         "components/jr_core/include",
+        "components/jr_tools/include", "components/jr_transport/vendor/cJSON",
         "components/jr_imu/include", "components/jr_probe/include",
         "components/jr_display/tests/probe/stubs",
     ):
         command += ["-I", str(root / include)]
-    command += ["-o", str(binary)]
+    command += ["-lm", "-o", str(binary)]
     subprocess.run(command, check=True)
     completed = subprocess.run([str(binary)], check=False,
                                capture_output=True, text=True)

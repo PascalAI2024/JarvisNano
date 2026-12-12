@@ -1,6 +1,6 @@
 # Documentation Map
 
-Last reconciled with the live 1.75C firmware: **2026-11-23**.
+Last reconciled with the live 1.75C firmware: **2026-12-12**.
 
 JarvisNano has one active product target (**Waveshare ESP32-S3-Touch-AMOLED-1.75C**) and one canonical documentation set. Historical plans remain useful context, but they do not define current behavior.
 
@@ -18,9 +18,11 @@ When two files disagree, trust them in this order:
 
 | Document | Owns |
 |---|---|
+| [Start here](docs/START_HERE.md) | [Interactive showcase](https://pascalai2024.github.io/JarvisNano/), [simulator](https://pascalai2024.github.io/JarvisNano/deck/), hardware and pairing paths |
 | [`README.md`](README.md) | Product showcase, live display gallery, capabilities, workflows, quick start |
 | [Interactive showcase](docs/SHOWCASE.md) | Build and preview the static GitHub Pages site and offline simulator |
 | [Energy and performance](docs/ENERGY_RESEARCH.md) | Research shortlist, board measurements, refresh policy and follow-up experiments |
+| [Guided tour](docs/TOUR.md) | Voice navigation, hands-on practice and read-only checks |
 | [Codex Studio](docs/CODEX.md) | Offline demo, expressions, images, progress cards, physical replies and the paired CLI |
 | [Adaptive voice](docs/ADAPTIVE_VOICE.md) | Gemini 4 Live, Fast and Auto, consultation budget and privacy |
 | [Android companion](android/README.md) | Install without USB, pair over Bluetooth, run Qwen3 and Vosk locally, and return to Wi-Fi |

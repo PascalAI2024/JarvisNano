@@ -1,9 +1,9 @@
 # JarvisNano v5 Protocol
 
 > **Runtime authority:** `main/http_routes.c` on the 32 MB **Waveshare ESP32-S3-Touch-AMOLED-1.75C**.
-> Last reconciled with compiled source: **2026-11-23**. Android local mode reviewed against `main/phone.c` and `components/jr_ble` on **2026-12-12**.
+> Voice tools and Android local mode reviewed against source on **2026-12-12**.
 
-JarvisNano runs standalone on the ESP32-S3 by default — owning audio, display, touch, Gemini 4 Live, 24 local tools, an optional second opinion and six JarvisMCP gateway tools. A browser **Command Deck**, **Codex** operator client, or paired **ZeroChat** phone can interact over the local HTTP control plane on port 80.
+JarvisNano runs standalone on the ESP32-S3 by default, with audio, display, touch, Gemini 4 Live and [25–32 voice tools](#built-in-voice-tools). A browser **Command Deck**, **Codex** operator client, or paired **ZeroChat** phone can interact over the local HTTP control plane on port 80.
 
 ---
 
@@ -62,6 +62,10 @@ Swipe down on the idle glass to restart normally. With no authenticated session,
 | `POST` | `/api/display/canvas` | Token + Control | Push a raw 466×466 RGB565 LE frame (`434,312` bytes) with `?ttl=ms` (default 30,000 ms), or clear a specific upload via `?clear=1&canvas_id=<receipt id>` (409 if stale). Unscoped `?clear=1` remains an explicit operator clear. |
 
 ### Diagnostics, hardware probe & crash forensics
+
+On a paired host, run `python scripts/jarvisctl.py doctor --json` for a read-only health and cockpit summary. Add `--watch 5` to sample frame and flush counters for five seconds. This checks software activity. Only a physical check confirms what the panel shows.
+
+In `/api/cockpit`, `tools.declared` counts voice declarations and `tools.show_expression` reports whether the voice catalogue includes the tool, even during privacy pause. `tools.tour_steps` reports the number of guided lessons. `display.view` includes the launcher, Reef and panels while `display.space` tracks the underlying ring. `display.expressions` indicates renderer support and `display.expression_active` reports an active face.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -138,13 +142,13 @@ The [Command Deck](CODEX.md) requests `GET /api/display/snapshot.rgb565?rle=1`. 
 
 ## Built-in voice tools
 
-The [catalogue](../main/main.c) holds 31 declarations. Fast omits `second_opinion` at setup. Without a usable gateway, the device omits six more.
+The [catalogue](../main/main.c) holds 32 declarations. Fast starts with 25 local handlers. Auto adds `second_opinion`. A usable JarvisMCP gateway adds six tools in either mode. Gemini Live still handles spoken requests.
 
-### 24 local handlers
+### 25 local handlers
 
 | Tool | Arguments | Behavior |
 |---|---|---|
-| `current_time` | *(none)* | Current SNTP-backed local time |
+| `current_time` | *(none)* | Uses the gateway when available, otherwise SNTP-backed local time |
 | `weather_here` | *(none)* | On-device cached forecast (temp, feels-like, hi/lo, humidity, wind) |
 | `set_timer` | `seconds?` (`5..43200`), `label?` | Local countdown timer (deep-sleep surviving via RTC snapshot; `'focus'` defaults 25 m, `'break'` 5 m) |
 | `cancel_timer` | `label?` | Cancel by label, `'all'`, or nearest timer |
@@ -155,8 +159,8 @@ The [catalogue](../main/main.c) holds 31 declarations. Fast omits `second_opinio
 | `list_notes` | *(none)* | Read all pinned NVS desk notes |
 | `clear_notes` | `target?` (`'all'`, ID, or keyword) | Remove pinned NVS desk notes |
 | `daily_briefing` | *(none)* | Live summary: date, weather, 12 h rain outlook, notes, timers, tasks, battery |
-| `set_glass` | `screen?`, `watch_style?` | Switch ring screen and/or persist any of the 10 watch dials |
-| `device_status` | *(none)* | Live battery, USB/charge, RSSI, die temp, levels, watch style, mute, uptime, timers |
+| `set_glass` | `screen?`, `watch_style?` | [Navigate, get help, take a guided tour or choose a dial](#voice-navigation) |
+| `device_status` | *(none)* | Battery, charging, Wi-Fi, temperature, levels, screen, watch style, mute, uptime, timers and [live diagnostics](#voice-diagnostics) |
 | `set_volume` | `level` (`10..100`) | Persist speaker volume with on-glass receipt |
 | `set_brightness` | `level` (`10..100`) | Persist mood-capped brightness ceiling with on-glass receipt |
 | `set_ui_sounds` | `enabled` (`bool`) | Toggle and persist control and expression sounds |
@@ -166,8 +170,40 @@ The [catalogue](../main/main.c) holds 31 declarations. Fast omits `second_opinio
 | `start_breathe` | `pattern?`, `cycles?`, `silent?` | Start a guided breathing session |
 | `complete_note` | `target` | Mark a note complete |
 | `set_battery_care` | `enable` | Choose the desk or travel charging limit |
-| `show_gist` | `eyebrow`, `hero`, `detail?`, `footer?` | Show a short reply on the glass |
+| `show_gist` | `kind`, `eyebrow`, `hero`, `detail?`, `footer?` | Show a short reply on the glass |
 | `aquarium` | `action`, `species?`, `name?`, `biome?` | Manage Nano Reef or read tank status |
+| `show_expression` | `mood`, `style?` | Show a [silent animated face](#voice-expressions) for five seconds |
+
+#### Voice navigation
+
+Use `set_glass` for one action per user turn. Its `screen` values are separate from the HTTP `/api/glass` query parameters.
+
+| Intent | `screen` |
+|---|---|
+| Go to a view | `home`, `watch`, `weather`, `desk` (Codex), `activity` (Inbox), `status`, `reef` |
+| Open a page or panel | `apps`, `apps2`, `apps3`, `controls`, `details` |
+| Move through views | `next`, `previous`, `back` |
+| Change watch dial | `next_dial`, `prev_dial` |
+| Get help or take the tour | `help`, `tour`, `repeat`, `stop` |
+
+`{"screen":"help"}` explains the current view. `{"screen":"tour"}` starts the [nine-step tour](TOUR.md) at Home. The response includes `screen`, `watch_style`, `step`, `steps`, `wait` and `tip`. Speak the tip, then wait for the user. Keep faces and cards off the glass during the step. If the glass is busy, explain briefly and stop.
+
+During a tour, `next` advances one lesson, `previous` or `back` goes back one, `repeat` reopens the current step and `stop` ends the tour in place. The tour expires after three minutes of inactivity. Outside a tour, `next` and `previous` move between Apps pages or ring screens.
+
+`{"watch_style":"orrery"}` opens Watch and saves the requested dial. Choices are `jarvis`, `diver`, `dress`, `pilot`, `minimal`, `future`, `skeleton`, `celestial`, `orrery` and `reactor`. Send dial changes separately from tour commands.
+
+#### Voice expressions
+
+“Give me an Iris wink” maps to `show_expression` with `{"mood":"wink","style":"iris"}`. The assistant can choose a fitting reaction occasionally, at most once per reply. Tap the face to dismiss it.
+
+- `mood` accepts `hello`, `curious`, `thinking`, `happy`, `proud`, `oops`, `sleepy`, `love`, `listening`, `scanning`, `wink`, `laughing`, `alert`, `working`, `success` or `party`.
+- `style` accepts `cyber` (default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. Send the two fields separately. Captions and custom durations belong to the [paired surface API](CODEX.md#send-an-expression-or-a-picture).
+
+`{"ok":true,"accepted":true,"mood":"wink","style":"iris","ttl_ms":5000}` confirms compositor acceptance. Privacy, pairing, consent, updates, demos, ringing timers and existing screen owners take priority. On `invalid_expression`, `screen_busy`, `display_unavailable` or `stale_session`, skip the reaction for this turn.
+
+#### Voice diagnostics
+
+`device_status` reads counters without capturing a frame. `screen` identifies the current view (`jarvis` for Home) and `muted` covers manual and face-down privacy. `tools` counts declarations. Here `show_expression` means the screen can accept a reaction **right now**. `fps`, `render_ms` (mean render time per frame) and `flush_errors` describe display activity. `heap` and `largest_block` give free internal RAM and its largest contiguous block in bytes.
 
 ### Auto only
 

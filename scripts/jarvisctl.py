@@ -22,7 +22,8 @@ Core Operations:
     jarvisctl takeover [ttl_s]           # Codex owns glass; double-tap exits
     jarvisctl normal                     # release Codex mode explicitly
     jarvisctl desk present ...           # bounded interactive Desk surface
-    jarvisctl doctor [--repair]          # diagnose logs/counters safely
+    jarvisctl doctor [--json] [--watch S] # paired, read-only snapshot + 1-60 s motion
+    jarvisctl desk doctor [--repair]     # Desk incident review and optional repair
     jarvisctl volume 10..100             # paired persistent speaker level
     jarvisctl brightness 10..100         # paired persistent mood ceiling
     jarvisctl ota                        # upload built firmware over Wi-Fi
@@ -2807,7 +2808,7 @@ def cmd_aquarium(argv: list[str]) -> int:
 def main() -> int:
     ensure_utf8_console()
     # Strip --host before any `--` separator; host() re-reads sys.argv when needed.
-    _, args = _extract_host_flag(sys.argv[1:])
+    target, args = _extract_host_flag(sys.argv[1:])
     if not args:
         print(__doc__)
         return 2
@@ -2870,7 +2871,12 @@ def main() -> int:
     if cmd == "mode":
         return cmd_mode(rest)
     if cmd == "doctor":
-        return cmd_desk(["doctor", *rest])
+        if __package__:
+            from . import jarvis_doctor
+        else:
+            import jarvis_doctor
+        target = target or os.environ.get("JARVIS_DEVICE_HOST")
+        return jarvis_doctor.run(rest, normalize_host(target) if target else "", load_pairing_token)
     if cmd == "volume":
         if not rest:
             print("volume requires 10..100", file=sys.stderr)

@@ -1094,6 +1094,7 @@ static void dial_cache_release(void);
  * the one place that starts and shows it, so unparking brings up the face
  * requested now, not the one that was up when the screen was entered. */
 static bool s_parked;
+enum { PARK_NONE, PARK_DATA, PARK_VOICE };
 static int  s_park_want;
 static int  s_space_black;   /* 0..256: how far the backdrop has gone to black */
 
@@ -3154,6 +3155,45 @@ static void spectrum_load(uint8_t out[16])
     }
 }
 
+/* Render-owned. Take one sample per scan, never one per strip. Different
+ * attack and release times catch consonants but bridge the zeroes between
+ * codec blocks. Use elapsed time so a delayed frame does not build lag. */
+typedef struct {
+    uint32_t ms;
+    jr_face_t lane;
+    uint8_t amp, bands[16];
+} wave_voice_t;
+
+static uint8_t wave_follow(int current, int target, int up, int down)
+{
+    const int delta = target - current;
+    /* Round towards the target to guarantee a complete return to silence. */
+    return (uint8_t)(current + (delta > 0 ? (delta * up + 255) >> 8
+                                     : -((-delta * down + 255) >> 8)));
+}
+
+static void wave_voice_tick(wave_voice_t *v, uint32_t ms, jr_face_t face,
+                            uint8_t amp, const uint8_t bands[16])
+{
+    uint32_t dt = ms - v->ms;
+    if (face != JR_FACE_SPEAKING && face != JR_FACE_LISTENING) {
+        *v = (wave_voice_t){0};
+        return;
+    }
+    if (v->lane != face || dt > 350u) {
+        *v = (wave_voice_t){.lane = face};
+        dt = 42u;
+    }
+    if (!dt) return;
+    v->ms = ms;
+    const int up = (int)(dt * 256u / (dt + 35u));
+    const int down = (int)(dt * 256u / (dt + 100u));
+    v->amp = wave_follow(v->amp, amp, up, down);
+    for (int i = 0; i < 16; ++i) {
+        v->bands[i] = wave_follow(v->bands[i], amp ? bands[i] : 0, up, down);
+    }
+}
+
 void jr_display_spectrum_set(const uint8_t bands[16])
 {
     uint64_t lo = 0u, hi = 0u;
@@ -4826,6 +4866,24 @@ static void cine_frame_done(void)
     }
 }
 
+/* AUTO Home owns every pixel. While the voice is active, pace the wave
+ * with the presenter instead of waiting for the hidden face clip's timer.
+ * Recheck the command at the presenter so rest never inherits this park. */
+static bool voice_backdrop_hidden(uint32_t cmd)
+{
+    const jr_face_t face = (jr_face_t)((cmd & JR_DISPLAY_CMD_FACE_MASK) >>
+                                      JR_DISPLAY_CMD_FACE_SHIFT);
+    return (face == JR_FACE_LISTENING || face == JR_FACE_THINKING || face == JR_FACE_SPEAKING) &&
+           jr_display_render_fps() == JR_DISPLAY_RENDER_FPS && !sp_privacy_muted() &&
+           jr_display_hud_enabled() && jr_display_holo_get() &&
+           jr_display_glass3_get() == JR_GLASS3_AUTO &&
+           (__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) & (NAV_SPACE_MASK | NAV_OVL_MASK)) ==
+               JR_DISPLAY_SPACE_JARVIS &&
+           !jr_display_desk_mode_active() && !jr_display_aquarium_active() &&
+           !jr_display_boot_ignition_active() && !jr_display_gist_active() &&
+           __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) == 0;
+}
+
 /* Advance every shell ease. Called once per frame from overlay_fade_tick, on
  * the render task, with the same cstep the rest of the presenter fades on so
  * the shell and the existing overlays stay visually in step. */
@@ -5231,18 +5289,22 @@ static void sp_fade_tick(uint32_t now_ms, uint32_t dt_ms, int cstep)
     s_space_on = veil > 0 || black > 0 || s_space_prog < 256 ||
                  (int32_t)(now_ms - s_space_hold_ms) < 0;
 
-    /* Park the face only when the black is complete on a data screen, the
-     * slide has settled, and nothing else is drawing over the backdrop (a
-     * canvas, a surface, the ask dim, a test pattern). Any of those coming up
-     * withdraws the verdict and the presenter brings the face back. */
-    const bool park = to_black && black >= 256 &&
-                      (from_black || s_space_prog >= 256) &&
-                      s_canvas_ease == 0 && s_ask_ease == 0 &&
-                      !jr_display_canvas_active() &&
-                      !jr_display_surface_is_active() &&
-                      diag_load(&s_display.test_pattern) == JR_DISPLAY_TEST_OFF;
-    if (__atomic_exchange_n(&s_park_want, park ? 1 : 0, __ATOMIC_ACQ_REL) !=
-            (park ? 1 : 0)) {
+    /* A settled black data screen or full-screen voice wave covers the
+     * entire face. Any takeover returns the backdrop to its usual owner. */
+    int park = PARK_NONE;
+    if (to_black && black >= 256 && (from_black || s_space_prog >= 256)) {
+        park = PARK_DATA;
+    } else if (s_space_to == JR_DISPLAY_SPACE_JARVIS && !black && !s_watch_s &&
+               !s_detail_ease && !s_shade_ease && !transition_in_flight() &&
+               voice_backdrop_hidden(__atomic_load_n(&s_display.requested_word, __ATOMIC_ACQUIRE))) {
+        park = PARK_VOICE;
+    }
+    if (park && (s_canvas_ease || s_ask_ease || jr_display_canvas_active() ||
+                 jr_display_surface_is_active() ||
+                 diag_load(&s_display.test_pattern) != JR_DISPLAY_TEST_OFF)) {
+        park = PARK_NONE;
+    }
+    if (__atomic_exchange_n(&s_park_want, park, __ATOMIC_ACQ_REL) != park) {
         TaskHandle_t presenter = __atomic_load_n(&s_display.task, __ATOMIC_ACQUIRE);
         if (presenter != NULL) {
             xTaskNotifyGive(presenter);   /* the face must not wait a period */
@@ -6321,9 +6383,18 @@ static void apply_clock_overlay(jr_display_ctx_t *ctx, int y1, int y2,
     } else if (style == (int)JR_WATCH_STYLE_REACTOR) {
         const uint32_t frame_ms = s_fade_prev_ms != 0u ? s_fade_prev_ms
                                                        : (uint32_t)(esp_timer_get_time() / 1000);
-        uint8_t spec[16];
-        spectrum_load(spec);
-        const uint8_t amp = (uint8_t)diag_load(&ctx->requested_amplitude);
+        static wave_voice_t reactor;
+        if (sp_privacy_muted()) {
+            if (reactor.lane != JR_FACE_IDLE) reactor = (wave_voice_t){0};
+        } else if (y1 == 0) {
+            const uint32_t cmd = __atomic_load_n(&ctx->requested_word, __ATOMIC_ACQUIRE);
+            const jr_face_t lane = (jr_face_t)((cmd & JR_DISPLAY_CMD_FACE_MASK) >>
+                                               JR_DISPLAY_CMD_FACE_SHIFT);
+            uint8_t bands[16];
+            spectrum_load(bands);
+            wave_voice_tick(&reactor, frame_ms, (cmd & JR_DISPLAY_CMD_BLANK) ? JR_FACE_MUTED : lane,
+                            cmd & JR_DISPLAY_CMD_AMP_MASK, bands);
+        }
         if (!baked) {
             hud_overlay_watch(pixels, y1, y2 - y1, ctx->board.swap_color_bytes, &hw,
                               strength, style);
@@ -6331,7 +6402,7 @@ static void apply_clock_overlay(jr_display_ctx_t *ctx, int y1, int y2,
         jr_showpiece_reactor_rows(pixels, y1, y2 - y1, ctx->board.swap_color_bytes,
                                   frame_ms, hw.hh, hw.mm, hw.ss, hw.ms,
                                   hw.still, hw.alive, hw.tilt_x, hw.tilt_y,
-                                  spec, amp, strength);
+                                  reactor.bands, reactor.amp, strength);
     } else if (style != JR_WATCH_FUTURE) {
         hud_overlay_watch(pixels, y1, y2 - y1, ctx->board.swap_color_bytes, &hw,
                           strength, style);
@@ -11478,6 +11549,7 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
      * A privacy transition can still silence the very next strip. */
     static jr_face_t af;
     static uint8_t frame_amp, frame_spec[16];
+    static wave_voice_t voice;
     static const uint8_t quiet[16] = {0};
     static int rx, ry;
     static hud_ripple_kind_t rk;
@@ -11489,11 +11561,14 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     if (y1 == 0) {
         const uint32_t sample_ms = (uint32_t)(esp_timer_get_time() / 1000);
         af = (jr_face_t)diag_load(&ctx->applied_face);
-        frame_amp = (uint8_t)diag_load(&ctx->requested_amplitude);
+        const uint32_t cmd = __atomic_load_n(&ctx->requested_word, __ATOMIC_ACQUIRE);
+        frame_amp = cmd & JR_DISPLAY_CMD_AMP_MASK;
         spectrum_load(frame_spec);
-        if ((jr_face_t)diag_load(&ctx->requested_face) != af) {
+        if ((cmd & JR_DISPLAY_CMD_BLANK) ||
+            (jr_face_t)((cmd & JR_DISPLAY_CMD_FACE_MASK) >> JR_DISPLAY_CMD_FACE_SHIFT) != af) {
             frame_amp = 0;
             memset(frame_spec, 0, sizeof frame_spec);
+            voice = (wave_voice_t){0};
         }
         if (af != JR_FACE_SPEAKING || (w & (1u << 9))) {
             audible = playback_started = false;
@@ -11512,6 +11587,7 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         }
     }
     const bool silent = (w & (1u << 9)) != 0u || af == JR_FACE_MUTED;
+    if (silent && voice.lane != JR_FACE_IDLE) voice = (wave_voice_t){0};
     const uint8_t *spec = silent ? quiet : frame_spec;
     hud_env_t env = {
         .face     = hud_face_of(af),
@@ -11658,6 +11734,10 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         const bool rest = (mode == JR_WAVE_MUTED || mode == JR_WAVE_IDLE) &&
                           jr_display_render_fps() <= 6U;
         const uint32_t frame_ms = rest ? 0u : (s_fade_prev_ms ? s_fade_prev_ms : now_ms);
+        if (y1 == 0) {
+            wave_voice_tick(&voice, frame_ms, silent ? JR_FACE_MUTED : af, env.amp, spec);
+        }
+        const uint8_t energy = silent ? 0 : voice.amp;
         int tx = s_tilt.x, ty = s_tilt.y;
         if (!rest && rip_age < HUD_RIPPLE_MS && rk == HUD_RIPPLE_ACCEPT) {
             const int dx = rx - SP_CX, dy = ry - SP_CY;
@@ -11666,12 +11746,12 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         }
         if (full_wave) {
             if (!level.word) home_ring_rows(pixels, y1, y2, ctx->board.swap_color_bytes,
-                                            frame_ms, mode, env.amp, strength, tx, ty);
+                                            frame_ms, mode, energy, strength, tx, ty);
             home_title_rows(pixels, y1, y2, ctx->board.swap_color_bytes, af, &env, playback_started, strength);
         }
         jr_showpiece_wave_rows(pixels, y1 + (full_wave ? 15 : 0), nrows, ctx->board.swap_color_bytes,
                                frame_ms, full_wave ? 192 : (g3_use_aeth ? 112 : 148), mode,
-                               tx, ty, spec, env.amp, strength);
+                               tx, ty, silent ? quiet : voice.bands, energy, strength);
     }
     if (apps) {
         home_apps_rows(pixels, y1, y2, ctx->board.swap_color_bytes, (255 * (256-s_space_black)) >> 8);
@@ -13504,7 +13584,8 @@ static bool presenter_quiet_tick(jr_display_ctx_t *ctx, uint32_t *last_word)
 static void presenter_backdrop_tick(jr_display_ctx_t *ctx)
 {
     const uint32_t request = __atomic_load_n(&ctx->requested_word, __ATOMIC_ACQUIRE);
-    const bool want = __atomic_load_n(&s_park_want, __ATOMIC_ACQUIRE) != 0 &&
+    const int park = __atomic_load_n(&s_park_want, __ATOMIC_ACQUIRE);
+    const bool want = (park == PARK_DATA || (park == PARK_VOICE && voice_backdrop_hidden(request))) &&
                       !(request & JR_DISPLAY_CMD_BLANK) &&
                       !__atomic_load_n(&ctx->blanked, __ATOMIC_RELAXED) &&
                       !s_dial_blit && !ctx->dream_active && !ctx->quiet_active;

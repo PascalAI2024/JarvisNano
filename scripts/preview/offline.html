@@ -3,7 +3,30 @@
 #kBtn, #pBar, #pairBtn, #tok, #tlKy {display:none!important}
 #sample{background:#132439;color:#a8e9fd;text-align:center;font:500 12px/1.5 var(--sa);padding:7px 12px}
 #sample .fx{justify-content:center}
+#sample [hidden]{display:none}
 #sample b{color:var(--mn);font:700 11px var(--mo);letter-spacing:1.4px}
+#guideStart,#guide button{font:650 13px var(--sa);min-height:36px}
+#guideStart{border-radius:20px;display:inline-flex;align-items:center;gap:7px}
+#guide{margin:auto;max-width:1150px;display:flex;align-items:center;justify-content:space-between;gap:10px 24px;padding:6px 4px;text-align:left}
+#guide h2{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+#guideTitle{color:var(--tx)}
+#guideMeter{height:4px;width:80px;border-radius:4px;background:linear-gradient(90deg,var(--mn) var(--done),#33516b var(--done));mask:repeating-linear-gradient(90deg,black 0 13px,transparent 13px 16px)}
+#guideTip{margin:4px 0 0;font-size:14px;color:#d2e8f6;text-wrap:pretty}
+#guide .fx{flex:none}
+#guide button{min-width:75px}
+#guideExit{background:transparent;border-color:transparent;color:var(--mu)}
+#guideExit:hover{color:var(--tx)}
+@media(max-width:760px){
+ #guide{display:grid;grid-template-columns:1fr;max-width:520px}
+ #guideTip{font-size:13px;min-height:3em}
+ #guide .fx{display:grid;grid-template-columns:1fr 1.25fr 1fr}
+ #guide button{min-width:0;padding-inline:6px;min-height:40px}
+}
+@media(max-width:380px){
+ #guide h2{gap:8px}
+ #sample #guideStep{letter-spacing:.7px}
+ #guideMeter{width:55px;mask:repeating-linear-gradient(90deg,black 0 8px,transparent 8px 11px)}
+}
 #sampleTours{display:grid;grid-template-columns:repeat(4,auto);gap:8px}
 #sample [data-tour]{display:inline-flex;align-items:center;justify-content:center;gap:7px;border-radius:20px;font:600 12px var(--sa);border-color:#345872}
 #sample [data-tour]::before{content:"";border:5px solid transparent;border-right:0;border-left:7px solid var(--cy)}
@@ -45,9 +68,10 @@
 }
 </style>
 <div id="sample">
- <div class="fx">
+ <div id="guideWelcome" class="fx">
   <b>OFFLINE PREVIEW</b>
-  <span>Sample readings · Try an expression or frame a photo in Studio. Everything stays in this tab.</span>
+  <span>Sample readings · Everything stays in this tab.</span>
+  <button type="button" class="pri" id="guideStart" aria-controls="guide">Take a tour <span aria-hidden="true">→</span></button>
   <div id="sampleTours">
    <button type="button" data-tour="voice" aria-haspopup="dialog" aria-controls="tour">Voice tour</button>
    <button type="button" data-tour="apps" aria-haspopup="dialog" aria-controls="tour">Apps tour</button>
@@ -55,6 +79,17 @@
    <button type="button" data-tour="reactions" aria-haspopup="dialog" aria-controls="tour">Expressions</button>
   </div>
  </div>
+ <section id="guide" aria-label="Offline tour" hidden>
+  <div aria-live="polite" aria-atomic="true">
+   <h2><b id="guideStep"></b><span id="guideMeter" aria-hidden="true"></span><span id="guideTitle"></span></h2>
+   <p id="guideTip"></p>
+  </div>
+  <div class="fx">
+   <button type="button" id="guideBack">Back</button>
+   <button type="button" id="guideNext" class="pri">Next</button>
+   <button type="button" id="guideExit">Exit tour</button>
+  </div>
+ </section>
  <span id="practice" aria-live="polite"></span>
 </div>
 <dialog id="tour" aria-labelledby="tourTitle" aria-describedby="tourTime tourCaption">
@@ -278,4 +313,63 @@
   return post?unavailable():data({});
  };
 })();
+</script>
+<script>
+document.addEventListener('DOMContentLoaded',()=>{
+ // Only navigate tabs. Keep the simulator's drafts, panel and choices untouched.
+ const steps=[
+   ['deck','Deck','Try Diver or Orrery under Watch face. The round mirror shows your dial.'],
+   ['reef','Reef','Choose Open Aquarium, then tap the tank to drop food or use Feed Fish.'],
+   ['studio','Studio','In Expressions, pick a style and mood. Add a caption to the local preview.'],
+   ['focus','Focus','Use Copy Markdown in Pinned Desk Notes to export a checklist.'],
+   ['diag','System','Find Privacy Muted under Voice Lifecycle. No microphone is connected.']
+ ];
+ const get=id=>document.getElementById(id);
+ const guide=get('guide'),welcome=get('guideWelcome'),start=get('guideStart');
+ const back=get('guideBack'),next=get('guideNext');
+ let index=0;
+ function show(i){
+   index=i;
+   const [,title,tip]=steps[i];
+   get('guideStep').textContent='OFFLINE TOUR · '+(i+1)+' / '+steps.length;
+   get('guideMeter').style.setProperty('--done',((i+1)*100/steps.length)+'%');
+   get('guideTitle').textContent=title;
+   get('guideTip').textContent=tip;
+   back.disabled=!i;
+   next.textContent=i===steps.length-1?'Finish':'Next';
+ }
+ // Follow the navigation bar too, including the Codex shortcut to Studio.
+ const tabs=new MutationObserver(()=>{
+   const i=steps.findIndex(([tab])=>tab===document.body.dataset.t);
+   if(i>=0&&i!==index)show(i);
+ });
+ function leave(){
+   tabs.disconnect();
+   guide.hidden=true;welcome.hidden=false;
+   if(location.hash==='#tour')history.replaceState(history.state,'',location.href.split('#')[0]);
+   start.focus();
+ }
+ function visit(i){
+   if(i===steps.length){leave();return}
+   const moveFocus=guide.hidden||(!i&&document.activeElement===back);
+   if(guide.hidden){
+     guide.hidden=false;welcome.hidden=true;
+     tabs.observe(document.body,{attributes:true,attributeFilter:['data-t']});
+   }
+   show(i);
+   selectTab(steps[i][0]);
+   if(moveFocus)next.focus();
+ }
+ start.onclick=()=>visit(0);
+ back.onclick=()=>visit(index-1);
+ next.onclick=()=>visit(index+1);
+ get('guideExit').onclick=leave;
+ guide.addEventListener('keydown',e=>{if(e.key==='Escape')leave()});
+ function route(){
+   if(location.hash==='#tour')visit(0);
+   else if(!guide.hidden)leave();
+ }
+ window.addEventListener('hashchange',route);
+ route();
+},{once:true});
 </script>

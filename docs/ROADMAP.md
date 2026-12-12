@@ -9,10 +9,10 @@ Last reconciled: **2026-11-23**. This is the product milestone arc.
 | Area | Shipped capabilities on the Waveshare 1.75C |
 |---|---|
 | **Voice & Wake** | Direct Gemini Live 24 kHz full-duplex audio, dedicated `jr_wake` WakeNet9 `"Jarvis"` task (wakes rest & cuts replies), 16 kHz AEC uplink, 600–1500 ms adaptive jitter buffer, DAC-synced speech cadence halo, warm 2nd-harmonic chimes, three session watchdogs, `/api/diag/voiceperf` |
-| **24 Voice Tools** | **18 instant 0 ms offline tools** (deep-sleep surviving RTC timers, Pomodoro focus, 4-lap chronograph stopwatch, NVS desk notes, daily briefings, local weather/time, voice glass/watch/volume/brightness/sunlight/UI-sound self-control, rim-arc `ask_user`) + **6 JarvisMCP gateway tools** over persistent HTTPS keep-alive |
+| **[Voice tools](PROTOCOL.md#built-in-voice-tools)** | 25 local handlers including guided navigation, expressions and diagnostics. Auto adds a second opinion. A configured, usable JarvisMCP gateway adds six tools. |
 | **Glass-2 OLED UI** | 5-screen spatial ring (`JARVIS · WATCH · WEATHER · STATUS · ACTIVITY` + summoned `DESK`), **8 luxury watch dials** (`JARVIS · DIVER · DRESS · PILOT · MINIMAL · FUTURE · SKELETON · CELESTIAL`) with IMU tilt lighting/parallax & PSRAM dial cache, 60 Hz `LCD_TE` (`GPIO13`) flush sync, CO5300 HBM (`0x66`) sunlight boost with thermal/battery guard |
 | **Command Deck & Companions** | Zero-dependency embedded Wi-Fi Command Deck (`GET /`), paired 466×466 RGB565 remote canvas (`send-canvas.py`), Codex rim-arc Desk mode, ZeroChat private-Wi-Fi audio lease, live board probe (`/api/diag/board`), crash forensics with ELF summary (`/api/diag/crash`) |
-| **Memory, Power & Testing** | PSRAM-first SRAM budget (`ALWAYSINTERNAL=1024`, `cJSON` in PSRAM), adaptive CPU gears (`240 / 160 MHz`), 21 Hz low-power rest IMU, deep sleep with WoM lift-wake + touch-wake + RTC timer persistence, dual-slot OTA with probation/rollback, **23 automated host test suites** (`./scripts/host-tests.sh`) |
+| **Memory, Power & Testing** | PSRAM-first SRAM budget (`ALWAYSINTERNAL=1024`, `cJSON` in PSRAM), adaptive CPU gears (`240 / 160 MHz`), 21 Hz low-power rest IMU, deep sleep with WoM lift-wake + touch-wake + RTC timer persistence, dual-slot OTA with probation/rollback, [automated host test suites](BUILD.md#1-run-the-host-suites) |
 
 ---
 

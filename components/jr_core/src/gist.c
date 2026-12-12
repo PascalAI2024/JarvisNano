@@ -21,7 +21,7 @@ static const char kScopeLocal[]   = "ON DEVICE";
 static const char kScopeGateway[] = "GATEWAY";
 
 static const tool_plain_entry_t kToolPlainTable[] = {
-    /* 24 on-device tools */
+    /* On-device tools and optional second opinion */
     { "current_time",     "CHECKING",     "THE TIME",       true  },
     { "weather_here",     "CHECKING",     "WEATHER",        true  },
     { "set_volume",       "ADJUSTING",    "VOLUME",         true  },
@@ -44,6 +44,7 @@ static const tool_plain_entry_t kToolPlainTable[] = {
     { "set_desk_mode",    "SWITCHING",    "DESK MODE",      true  },
     { "start_breathe",    "STARTING",     "BREATHE",        true  },
     { "set_battery_care", "UPDATING",     "BATTERY CARE",   true  },
+    { "show_expression",  "SHOWING",      "EXPRESSION",     true  },
     { "show_gist",        "PINNING",      "SUMMARY",        true  },
     { "second_opinion",   "THINKING",     "SECOND PASS",    false },
     { "aquarium",         "UPDATING",     "NANO REEF",      true  },

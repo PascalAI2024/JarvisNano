@@ -140,7 +140,7 @@ The firmware starts in Glass 3 Auto. A single compositor combines procedural gra
 - **Home** draws [nine luminous strands](../components/jr_display/src/showpiece_gfx.c) that respond to touch and tilt. Voice amplitude sets the wave height and 16 frequency bands shape the strands. Privacy mute turns the wave amber and cuts its audio input.
 - **Apps** opens from Home with nine destinations across three pages. Swipe up or lower the right edge to advance, down or lower the left edge to go back. [`shell_apps_tilt()`](../main/main.c) learns the resting grip and requires a return to centre between steps. Only a tap opens a destination. Swipe sideways or tap Close to leave.
 - **10 watch dials** share `jr_watch_style_t`. The set includes `JARVIS`, `DIVER`, `DRESS`, `PILOT`, `MINIMAL`, `FUTURE`, `SKELETON` (oscillating balance wheel), `CELESTIAL` (14-star parallax), `ORRERY` (six planets and Moon phase) and `REACTOR` (32-bar radial spectrum and voice wave). The compositor caches decoded dial art in PSRAM (`s_dial_frame`) and applies tilt to bevels, hands and stars.
-- **[Codex expressions](CODEX.md#send-an-expression-or-a-picture)** use a timed screen with a lowercase mood key and optional caption. [`ex_act()`](../components/jr_display/src/expression_gfx.inc) reads eight key pose durations for that mood. All strips use the same elapsed time, keeping the animation aligned across a scan.
+- **Expressions** share a timed screen across [paired Codex surfaces](CODEX.md#send-an-expression-or-a-picture) and [voice reactions](PROTOCOL.md#voice-expressions). Voice uses a silent five-second face and leaves occupied screens alone. [`ex_act()`](../components/jr_display/src/expression_gfx.inc) reads eight key pose durations for that mood. All strips use the same elapsed time, keeping the animation aligned across a scan.
 - **60 Hz TE-synchronized flush (`GPIO13`):** `jarvis_board.c` arms a rising-edge ISR on `LCD_TE` (`GPIO13`, CO5300 `0x35` V-blank mode). `gfx_render` waits on the TE semaphore before flushing frames, with a 1000 ms automatic backoff if TE pulses stop (e.g., while the panel sleeps).
 - **CO5300 High-Brightness Mode (`0x66`):** `jarvis_board_set_hbm()` toggles `HBMCTL` (`0x66` bit 1) using `0x63=0xFF` peak DBV, restoring normal `0x51` brightness when turned off. `device_tools.c` enforces a 5-minute auto-revert and refuses HBM if die temperature > 65 °C or battery < 25% off USB.
 - **Live overlays:** Countdown timer & Pomodoro ring/banner, 4-lap chronograph stopwatch, live rim volume/brightness arcs, DAC-synced speech waveform halo, and TTL-bounded 466×466 RGB565 remote canvas.
@@ -149,14 +149,14 @@ The firmware starts in Glass 3 Auto. A single compositor combines procedural gra
 
 ## Voice tool routing
 
-Gemini 4 Live sees [24 to 31 tools](PROTOCOL.md#built-in-voice-tools) at setup. The count depends on the gateway and [voice depth](ADAPTIVE_VOICE.md).
+Gemini 4 Live sees [25 to 32 tools](PROTOCOL.md#built-in-voice-tools) at setup. The count depends on the gateway and [voice depth](ADAPTIVE_VOICE.md).
 
 ```mermaid
 flowchart LR
     Call["Gemini Function Call"] --> Route{"Tool policy"}
     Route -->|"Auto only"| Consult["Second opinion<br/>Gemini 4 Live Medium"]
     Consult --> Reply
-    Route -->|"24 local handlers"| Local["device_tools.c / jr_core<br/>Timers · Focus · Stopwatch · Notes<br/>Weather · Time · Briefing · Glass<br/>Levels · Sunlight · Status · ask_user"]
+    Route -->|"25 local handlers"| Local["device_tools.c / jr_core<br/>Timers · Focus · Stopwatch · Notes<br/>Weather · Time · Briefing · Glass<br/>Expressions · Status · ask_user"]
     Route -->|"6 Gateway Tools"| Worker["jr_tools Worker<br/>Persistent HTTPS Keep-Alive"]
     Worker --> Policy{"Device Allowlist &amp; Templates"}
     Policy -->|"Allowed"| MCP["JarvisMCP Gateway<br/>(<=3 KB Projected Result)"]
@@ -166,7 +166,7 @@ flowchart LR
     Refuse --> Reply
 ```
 
-- **Local handlers** include `current_time`, `weather_here`, `set_volume`, `set_brightness`, `ask_user`, `set_timer`, `cancel_timer`, `list_timers`, `set_glass`, `device_status`, `start_focus`, `stopwatch`, `add_note`, `list_notes`, `clear_notes`, `daily_briefing`, `set_ui_sounds`, `set_sunlight`, `set_desk_mode`, `start_breathe`, `complete_note`, `set_battery_care`, `show_gist` and `aquarium`. These handlers run on the board. Voice requests still use Gemini Live.
+- **[Local handlers](PROTOCOL.md#25-local-handlers)** run on the board. Voice requests still use Gemini Live. `set_glass` moves through a guided tour one user turn at a time. `device_status` reports screen availability and display counters. `show_expression` checks privacy and screen ownership when presenting the face.
 - **6 JarvisMCP gateway tools:** `recall_memory`, `remember`, `search_tools`, `execute_tool`, `delegate_task`, `delegated_tasks`. `jr_tools` maintains a single persistent HTTPS keep-alive client (reused across calls, dropped after 45 s idle or config change) and projects responses into the ≤ 3,072-byte Gemini slot.
 
 ---
@@ -216,7 +216,7 @@ Contiguous internal SRAM (not total 8 MB PSRAM) is the binding constraint for TL
 
 ```mermaid
 flowchart LR
-    Source["main/ · components/jr_* · boards/"] --> Host["./scripts/host-tests.sh (29 suites)"]
+    Source["main/ · components/jr_* · boards/"] --> Host["./scripts/host-tests.sh"]
     Source --> Docker["ESP-IDF 5.5.6 Docker Build"]
     Docker --> Image["build/jarvisrobot_v5.bin"]
     Image --> USB["USB Initial Flash (32 MB DIO)"]

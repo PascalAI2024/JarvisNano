@@ -2,13 +2,19 @@
 
 **12 December 2026 · Waveshare ESP32-S3-Touch-AMOLED-1.75C · ESP-IDF 5.5.6**
 
-The most useful change was letting an idle Nano stay idle while someone watches its dashboard. A four-second poll reset a five-second activity timer. Each successful read kept the CPU at its fastest setting and disabled Wi-Fi modem sleep until the next read.
+**The CPU stayed at 80 MHz for all six idle dashboard polls.** Previously, five of six polls showed 240 MHz. Median cockpit response time rose from **132 to 204 ms**.
+
+![Paired bars at four-second intervals. The CPU stayed at 80 MHz after the change. Median round-trip time rose by 72 ms. The board experiment below lists every reading.](../images/showcase/idle.svg)
+
+The dashboard polled every four seconds, resetting a five-second boost that kept the CPU at full speed and disabled Wi-Fi modem sleep. [Three read-only requests](../main/request_timing.h) now leave that timer alone. A screen change still triggered the boost.
+
+These measurements cover operating states and response times. Measuring energy use requires a meter.
 
 ## What changed
 
 | Priority | Work shipped in this checkout | Evidence and limits |
 | --- | --- | --- |
-| 1 · Radio and CPU | [Request timing](../main/request_timing.h) exempts only GETs for cockpit, health and levels from renewing the boost. Query strings are allowed. Controls, snapshots and uploads keep the existing boost. | The board experiment below measures the selected CPU frequency and modem policy. These are operating states. Current and energy require a meter. |
+| 1 · Radio and CPU | Only cockpit, health and levels GETs skip the boost, including requests with query strings. Controls, snapshots and uploads keep it. | The [board experiment](#board-experiment) recorded minimum modem sleep on all six updated polls. |
 | 2 · AMOLED | [The presenter](../components/jr_display/src/jr_display.c) skips repeat transfers when visible pixels are unchanged. FUTURE reacts to Wi-Fi bars, connection and weather changes. Still and DREAM retry failed transfers. | The [shell harness](../components/jr_display/tests/test_shell.c) went from 60 refresh requests to zero for 60 once-per-second hidden telemetry changes in one fixed wall-clock minute, both muted and unmuted. The resting dial requested three frames over two simulated minutes. These counts exclude the panel’s internal scan. |
 | 3 · Browser | [Command Deck](../main/diagnostics.html) suspends hidden polling, pauses offscreen streaming and avoids a redundant 466 × 466 × 2 byte copy per animated aquarium paint. The public page loads motion only on screen. | 434,312 bytes per avoided copy, calculated. The aquarium runs in the browser. Removing a browser copy does not reclaim ESP32 RAM. |
 | 4 · Android | [The companion](../android/README.md) polls on visible Cockpit and Settings screens when configured, with Bluetooth idle. Other screens use explicit actions. | At four-second intervals, one inactive screen previously cost up to 15 requests per minute. No background battery percentage is inferred. |
@@ -18,14 +24,16 @@ The most useful change was letting an idle Nano stay idle while someone watches 
 
 The same muted board was powered from USB on the status screen. No active voice turn, capture stream or foreground task. Samples below are authenticated cockpit GETs at seconds 0, 4, 8, 12, 16 and 20. The first response can reflect the state before a poll takes effect.
 
-| Firmware ELF prefix | CPU frequency in MHz | Wi-Fi power-save level | Cockpit round trip in ms |
+| Run and firmware ELF prefix | CPU frequency in MHz | Wi-Fi power-save level | Cockpit round trip in ms |
 | --- | --- | --- | --- |
-| `b8408276e` | 80, 240, 240, 240, 240, 240 | min, then none × 5 | 221.8, 114.8, 126.1, 137.4, 107.0, 138.9 |
-| `c887eb5a5` | 80, 80, 80, 80, 80, 80 | min × 6 | 235.0, 204.0, 204.0, 313.0, 188.0, 172.0 |
+| Before · `b8408276e` | 80, 240, 240, 240, 240, 240 | min, then none × 5 | 221.8, 114.8, 126.1, 137.4, 107.0, 138.9 |
+| After · `c887eb5a5` | 80, 80, 80, 80, 80, 80 | min × 6 | 235.0, 204.0, 204.0, 313.0, 188.0, 172.0 |
 
 A real screen change still selected 240 MHz and disabled modem sleep. After ten seconds of quiet, all six polls stayed at 80 MHz with minimum modem sleep enabled. A second run including health and levels also held 80 MHz and minimum modem sleep across all six samples. The home display passed the same six-sample check.
 
-There is a trade-off. Median cockpit response time in these short runs rose from 132 to 204 ms. Wi-Fi conditions were uncontrolled and the status display reported 1 fps before versus 2–3 fps after reboot. These readings support the policy change. They cannot predict battery life or isolate the cause of every millisecond. The image occupies 3,616,960 bytes of a 4 MiB OTA slot, leaving 577,344 bytes. After validation the largest free internal block was 25,600 bytes and free PSRAM was 4,569,924 bytes. These snapshots exclude active voice workloads.
+**Limits.** Wi-Fi conditions were uncontrolled. The status display reported 1 fps before and 2–3 fps after reboot. Two short runs cannot isolate the cause of the latency change or predict battery life.
+
+**Firmware headroom.** The image occupies 3,616,960 bytes of a 4 MiB OTA slot, leaving 577,344 bytes. After validation the largest free internal block was 25,600 bytes and free PSRAM was 4,569,924 bytes. These snapshots exclude active voice workloads.
 
 ### Bluetooth handoff
 

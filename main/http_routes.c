@@ -3781,7 +3781,13 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
             xSemaphoreGive(s_brain_lock);
             return true;
         }
-        if (s_brain_surface.local_owned) {
+        if (s_brain_surface.voice_expression) {
+            /* A local reaction has no remote session or action to acknowledge.
+             * Consume its tap without toggling the microphone underneath. */
+            jr_display_surface_dismiss();
+            s_brain_surface.active = false;
+            tapped_dismiss = tapped_action = true;
+        } else if (s_brain_surface.local_owned) {
             if (!physical || (int32_t)(emitted_ms - s_tool_consent.presented_ms) < 0) {
                 ESP_LOGW(TAG, "consent ignored non-physical/stale tap");
                 xSemaphoreGive(s_brain_lock);
@@ -3952,7 +3958,8 @@ bool operator_mode_release(uint32_t now, const char *reason,
     atomic_store(&s_companion_audio_lease_id, 0U);
     atomic_store(&s_companion_audio_last_end, false);
     jr_display_canvas_clear();
-    if (s_brain_surface.active && !s_brain_surface.local_owned) {
+    if (s_brain_surface.active && !s_brain_surface.local_owned &&
+        !s_brain_surface.voice_expression) {
         jr_display_surface_dismiss();
         s_brain_surface.active = false;
     }
@@ -4743,6 +4750,16 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
     uint32_t wait_ms;
     jr_tools_consult_stats(&consult, &wait_ms);
     const uint32_t canvas_left = jr_display_canvas_remaining_ms();
+    /* Hardware support and Gemini's local tool catalogue are separate.
+     * Report what the next setup offers even while privacy is engaged. */
+    bool voice_expression = false, navigation = false;
+    for (unsigned i = 0; i < DEVICE_TOOL_DECL_COUNT; ++i) {
+        if (strcmp(s_device_tool_fns[i].name, "show_expression") == 0) {
+            voice_expression = !jr_tool_needs_gateway(s_device_tool_fns[i].name);
+        } else if (strcmp(s_device_tool_fns[i].name, "set_glass") == 0) {
+            navigation = !jr_tool_needs_gateway(s_device_tool_fns[i].name);
+        }
+    }
     int n = snprintf(body, COCKPIT_BODY_CAP,
         "{\"uptime_ms\":%u,\"ui_sounds\":%s,\"memory\":{\"free_internal\":%u,"
         "\"largest_internal_block\":%u,\"free_psram\":%u},"
@@ -4776,7 +4793,9 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"response_send_failed\":%u,\"consent_active\":%s,"
         "\"consent_prompted\":%u,\"consent_approved\":%u,"
         "\"consent_denied\":%u,\"consent_timed_out\":%u,"
-        "\"consent_cancelled\":%u},\"display\":{\"init\":\"%s\","
+        "\"consent_cancelled\":%u,\"show_expression\":%s,\"tour_steps\":%u},"
+        "\"display\":{\"init\":\"%s\",\"view\":\"%s\","
+        "\"expression_active\":%s,\"render_frames\":%u,"
         "\"actual_fps\":%u,\"render_frame_us\":%u,"
         "\"flush_completions\":%u,\"flush_errors\":%u,"
         "\"requested_face\":%d,\"applied_face\":%d,"
@@ -4854,9 +4873,12 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         (unsigned)atomic_load(&s_tool_diag.consent_denied),
         (unsigned)atomic_load(&s_tool_diag.consent_timed_out),
         (unsigned)atomic_load(&s_tool_diag.consent_cancelled),
+        voice_expression ? "true" : "false", navigation ? voice_tour_steps() : 0U,
         display.init_state == JR_DISPLAY_INIT_READY ? "ready" :
         display.init_state == JR_DISPLAY_INIT_STARTING ? "starting" :
         display.init_state == JR_DISPLAY_INIT_FAILED ? "failed" : "stopped",
+        voice_glass_view(), jr_display_expression_active() ? "true" : "false",
+        (unsigned)display.render_frames,
         (unsigned)display.actual_fps,
         (unsigned)display.render_frame_us,
         (unsigned)display.flush_completions,

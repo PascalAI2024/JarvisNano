@@ -350,7 +350,7 @@ static void test_tools_gateway_classification(void)
         "add_note", "list_notes", "clear_notes", "daily_briefing",
         "set_ui_sounds", "set_sunlight",
         "set_desk_mode", "start_breathe", "complete_note",
-        "set_battery_care", "show_gist", "aquarium",
+        "set_battery_care", "show_gist", "show_expression", "aquarium",
     };
     for (size_t i = 0; i < sizeof kGateway / sizeof kGateway[0]; ++i) {
         TEST_ASSERT_TRUE_MESSAGE(jr_tool_needs_gateway(kGateway[i]), kGateway[i]);
@@ -425,6 +425,8 @@ static void test_instruction_without_a_gateway_names_what_it_has(void)
     TEST_ASSERT_NOT_NULL(strstr(buf, "device_status"));
     TEST_ASSERT_NOT_NULL(strstr(buf, "show_gist"));
     TEST_ASSERT_NOT_NULL(strstr(buf, "aquarium"));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "show_expression"));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "screen=tour"));
     /* Fits inside main.c's 1600-byte buffer. */
     char device[1600];
     TEST_ASSERT_GREATER_THAN_UINT(100u, (unsigned)jr_tool_instruction(false, "Fort Lauderdale", device, sizeof device));
@@ -460,6 +462,8 @@ static void test_instruction_with_a_gateway_is_the_old_one_plus_weather(void)
     TEST_ASSERT_NOT_NULL(strstr(buf, "device_status"));
     TEST_ASSERT_NOT_NULL(strstr(buf, "show_gist"));
     TEST_ASSERT_NOT_NULL(strstr(buf, "aquarium"));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "show_expression"));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "screen=tour"));
     /* The board is delegated_tasks; execute_tool is for a method search_tools
      * found. The model once reached for execute_tool to read the board. */
     TEST_ASSERT_NOT_NULL(strstr(buf, "alone answers anything about the board"));

@@ -23,9 +23,10 @@
       <a class="brand" href="#overview"><img src="media/nano.svg" alt="" width="37" height="37">Jarvis<span>Nano</span></a>
       <nav aria-label="Page">
         <a href="#overview" aria-current="location">Overview</a>
-        <a href="#studio">Expressions</a>
-        <a href="#inside">Features</a>
-        <a href="#build">Build</a>
+        <a href="#studio">Studio</a>
+        <a href="#inside">Device</a>
+        <a href="#lab">Lab</a>
+        <a href="#build">Guides</a>
       </nav>
       <a class="github" href="https://github.com/PascalAI2024/JarvisNano">
         <svg class="solid" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5A11.8 11.8 0 0 0 8.3 23.6c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1-.8.1-.8.1-.8 1.2.1 1.8 1.3 1.8 1.3 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.4-5.5-5.9 0-1.3.5-2.4 1.3-3.2-.2-.3-.6-1.5.1-3.2 0 0 1-.4 3.3 1.2a11.6 11.6 0 0 1 6.1 0c2.3-1.6 3.3-1.2 3.3-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.5-2.8 5.6-5.4 5.9.4.4.8 1.1.8 2.2V23c0 .3.2.7.8.6A11.8 11.8 0 0 0 12 .5Z"/></svg>
@@ -45,7 +46,7 @@
             <a class="primary" href="deck/index.html">Open Command Deck <svg aria-hidden="true"><use href="#arrow"/></svg></a>
             <button class="reel" id="watch"><svg aria-hidden="true"><use href="#play"/></svg>Watch reel <small>0:34</small></button>
           </div>
-          <p class="fine">Interactive browser demo <b>·</b> 30 MB <b>·</b> No hardware required</p>
+          <p class="fine"><a href="deck/index.html#tour">Take a guided tour →</a> <b>·</b> 30 MB <b>·</b> No board required</p>
         </div>
         <div class="gallery" role="group" aria-label="Nano screens">
           <div class="frame">
@@ -81,6 +82,7 @@
       <p class="sub">Pick a mood. Tap a face to try it in one of seven styles.</p>
       <div id="cast" role="group" aria-label="Expression style"></div>
       <div id="moods" role="group" aria-label="Mood"></div>
+      <p class="try-voice"><span>On Nano</span><q id="ask-face"></q></p>
       <div class="command"><code id="example" aria-live="polite"></code><button id="copy" type="button">Copy CLI</button></div>
       <p id="sound-error" role="status" hidden>Preview unavailable. The downloadable deck also includes all 112 sounds.</p>
       <noscript>The expression controls need JavaScript. You can still watch the <a href="media/concert.mp4">34-second reel</a>.</noscript>
@@ -93,7 +95,8 @@
           <div id="features">
             <details name="feature" open data-film="presence">
               <summary>Talk and listen</summary>
-              <p>Tap the glass. The wave follows your voice, then moves with the reply. Gemini 4 Live handles the conversation over Wi-Fi. Flip the Nano face down for privacy.</p>
+              <p>Say “Jarvis, give me a tour.” Each stop teaches a gesture and waits for “next”. Ask “What can I do here?” to get help on your current screen. Gemini 4 Live handles speech over Wi-Fi.</p>
+              <a href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/TOUR.md">Learn the voice controls ↗</a>
             </details>
             <details name="feature" data-film="apps">
               <summary>Swipe through apps</summary>
@@ -101,7 +104,7 @@
             </details>
             <details name="feature" data-film="interactions">
               <summary>Feed the reef</summary>
-              <p>Open the shade and dive into one of three habitats. Tap the glass to drop food and watch the fish chase it. Try it in the offline Command Deck.</p>
+              <p>Swipe left from Home and dive into one of three habitats. Tap the glass to drop food and watch the fish chase it. Try it in the offline Command Deck.</p>
             </details>
             <details name="feature" data-film="codex">
               <summary>Put Codex on your desk</summary>
@@ -120,15 +123,38 @@
         </div>
       </div>
     </section>
+    <section class="wrap block lab" id="lab">
+      <div class="takeaway">
+        <p class="eyebrow">03 <b>/</b> Bench test</p>
+        <h2>Quiet between calls</h2>
+        <p class="lead">A dashboard check used to wake the CPU every four seconds. Now the chip can stay at 80 MHz while you watch.</p>
+        <p class="note">The trade-off? Slower dashboard replies. We tested a muted Nano on USB. Battery life still needs a power meter.</p>
+        <a class="source" href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/ENERGY_RESEARCH.md">See the measurements <svg aria-hidden="true"><use href="#external"/></svg></a>
+      </div>
+      <div class="bench" aria-label="Six dashboard checks over 20 seconds" role="group">
+        <div class="metrics" role="group" aria-label="Measurement">
+          <button aria-pressed="true">CPU clock</button><button aria-pressed="false">Response time</button>
+        </div>
+        <div class="key"><span>Before</span><span>After</span><span id="unit">MHz</span></div>
+        <div class="plot" id="plot" role="group" aria-label="Select a sample for exact readings"></div>
+        <output id="reading" aria-live="polite"></output>
+        <noscript>Median CPU speed fell from 240 to 80 MHz. Median dashboard latency rose from 132 to 204 ms.</noscript>
+      </div>
+    </section>
     <section class="wrap block build" id="build">
-      <p class="eyebrow">03 <b>/</b> Get started</p>
+      <p class="eyebrow">04 <b>/</b> Get started</p>
       <h2>Build your own Nano</h2>
       <p class="lead">Start with a Waveshare ESP32-S3-Touch-AMOLED-1.75C and a 466 × 466 display. Or save the Command Deck to explore 21 simulated scenes offline.</p>
       <div class="actions">
-        <a class="primary" href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/BUILD.md">Build guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+        <a class="primary" href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/START_HERE.md">Quickstart <svg aria-hidden="true"><use href="#external"/></svg></a>
         <a class="outline" href="deck/index.html" download="JarvisNano.html">Save offline demo <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
       </div>
-      <p class="note">Prefer local voice processing? Try the experimental <a href="https://github.com/PascalAI2024/JarvisNano/tree/main/android">Android companion ↗</a> over Bluetooth.</p>
+      <div class="routes">
+        <a href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/BUILD.md">Flash &amp; pair ↗</a>
+        <a href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/INPUT_MAP.md">Learn gestures ↗</a>
+        <a href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/CODEX.md">Connect Codex ↗</a>
+        <a href="https://github.com/PascalAI2024/JarvisNano/tree/main/android">Android preview ↗</a>
+      </div>
     </section>
   </main>
   <footer><div class="wrap"><a class="brand" href="#overview"><img src="media/nano.svg" alt="" width="30" height="30">Jarvis<span>Nano</span></a><a href="#overview">Back to top ↑</a></div></footer>

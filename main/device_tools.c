@@ -8,6 +8,7 @@
  * the ACTIVITY notes. Split out of main.c on 2026-09-02, no behavior change.
  */
 #include "app.h"
+#include "jr_ports/expression.h"
 
 static const char *TAG = "jarvis_v5";
 
@@ -615,6 +616,7 @@ void activity_note_tool(const char *tool_name, const char *args_json)
         else if (strcmp(tool_name, "set_glass") == 0) kind = "GLASS";
         else if (strcmp(tool_name, "device_status") == 0) kind = "STATUS";
         else if (strcmp(tool_name, "show_gist") == 0) kind = "GIST";
+        else if (strcmp(tool_name, "show_expression") == 0) kind = "FACE";
         else if (strcmp(tool_name, "second_opinion") == 0) kind = "REASON";
         else if (strcmp(tool_name, "aquarium") == 0) kind = "REEF";
     }
@@ -1342,6 +1344,106 @@ static void format_aquarium_tool_json(char *out, size_t cap,
     }
 }
 
+/* Accept only the two named arguments. Reconstruct a renderer ID, then check
+ * it against the same vocabulary as the compositor before publishing it. */
+static bool voice_expression_name(const char *json, char *name, size_t cap)
+{
+    if (!json || strlen(json) > 96U || strstr(json, "\\u0000")) return false;
+    cJSON *args = cJSON_ParseWithOpts(json, NULL, true);
+    const char *mood = NULL, *style = NULL;
+    bool valid = cJSON_IsObject(args);
+    const cJSON *item;
+    cJSON_ArrayForEach(item, args) {
+        if (!valid || !cJSON_IsString(item) || !item->valuestring ||
+            !item->valuestring[0] || strchr(item->valuestring, '.')) {
+            valid = false;
+            break;
+        }
+        if (!mood && strcmp(item->string, "mood") == 0) mood = item->valuestring;
+        else if (!style && strcmp(item->string, "style") == 0) style = item->valuestring;
+        else { valid = false; break; }
+    }
+    if (valid && mood) {
+        const bool cyber = !style || strcasecmp(style, "cyber") == 0;
+        int n = snprintf(name, cap, "%s%s%s", cyber ? "" : style, cyber ? "" : ".", mood);
+        valid = n > 0 && (size_t)n < cap;
+        for (int i = 0; valid && i < n; ++i) name[i] = (char)tolower((unsigned char)name[i]);
+        valid = valid && jr_expression_index(name) >= 0;
+    } else {
+        valid = false;
+    }
+    cJSON_Delete(args);
+    return valid;
+}
+
+/* Called under s_brain_lock. The voice turn itself is expected here, unlike
+ * a remote reaction. Never take the glass from an existing owner. */
+static bool voice_expression_available(uint32_t now_ms)
+{
+    const uint32_t until = atomic_load(&s_pairing_claim_until_ms);
+    return !atomic_load(&s_voice_privacy_paused) && !atomic_load(&s_flip_muted) &&
+        !atomic_load(&s_ota_active) && !operator_mode_active(now_ms) &&
+        s_demo_start_ms == 0U &&
+        !(atomic_load(&s_pairing_claim_code) && (int32_t)(until - now_ms) > 0) &&
+        !atomic_load(&s_touch_challenge_active) && !atomic_load(&s_touch_challenge_start_requested) &&
+        !s_tool_consent.active && !s_brain_surface.active && !s_brain_surface.local_owned &&
+        jr_display_is_ready() && !jr_display_update_visible() &&
+        !jr_display_boot_ignition_active() && jr_display_get_test_pattern() == JR_DISPLAY_TEST_OFF &&
+        jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE && !jr_display_choices_active() &&
+        !jr_display_surface_is_active() && !jr_display_canvas_active() && !jr_display_gist_active() &&
+        !jr_display_desk_mode_active() && !jr_display_aquarium_active() &&
+        !jr_timer_any_ringing(&s_timers);
+}
+
+static void device_show_expression(const jr_command_t *cmd, local_tool_result_t *slot,
+                                   uint32_t now_ms)
+{
+    char *out = slot->response_json;
+    const size_t cap = sizeof slot->response_json;
+    brain_surface_state_t face = {0};
+    if (!voice_expression_name(cmd->tool_args, face.view.title, sizeof face.view.title)) {
+        slot->status = JR_TOOL_STATUS_INVALID_ARGS;
+        snprintf(out, cap, "{\"error\":{\"code\":\"invalid_expression\","
+                 "\"message\":\"Choose one listed mood and an optional listed style.\"}}");
+        return;
+    }
+    if (jr_session_gen_is_stale(s_app.orch.session.session_gen, cmd->session_gen)) {
+        slot->status = JR_TOOL_STATUS_STALE;
+        snprintf(out, cap, "{\"error\":{\"code\":\"stale_session\"}}");
+        return;
+    }
+    const uint32_t ttl_ms = 5000U;
+    face.active = face.voice_expression = true;
+    face.view.kind = JR_DISPLAY_SURFACE_EXPRESSION;
+    face.expires_ms = now_ms + ttl_ms;
+    bool available = false, accepted = false;
+    if (s_brain_lock && xSemaphoreTake(s_brain_lock, 0) == pdTRUE) {
+        available = voice_expression_available(now_ms);
+        if (available && jr_display_surface_present(&face.view) == ESP_OK) {
+            s_brain_surface = face;
+            accepted = true;
+        }
+        xSemaphoreGive(s_brain_lock);
+    }
+    if (!accepted) {
+        slot->status = JR_TOOL_STATUS_UNAVAILABLE;
+        snprintf(out, cap, "{\"error\":{\"code\":\"%s\","
+                 "\"message\":\"Expression not shown. Do not retry this turn.\"}}",
+                 available ? "display_unavailable" : "screen_busy");
+        return;
+    }
+    /* Deliberately silent during live microphone capture. The presenter
+     * accepted the request; this is not optical confirmation. */
+    jr_mood_poke_awake(&s_mood, now_ms);
+    atomic_store(&s_glass_poke_req, true);
+    char *mood = strchr(face.view.title, '.');
+    const char *style = mood ? face.view.title : "cyber";
+    if (mood) *mood++ = '\0';
+    else mood = face.view.title;
+    snprintf(out, cap, "{\"ok\":true,\"accepted\":true,\"mood\":\"%s\","
+             "\"style\":\"%s\",\"ttl_ms\":%u}", mood, style, (unsigned)ttl_ms);
+}
+
 bool device_try_local_tool(const jr_command_t *cmd)
 {
     if (cmd == NULL || cmd->tool_name == NULL) {
@@ -1368,13 +1470,14 @@ bool device_try_local_tool(const jr_command_t *cmd)
     const bool sunlight     = strcmp(cmd->tool_name, "set_sunlight") == 0;
     const bool bat_care     = strcmp(cmd->tool_name, "set_battery_care") == 0;
     const bool show_gist    = strcmp(cmd->tool_name, "show_gist") == 0;
+    const bool expression   = strcmp(cmd->tool_name, "show_expression") == 0;
     const bool aq_tool      = strcmp(cmd->tool_name, "aquarium") == 0;
     if (!weather && !clock_tool && !set_timer && !cancel_timer &&
         !list_timers && !set_glass && !dev_status && !start_focus &&
         !set_desk && !start_breath && !sw_tool && !add_note &&
         !list_notes && !comp_note && !clear_notes &&
         !briefing && !ui_sounds && !sunlight && !bat_care && !show_gist &&
-        !aq_tool) {
+        !expression && !aq_tool) {
         return false;
     }
     local_tool_result_t *slot = device_tool_queue_slot(
@@ -1527,60 +1630,7 @@ bool device_try_local_tool(const jr_command_t *cmd)
             snprintf(out + n, cap - (size_t)n, "]}");
         }
     } else if (set_glass) {
-        /* STRICT INVARIANT: set_glass switches ring screen and/or watch style
-         * only. It NEVER touches privacy/mute or operator lease state. */
-        cJSON *args = cJSON_Parse(cmd->tool_args ? cmd->tool_args : "{}");
-        const cJSON *scr_item = cJSON_GetObjectItemCaseSensitive(args, "screen");
-        const cJSON *ws_item  = cJSON_GetObjectItemCaseSensitive(args, "watch_style");
-        const bool has_scr = cJSON_IsString(scr_item) && scr_item->valuestring &&
-                             scr_item->valuestring[0] != '\0';
-        const bool has_ws  = cJSON_IsString(ws_item) && ws_item->valuestring &&
-                             ws_item->valuestring[0] != '\0';
-        jr_display_space_t sp = jr_display_nav_space();
-        jr_watch_style_t ws = jr_display_watch_style();
-        const bool ok_scr = !has_scr || device_parse_glass_screen(scr_item->valuestring, &sp);
-        const bool ok_ws  = !has_ws  || device_parse_watch_style(ws_item->valuestring, &ws);
-        if ((!has_scr && !has_ws) || !ok_scr || !ok_ws) {
-            slot->status = JR_TOOL_STATUS_INVALID_ARGS;
-            (void)snprintf(out, cap,
-                "{\"error\":{\"code\":\"invalid_glass\",\"message\":"
-                "\"Provide screen (jarvis|watch|weather|status|activity) "
-                "and/or watch_style (jarvis|diver|dress|pilot|minimal|future|skeleton|celestial|orrery|reactor).\"}}");
-        } else {
-            if (has_ws) {
-                jr_display_watch_style_set(ws);
-                persist_watch_style((uint8_t)ws);
-            }
-            if (has_scr) {
-                jr_display_nav_set(sp);
-            }
-            jr_mood_poke_awake(&s_mood, now_ms);
-            jr_display_bloom();
-            device_confirm_cue();
-            if (has_ws && !has_scr) {
-                char cap_txt[28];
-                snprintf(cap_txt, sizeof cap_txt, "WATCH - %s",
-                         jr_display_watch_style_name(ws));
-                jr_display_caption_label(cap_txt, JR_DISPLAY_LABEL_WATCH_STYLE);
-            } else if (has_scr) {
-                char cap_txt[16];
-                const char *sn = device_glass_space_name(sp);
-                size_t k = 0U;
-                for (; sn[k] != '\0' && k + 1U < sizeof cap_txt; ++k) {
-                    cap_txt[k] = (char)toupper((unsigned char)sn[k]);
-                }
-                cap_txt[k] = '\0';
-                jr_display_caption_label(cap_txt, JR_DISPLAY_LABEL_SCREEN);
-            }
-            (void)snprintf(out, cap,
-                "{\"ok\":true,\"screen\":\"%s\",\"watch_style\":\"%s\"}",
-                device_glass_space_name(jr_display_nav_space()),
-                jr_display_watch_style_name(jr_display_watch_style()));
-            ESP_LOGI(TAG, "local tool=set_glass screen=%s watch_style=%s",
-                     device_glass_space_name(jr_display_nav_space()),
-                     jr_display_watch_style_name(jr_display_watch_style()));
-        }
-        cJSON_Delete(args);
+        device_navigate(cmd, slot, now_ms);
     } else if (dev_status) {
         jr_power_t bat = {0};
         const bool have_bat = jr_power_read(&bat) == ESP_OK && bat.present;
@@ -1604,14 +1654,27 @@ bool device_try_local_tool(const jr_command_t *cmd)
         } else {
             strlcpy(pmic_c_str, "null", sizeof pmic_c_str);
         }
-        (void)snprintf(out, cap,
+        /* Read counters only. A fresh screenshot would wake the compositor
+         * and wait for frame completion on the voice task. */
+        jr_display_diag_t display = {0};
+        (void)jr_display_get_diag(&display);
+        bool can_react = false;
+        if (s_brain_lock && xSemaphoreTake(s_brain_lock, 0) == pdTRUE) {
+            can_react = voice_expression_available(now_ms);
+            xSemaphoreGive(s_brain_lock);
+        }
+        const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        const int written = snprintf(out, cap,
             "{\"battery_pct\":%d,\"charging\":%s,\"usb\":%s,"
             "\"care_enabled\":%s,\"care_holding\":%s,\"pmic_die_c\":%s,"
             "\"eta_min\":%d,\"rate_pct_hr\":%.1f,"
             "\"wifi_rssi\":%d,\"chip_temp_c\":%d,\"volume\":%d,"
             "\"brightness\":%u,\"watch_style\":\"%s\",\"screen\":\"%s\","
             "\"desk_mode\":\"%s\",\"muted\":%s,\"hbm\":%s,\"holo\":%s,\"ui_sounds\":%s,"
-            "\"uptime_s\":%u,\"active_timers\":%u}",
+            "\"uptime_s\":%u,\"active_timers\":%u,"
+            "\"fps\":%u,\"render_ms\":%u,\"flush_errors\":%u,"
+            "\"tools\":%u,\"show_expression\":%s,"
+            "\"heap\":%u,\"largest_block\":%u}",
             batt_pct,
             (have_bat && bat.charging) ? "true" : "false",
             (have_bat && bat.usb_present) ? "true" : "false",
@@ -1625,14 +1688,24 @@ bool device_try_local_tool(const jr_command_t *cmd)
             s_out_vol,
             (unsigned)s_brightness_cap,
             jr_display_watch_style_name(jr_display_watch_style()),
-            device_glass_space_name(jr_display_nav_space()),
+            voice_glass_view(),
             desk_mode_api_name(ds.mode),
             muted ? "true" : "false",
             jr_display_get_hbm() ? "true" : "false",
             jr_display_holo_get() ? "true" : "false",
             atomic_load(&s_ui_sounds) ? "true" : "false",
             (unsigned)(now_ms / 1000U),
-            (unsigned)jr_timer_active_count(&s_timers));
+            (unsigned)jr_timer_active_count(&s_timers),
+            (unsigned)display.actual_fps,
+            (unsigned)(display.render_frame_us / 1000U),
+            (unsigned)display.flush_errors,
+            device_declared_tools(), can_react ? "true" : "false",
+            (unsigned)heap_caps_get_free_size(internal),
+            (unsigned)heap_caps_get_largest_free_block(internal));
+        if (written < 0 || (size_t)written >= cap) {
+            slot->status = JR_TOOL_STATUS_INTERNAL_ERROR;
+            snprintf(out, cap, "{\"error\":{\"code\":\"status_too_large\"}}");
+        }
     } else if (start_focus) {
         cJSON *args = cJSON_Parse(cmd->tool_args ? cmd->tool_args : "{}");
         const cJSON *min_item = cJSON_GetObjectItemCaseSensitive(args, "minutes");
@@ -2085,6 +2158,8 @@ bool device_try_local_tool(const jr_command_t *cmd)
             }
         }
         cJSON_Delete(args);
+    } else if (expression) {
+        device_show_expression(cmd, slot, now_ms);
     } else if (show_gist) {
         cJSON *args = cJSON_Parse(cmd->tool_args ? cmd->tool_args : "{}");
         const cJSON *kind_item = cJSON_GetObjectItemCaseSensitive(args, "kind");

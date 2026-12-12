@@ -172,6 +172,7 @@ function renderStudio() {
     button.setAttribute('aria-label', styles[i] + ' · ' + moods[mood]);
   });
   emotions.forEach((button,i) => button.setAttribute('aria-pressed', String(i === mood)));
+  byId('ask-face').textContent = 'Jarvis, show me ' + moods[mood] + ' in ' + styles[style] + ' style.';
   byId('example').textContent = 'python3 scripts/jarvisctl.py codex express ' + moods[mood].toLowerCase()
     + (style ? ' --style ' + styles[style].toLowerCase() : '');
   byId('copy').textContent = 'Copy CLI';
@@ -197,6 +198,42 @@ function currentLink() {
 }
 window.addEventListener('hashchange', currentLink);
 currentLink();
+
+// Authenticated cockpit samples in docs/ENERGY_RESEARCH.md, 4 seconds apart.
+// Use a common zero baseline per metric. Hover, focus and tap all reveal the pair.
+const series = [
+  { unit:'MHz', max:240, before:[80,240,240,240,240,240], after:[80,80,80,80,80,80] },
+  { unit:'ms', max:320, before:[221.8,114.8,126.1,137.4,107,138.9], after:[235,204,204,313,188,172] }
+];
+const metrics = document.querySelectorAll('.metrics button');
+let selectedPoll = 3;
+function graph(metric) {
+  metrics.forEach((button, i) => button.setAttribute('aria-pressed', String(i === metric)));
+  const {unit, max, before, after} = series[metric];
+  byId('unit').textContent = unit;
+  const plot = byId('plot');
+  plot.replaceChildren();
+  function inspect(i) {
+    selectedPoll = i;
+    for (const b of plot.children) b.setAttribute('aria-pressed', String(b === plot.children[i]));
+    byId('reading').textContent = i*4 + 's  ·  ' + before[i] + ' → ' + after[i] + ' ' + unit;
+  }
+  before.forEach((value, i) => {
+    const group = document.createElement('button');
+    group.setAttribute('aria-label', i*4 + ' seconds. Before ' + value + ' ' + unit + ', after ' + after[i] + ' ' + unit);
+    for (const v of [value, after[i]]) {
+      const bar = document.createElement('span');
+      bar.style.height = v/max * 100 + '%';
+      group.append(bar);
+    }
+    group.dataset.time = i*4 + 's';
+    group.onpointerenter = group.onfocus = group.onclick = () => inspect(i);
+    plot.append(group);
+  });
+  inspect(selectedPoll);
+}
+metrics.forEach((button, i) => { button.onclick = () => graph(i); });
+graph(0);
 
 // Draw the acoustic field once per resize, independent of the video's frame rate.
 const canvas = byId('wave');

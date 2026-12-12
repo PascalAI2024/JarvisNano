@@ -2,6 +2,48 @@
  * Home. Work in the display's scan strips and share one timestamp with the
  * audio wave. The rim breathes on its own, opens for a syllable, and parks
  * when the presenter enters its low-power cadence. */
+
+/* Home clears to black before laying down this unbroken ring. Fuse its AA
+ * edge and soft falloff into one write, visiting only the annulus. Over
+ * these 13px either side of a 206px+ radius, (d²-r²)/2r is within 1/2px
+ * in the dim tail and well within 1/16px at both bright edges. */
+static void home_glow_row(uint16_t *row, int y, int cx16, int cy16, int radius,
+                          int width, int inv, uint16_t color, int alpha, bool swap)
+{
+    enum { glow = 13 * 16 };
+    const int dy = y * 16 + 8 - cy16, dy2 = dy * dy;
+    const int outer = radius + glow, inner = radius - width - glow - 16;
+    if (dy2 >= outer * outer) return;
+    const int half = sp_isqrt((outer * outer - dy2) >> 8) + 2;
+    const int hole = sp_isqrt((inner * inner - dy2) >> 8) - 1;
+    const int cx = cx16 >> 4;
+    const int start = cx < half ? 0 : cx - half;
+    const int end = cx + half < HUD_W ? cx + half : HUD_W - 1;
+    const int peak = (alpha * 112) >> 8; /* 74/256, scaled for glow² in Q16 */
+    const uint8_t *dither = &k_sp_bayer[(y & 3) * 4];
+    for (int x = start; x <= end; ++x) {
+        if (hole > 0 && x == cx - hole) x += 2 * hole;
+        const int dx = x * 16 + 8 - cx16;
+        const int delta = (dx * dx + dy2 - radius * radius) * inv;
+        const int outer_d = (delta + (1 << 21)) >> 22;
+        const int inner_d = -width - outer_d;
+        const int edge = outer_d > inner_d ? outer_d : inner_d;
+        if (edge >= glow) continue;
+        const int f = edge <= 0 ? glow : glow - edge;
+        int a = (f * f * peak) >> 16;
+        if (edge < 8) {
+            const int coverage = edge <= -8 ? 16 : 8 - edge;
+            a += (alpha * coverage * (256 - a) + 2048) >> 12;
+        }
+        const int d = dither[x & 3] * 16;
+        const int red = ((color >> 11) * a + d) >> 8;
+        const int green = (((color >> 5) & 63) * a + d) >> 8;
+        const int blue = ((color & 31) * a + d) >> 8;
+        const uint16_t out = (uint16_t)((red << 11) | (green << 5) | blue);
+        row[x] = swap ? glass_bswap(out) : out;
+    }
+}
+
 static void home_ring_rows(uint16_t *dst, int y1, int y2, bool swap,
                            uint32_t ms, jr_wave_mode_t mode, int amp, int strength,
                            int tx, int ty)
@@ -13,7 +55,7 @@ static void home_ring_rows(uint16_t *dst, int y1, int y2, bool swap,
     const uint16_t top = muted ? 0xff30 : thinking ? 0xa37f : listening ? 0x0ffc : 0x2eff;
     const uint16_t base = muted ? 0xfb00 : thinking ? 0xf9d3 : listening ? 0x029f :
                           speaking ? 0xe1bf : 0x393f;
-    const int pulse = (32768 + glass_sin_q15(ms * (thinking ? 32u : 13u))) >> 8;
+    const int pulse = (32768 + glass_sin_q15(ms * 13u)) >> 8;
     const int energy = (speaking || listening) ? amp : 0;
     /* Opposing parallax in the two rims, from the same stabilised
      * gravity vector as the wave. Limit travel so they never cross. */
@@ -23,14 +65,12 @@ static void home_ring_rows(uint16_t *dst, int y1, int y2, bool swap,
     const int width = 20 + pulse / 18 + energy / 12;
     const int bright = 116 + pulse / 3 + energy / 5;
     const uint8_t alpha = (uint8_t)((bright * strength) >> 8);
+    const int inv = ((1 << 22) + radius) / (2 * radius);
     for (int y = y1; y < y2; ++y) {
         uint16_t *row = dst + (size_t)(y - y1) * HUD_W;
         const uint16_t c = sp_lerp565(top, base, (y-33)*256/400);
-        glass_glow_row(row, y, 0, HUD_W-1, SP_CX*16 + dx, SP_CY*16 + dy,
-                       radius-width, radius, 0, GLASS_TURN_Q16, false,
-                       13*16, 74, c, alpha, swap);
-        glass_ring_row(row, y, 0, HUD_W-1, SP_CX*16 + dx, SP_CY*16 + dy,
-                       radius-width, radius, 0, GLASS_TURN_Q16, c, alpha, swap);
+        home_glow_row(row, y, SP_CX*16 + dx, SP_CY*16 + dy,
+                      radius, width, inv, c, alpha, swap);
         /* A thin wake contracts as the main ring expands. */
         const int echo = 224*16 - pulse/4;
         glass_ring_row(row, y, 0, HUD_W-1, SP_CX*16 - dx*2, SP_CY*16 - dy*2,

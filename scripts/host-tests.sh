@@ -34,12 +34,14 @@
 #   jr_power_sleep_tests      main/tests/                   actual sleep entry coordinator
 #   jr_ota_sleep_fence_tests  main/tests/                   actual OTA admission and restoration
 #   jr_ui_cue_tests           main/tests/                   production cue wiring, real gate
+#   jr_voice_expression_tests main/tests/                   local voice reactions
 #   jr_board_gate_tests       main/tests/                   no gateway key, no board poll
 #   jr_imu_wom_tests          components/jr_imu/tests       actual command/arming handshake
 #   jr_probe_board_json_tests components/jr_probe/tests     the board probe's JSON, real encoder
 #   jr_host_tests             host/                         jr_core + jr_dsp + jr_transport
 #   jr_tools_template_tests   components/jr_tools/host      the generated JS template
 #   test_jarvis_desk          scripts/                      the desk CLI (Python)
+#   test_jarvis_doctor        scripts/                      read-only diagnostics
 #   test_tools_budget         scripts/                      exec JS generator, probe, tool wording (Python)
 #
 # A suite must run a positive number of tests to pass; "0 Tests" is a failure,
@@ -213,6 +215,7 @@ run_c_suites() {
     run_production_python_c_suite jr_power_sleep_tests main/tests/test_power_sleep.py
     run_production_python_c_suite jr_ota_sleep_fence_tests main/tests/test_ota_sleep_fence.py
     run_production_python_c_suite jr_ui_cue_tests main/tests/test_ui_cue.py
+    run_production_python_c_suite jr_voice_expression_tests main/tests/test_voice_expression.py
     run_production_python_c_suite jr_board_gate_tests main/tests/test_board_gate.py
     run_production_python_c_suite jr_imu_wom_tests components/jr_imu/tests/test_wom.py
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py
@@ -284,6 +287,7 @@ else
     fail "c-suites" "no cc/gcc and no docker on PATH"
 fi
 run_python_suite test_jarvis_desk scripts/test_jarvis_desk.py
+run_python_suite test_jarvis_doctor scripts/test_jarvis_doctor.py
 run_python_suite test_tools_budget scripts/test_tools_budget.py
 
 echo

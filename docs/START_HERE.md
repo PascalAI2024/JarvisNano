@@ -16,6 +16,8 @@ flowchart TD
     R -->|Configured Wi-Fi| W["Codex · Updates"]
 ```
 
+Already running Gemini Live? Say **“Jarvis, give me a tour.”** [See the nine stops](TOUR.md) or [learn the browser controls](https://pascalai2024.github.io/JarvisNano/deck/#tour).
+
 ## First USB flash
 
 1. Check the [board revision](HARDWARE.md). Use the **Waveshare ESP32-S3-Touch-AMOLED-1.75C** with 32 MB flash. Connect a USB-C data cable and close any serial monitor.

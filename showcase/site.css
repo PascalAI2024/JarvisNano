@@ -110,6 +110,10 @@ h2 { margin-top:15px; font-size:clamp(38px,4vw,61px) }
 #moods { grid-template-columns:repeat(8,1fr); margin:26px 0; gap:8px }
 #moods button { border:1px solid var(--line); border-radius:9px; color:#c1ccda; padding:10px 0; font-size:15px }
 #moods [aria-pressed=true] { border-color:var(--aqua); background:#123034; color:#80fced }
+.fine a,.try-voice span { color:var(--aqua) }
+.fine a:hover { text-decoration:underline }
+.try-voice { display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin:0 0 18px; font-size:clamp(16px,1.6vw,20px) }
+.try-voice span { font:600 12px var(--mono); text-transform:uppercase; letter-spacing:.1em }
 .command { background:#0b121b; border-radius:10px; gap:15px; padding:17px 21px; flex-wrap:wrap }
 #example { color:#bbcadc; font-size:14px; text-transform:none; letter-spacing:0; font-weight:400 }
 #copy { font-weight:600; font-size:14px }
@@ -200,6 +204,37 @@ dialog button { font-size:20px; width:40px; height:40px; background:#233042c0; b
 @media(max-width:270px) {
   nav { font-size:12px }
   .heading .eyebrow { gap:5px; letter-spacing:0 }
+}
+.lab { display:grid; grid-template-columns:41% minmax(0,1fr); align-items:center; gap:7%; border-bottom:1px solid var(--line) }
+.lab .lead { margin:22px 0 0 }
+.lab .note { margin-top:14px }
+.source { display:inline-flex; align-items:center; gap:6px; color:var(--aqua); margin-top:22px }
+.source:hover,.routes a:hover { text-decoration:underline }
+.bench { --before:#b599fa; background:linear-gradient(150deg,#101b2b,#0a101b); border:1px solid #263548; border-radius:22px; padding:clamp(16px,3vw,36px) }
+.metrics { display:flex; background:#070e18; padding:4px; border-radius:14px }
+.metrics button { flex:1; border-radius:10px; color:#bfccdf; font-size:clamp(13px,1.1vw,16px); padding:10px 2px }
+.metrics [aria-pressed=true] { background:#203042; color:white }
+.key { display:flex; gap:18px; margin:24px 0 15px; color:#bdcad9; font:13px var(--mono) }
+.key span:not(:last-child):before { content:""; display:inline-block; width:9px; height:9px; margin-right:8px; border-radius:3px; background:var(--before) }
+.key span:nth-child(2):before { background:var(--aqua) }
+#unit { margin-left:auto }
+.plot { display:grid; grid-template-columns:repeat(6,1fr); height:170px; border-bottom:1px solid #3c526c; background:linear-gradient(#26364a 1px,transparent 1px) 0 0 / 100% 25% }
+.plot button { display:flex; justify-content:center; align-items:flex-end; position:relative; gap:5%; min-width:0 }
+.plot button:after { content:attr(data-time); position:absolute; top:calc(100% + 10px); font:13px var(--mono); color:var(--muted) }
+.plot span { border-radius:5px 5px 0 0; width:24%; max-width:23px; background:linear-gradient(var(--before),#6852a5) }
+.plot span+span { background:linear-gradient(var(--aqua),#1b978e) }
+.plot [aria-pressed=true] { background:#ffffff0d }
+.plot [aria-pressed=true]:after { color:var(--aqua) }
+#reading { display:block; text-align:center; color:#e5edfb; font:600 clamp(15px,1.45vw,19px) var(--mono); margin-top:52px; white-space:pre-wrap }
+.routes { display:flex; gap:10px 30px; flex-wrap:wrap; justify-content:center; margin-top:25px; font-size:15px; color:var(--aqua) }
+@media(max-width:850px) {
+  .lab { grid-template-columns:minmax(0,1fr); gap:30px }
+  .lab .lead,.lab .note { margin-inline:0; max-width:42em }
+}
+@media(max-width:365px) {
+  nav { font-size:12px }
+  .plot { height:135px }
+  .metrics button { font-size:12px }
 }
 @media(prefers-reduced-motion:reduce) {
   :root { scroll-behavior:auto }

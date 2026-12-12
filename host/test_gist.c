@@ -39,7 +39,7 @@ static void assert_plain_phrase(const char *s, const char *ctx)
     }
 }
 
-static void test_tool_plain_describe_all_30_tools(void)
+static void test_tool_plain_describe_standard_tools(void)
 {
     typedef struct {
         const char *name;
@@ -50,7 +50,7 @@ static void test_tool_plain_describe_all_30_tools(void)
     } expect_t;
 
     static const expect_t kAll[] = {
-        /* 24 local tools */
+        /* 25 local tools */
         { "current_time",     "CHECKING",     "THE TIME",       "ON DEVICE", true  },
         { "weather_here",     "CHECKING",     "WEATHER",        "ON DEVICE", true  },
         { "set_volume",       "ADJUSTING",    "VOLUME",         "ON DEVICE", true  },
@@ -73,6 +73,7 @@ static void test_tool_plain_describe_all_30_tools(void)
         { "set_desk_mode",    "SWITCHING",    "DESK MODE",      "ON DEVICE", true  },
         { "start_breathe",    "STARTING",     "BREATHE",        "ON DEVICE", true  },
         { "set_battery_care", "UPDATING",     "BATTERY CARE",   "ON DEVICE", true  },
+        { "show_expression",  "SHOWING",      "EXPRESSION",     "ON DEVICE", true  },
         { "show_gist",        "PINNING",      "SUMMARY",        "ON DEVICE", true  },
         { "aquarium",         "UPDATING",     "NANO REEF",      "ON DEVICE", true  },
         /* 6 gateway tools */
@@ -85,7 +86,7 @@ static void test_tool_plain_describe_all_30_tools(void)
     };
 
     const size_t n = sizeof(kAll) / sizeof(kAll[0]);
-    TEST_ASSERT_EQUAL_UINT(30u, (unsigned)n);
+    TEST_ASSERT_EQUAL_UINT(31u, (unsigned)n);
 
     unsigned local_count = 0u;
     unsigned gateway_count = 0u;
@@ -114,7 +115,7 @@ static void test_tool_plain_describe_all_30_tools(void)
             ++gateway_count;
         }
     }
-    TEST_ASSERT_EQUAL_UINT(24u, local_count);
+    TEST_ASSERT_EQUAL_UINT(25u, local_count);
     TEST_ASSERT_EQUAL_UINT(6u, gateway_count);
 }
 
@@ -321,7 +322,7 @@ static void test_gist_clamp_ttl(void)
 
 void gist_tests_run(void)
 {
-    RUN_TEST(test_tool_plain_describe_all_30_tools);
+    RUN_TEST(test_tool_plain_describe_standard_tools);
     RUN_TEST(test_tool_plain_describe_fallbacks_and_null);
     RUN_TEST(test_tool_plain_caption_formatting_and_truncation);
     RUN_TEST(test_gist_kind_parse_and_name_roundtrip);

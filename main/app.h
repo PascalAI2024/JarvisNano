@@ -86,7 +86,7 @@
 /* The catalog lives in main.c; this literal is what the other files see.
  * main.c static-asserts it against the real array, so adding a tool
  * without bumping this is a compile error, not a blank petal. */
-#define DEVICE_TOOL_DECL_COUNT 31U
+#define DEVICE_TOOL_DECL_COUNT 32U
 
 /* Render cadence per rung of the rest ladder (frames per second). 24 is the
  * measured CO5300 ceiling; 12 keeps AMBIENT's dimmed ring fluid under a
@@ -286,6 +286,7 @@ typedef struct {
 typedef struct {
     bool active;
     bool local_owned;
+    bool voice_expression; /* transient local face, no remote session or action */
     char session[BRAIN_SESSION_CAP];
     char id[BRAIN_SURFACE_ID_CAP];
     uint32_t inbox_seq;
@@ -687,6 +688,9 @@ void device_tool_abort_pending_consent(void);
 
 /* Wave 2: glass helpers, NVS desk notes ("jr_notes"), stopwatch, HBM sunlight. */
 const char *device_glass_space_name(jr_display_space_t space);
+const char *voice_glass_view(void);
+unsigned voice_tour_steps(void);
+void device_navigate(const jr_command_t *cmd, local_tool_result_t *slot, uint32_t now_ms);
 bool device_parse_glass_screen(const char *s, jr_display_space_t *out);
 bool device_parse_watch_style(const char *s, jr_watch_style_t *out);
 

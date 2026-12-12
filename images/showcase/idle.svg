@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="392" viewBox="0 0 960 392"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Six idle cockpit polls before and after the dashboard timing change</title>
+  <desc id="desc">Each group shows the earlier firmware on the left and the updated firmware on the right.
+    At 0, 4, 8, 12, 16 and 20 seconds, CPU frequency was 80, 240, 240, 240, 240, 240 MHz before
+    and 80 MHz throughout after. Round trips in milliseconds were 221.8, 114.8, 126.1, 137.4,
+    107.0, 138.9 before and 235, 204, 204, 313, 188, 172 after. The median rose from 132 to 204 ms.</desc>
+  <defs>
+    <linearGradient id="panel" x2="1" y2=".25">
+      <stop stop-color="#14202d"/><stop offset="1" stop-color="#0b111a"/>
+    </linearGradient>
+    <linearGradient id="before" x2="0" y2="1">
+      <stop stop-color="#ff9d79"/><stop offset="1" stop-color="#dc6345"/>
+    </linearGradient>
+    <linearGradient id="after" x2="0" y2="1">
+      <stop stop-color="#76eff2"/><stop offset="1" stop-color="#25aabd"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="959" height="391" rx="22" fill="url(#panel)" stroke="#314256"/>
+  <path d="M480 26v302M28 346h904" fill="none" stroke="#304053"/>
+  <g font-family="system-ui,Segoe UI,Arial,sans-serif" fill="#f1f6fb">
+    <g font-size="24" font-weight="600">
+      <text x="30" y="44">CPU frequency</text>
+      <text x="510" y="44">Cockpit round trip</text>
+    </g>
+    <g font-size="40" font-weight="700">
+      <text x="28" y="96" fill="#ff9d79">240</text>
+      <text x="164" y="96" fill="#76eff2">80 MHz</text>
+      <text x="508" y="96" fill="#ff9d79">132</text>
+      <text x="644" y="96" fill="#76eff2">204 ms</text>
+    </g>
+    <path d="M118 82h27l-8-8m8 8-8 8M598 82h27l-8-8m8 8-8 8" fill="none"
+          stroke="#b5c6d7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#bdcbd9" font-size="19">
+      <text x="332" y="94">median</text><text x="812" y="94">median</text>
+    </g>
+    <!-- Both scales start at zero. One MHz = 0.7 px, one millisecond = 0.5 px. -->
+    <path d="M68 132h380M68 188h380M68 244h380M548 150h380M548 200h380M548 250h380"
+          fill="none" stroke="#3a4a5b" stroke-dasharray="3 4"/>
+    <path d="M68 300h380M548 300h380" stroke="#5f7080"/>
+    <g fill="#bacada" font-size="17" text-anchor="end">
+      <text x="58" y="138">240</text><text x="58" y="194">160</text>
+      <text x="58" y="250">80</text><text x="58" y="306">0</text>
+      <text x="538" y="156">300</text><text x="538" y="206">200</text>
+      <text x="538" y="256">100</text><text x="538" y="306">0</text>
+    </g>
+    <g fill="url(#before)">
+      <rect x="76" y="244" width="20" height="56" rx="3"/>
+      <rect x="140" y="132" width="20" height="168" rx="3"/>
+      <rect x="204" y="132" width="20" height="168" rx="3"/>
+      <rect x="268" y="132" width="20" height="168" rx="3"/>
+      <rect x="332" y="132" width="20" height="168" rx="3"/>
+      <rect x="396" y="132" width="20" height="168" rx="3"/>
+      <rect x="556" y="189.1" width="20" height="110.9" rx="3"/>
+      <rect x="620" y="242.6" width="20" height="57.4" rx="3"/>
+      <rect x="684" y="236.95" width="20" height="63.05" rx="3"/>
+      <rect x="748" y="231.3" width="20" height="68.7" rx="3"/>
+      <rect x="812" y="246.5" width="20" height="53.5" rx="3"/>
+      <rect x="876" y="230.55" width="20" height="69.45" rx="3"/>
+    </g>
+    <g fill="url(#after)">
+      <rect x="100" y="244" width="20" height="56" rx="3"/>
+      <rect x="164" y="244" width="20" height="56" rx="3"/>
+      <rect x="228" y="244" width="20" height="56" rx="3"/>
+      <rect x="292" y="244" width="20" height="56" rx="3"/>
+      <rect x="356" y="244" width="20" height="56" rx="3"/>
+      <rect x="420" y="244" width="20" height="56" rx="3"/>
+      <rect x="580" y="182.5" width="20" height="117.5" rx="3"/>
+      <rect x="644" y="198" width="20" height="102" rx="3"/>
+      <rect x="708" y="198" width="20" height="102" rx="3"/>
+      <rect x="772" y="143.5" width="20" height="156.5" rx="3"/>
+      <rect x="836" y="206" width="20" height="94" rx="3"/>
+      <rect x="900" y="214" width="20" height="86" rx="3"/>
+    </g>
+    <g text-anchor="middle" fill="#c8d5e2" font-size="17">
+      <text x="98" y="326">0 s</text><text x="162" y="326">4 s</text><text x="226" y="326">8 s</text>
+      <text x="290" y="326">12 s</text><text x="354" y="326">16 s</text><text x="418" y="326">20 s</text>
+      <text x="578" y="326">0 s</text><text x="642" y="326">4 s</text><text x="706" y="326">8 s</text>
+      <text x="770" y="326">12 s</text><text x="834" y="326">16 s</text><text x="898" y="326">20 s</text>
+    </g>
+    <g font-size="18" font-weight="500">
+      <rect x="30" y="362" width="14" height="14" rx="3" fill="#ff9d79"/>
+      <text x="54" y="376">Before</text>
+      <rect x="144" y="362" width="14" height="14" rx="3" fill="#76eff2"/>
+      <text x="168" y="376">After</text>
+      <text x="930" y="376" text-anchor="end" fill="#bdcbd9">Six idle polls, four seconds apart</text>
+    </g>
+  </g>
+</svg>

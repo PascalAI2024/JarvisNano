@@ -33,6 +33,8 @@ The [Command Deck simulator](https://pascalai2024.github.io/JarvisNano/deck/) us
 
 ## Life on the desk
 
+**“Jarvis, give me a tour.”** Nano opens one screen at a time and waits while you practise. Say **next**, **repeat** or **stop the tour**. Ask **“What can I do here?”** after a swipe. [Nine-stop guide](docs/TOUR.md) · [Try the browser walkthrough](https://pascalai2024.github.io/JarvisNano/deck/#tour)
+
 | What you want | How it works |
 | --- | --- |
 | **Hands-free conversation** | Gemini 4 Live handles speech over Wi-Fi with your API key. The wave follows your voice and the reply. [Adaptive voice](docs/ADAPTIVE_VOICE.md) can ask for a second opinion. |
@@ -46,7 +48,7 @@ The [Command Deck simulator](https://pascalai2024.github.io/JarvisNano/deck/) us
 
 During a cloud voice session Nano streams 16 kHz microphone audio to Gemini and plays replies at 24 kHz. The wake word and echo cancellation run on the ESP32-S3.
 
-**Auto** can send one text question to a separate Gemini session with no tools or microphone stream. The limit is three attempts per rolling ten minutes. Extra provider charges may apply. Select **Deck → Voice depth → Fast** to disable second opinions until restart. The [tool catalogue](docs/PROTOCOL.md#built-in-voice-tools) covers 24 local handlers and six optional JarvisMCP gateway tools.
+**Auto** can send one text question to a separate Gemini session with no tools or microphone stream. The limit is three attempts per rolling ten minutes. Extra provider charges may apply. Select **Deck → Voice depth → Fast** to disable second opinions until restart. The [tool catalogue](docs/PROTOCOL.md#built-in-voice-tools) covers 25 local handlers and six optional JarvisMCP gateway tools.
 
 The Android 15 emulator imported both models and answered a text question locally with Qwen. Physical phone pairing, a spoken Bluetooth turn and phone playback still need hardware verification. [Android setup and limitations](android/README.md)
 

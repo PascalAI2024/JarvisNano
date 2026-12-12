@@ -1,0 +1,192 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#define _POSIX_C_SOURCE 200809L
+#include <ctype.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include "cJSON.h"
+#include "jr_ports/expression.h"
+#include "jr_tools/jr_tools.h"
+#include "jr_tools/jr_weather.h"
+#include "jr_core/tool_policy.h"
+#include "jr_display/jr_display.h"
+#include "jr_transport/gemini_live.h"
+
+static unsigned checks;
+#define CHECK(cond) do { ++checks; if (!(cond)) { \
+    fprintf(stderr, "FAIL %d: %s\n", __LINE__, #cond); exit(1); } } while (0)
+#define heap_caps_calloc(n, size, flags) calloc(n, size)
+#define ESP_LOGE(...) CHECK(false)
+static bool gateway;
+static bool device_gateway_usable(void) { return gateway; }
+static struct { struct { jr_session_t session; } orch; } s_app;
+static _Atomic bool s_voice_privacy_paused, s_flip_muted, s_glass_poke_req, s_ota_active;
+static _Atomic bool s_touch_challenge_active, s_touch_challenge_start_requested;
+static _Atomic uint32_t s_pairing_claim_until_ms, s_pairing_claim_code;
+static uint32_t s_demo_start_ms;
+static struct { bool active; } s_tool_consent;
+static bool s_brain_lock = true, contended, held, reject;
+static int blocked;
+static unsigned calls, pokes;
+#define pdTRUE true
+static bool xSemaphoreTake(bool lock, unsigned wait)
+{
+    CHECK(lock && !held && wait == 0);
+    held = !contended;
+    return held;
+}
+static void xSemaphoreGive(bool lock) { CHECK(lock && held); held = false; }
+#define operator_mode_active(now) ((void)(now), blocked == 1)
+#define jr_display_is_ready() (blocked != 2)
+#define jr_display_update_visible() (blocked == 3)
+#define jr_display_boot_ignition_active() (blocked == 4)
+#define jr_display_get_test_pattern() (blocked == 5)
+#define jr_display_nav_overlay() (blocked == 6)
+#define jr_display_choices_active() (blocked == 7)
+#define jr_display_surface_is_active() (blocked == 8)
+#define jr_display_canvas_active() (blocked == 9)
+#define jr_display_gist_active() (blocked == 10)
+#define jr_display_desk_mode_active() (blocked == 11)
+#define jr_display_aquarium_active() (blocked == 12)
+#define jr_timer_any_ringing(t) (blocked == 13)
+#define jr_mood_poke_awake(m, now) (++pokes)
+static jr_display_surface_t received;
+esp_err_t jr_display_surface_present(const jr_display_surface_t *view)
+{
+    CHECK(held && view->kind == JR_DISPLAY_SURFACE_EXPRESSION);
+    CHECK(view->action_count == 0 && !view->body[0]);
+    ++calls;
+    received = *view;
+    return reject ? -1 : ESP_OK;
+}
+
+__PRODUCTION__
+
+static void setup(bool automatic)
+{
+    CHECK(sizeof s_device_tool_fns / sizeof *s_device_tool_fns == DEVICE_TOOL_DECL_COUNT);
+    compose_system_instruction();
+    CHECK(strstr(s_sys_instr, "show_expression") && strstr(s_sys_instr, "112 combinations"));
+    CHECK(strstr(s_sys_instr, "set_glass screen=tour"));
+    if (!gateway) CHECK(strstr(s_sys_instr, JR_WEATHER_PLACE));
+    jr_gemini_config_t cfg = {
+        .fns = s_device_tool_fns, .fn_count = DEVICE_TOOL_DECL_COUNT - !automatic,
+        .no_gateway = !gateway, .system_instruction = s_sys_instr, .voice_name = "Charon",
+        .vad_mode = JR_VAD_SERVER, .output_transcription = true,
+    };
+    char *wire = jr_gemini_build_setup(&cfg);
+    CHECK(wire && strlen(wire) <= JR_GEMINI_SETUP_MAX);
+    printf("setup gateway=%d auto=%d: instruction %zu/%u, wire %zu/%u bytes\n",
+           gateway, automatic, strlen(s_sys_instr), SYS_INSTR_CAP, strlen(wire), JR_GEMINI_SETUP_MAX);
+    cJSON *root = cJSON_Parse(wire);
+    const cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "setup"), "tools");
+    const cJSON *fns = cJSON_GetObjectItem(cJSON_GetArrayItem(tools, 0), "functionDeclarations");
+    CHECK(cJSON_GetArraySize(fns) == 25 + (gateway ? 6 : 0) + automatic);
+    const cJSON *fn = NULL, *expr = NULL;
+    bool consult = false;
+    cJSON_ArrayForEach(fn, fns) {
+        const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(fn, "name"));
+        if (!strcmp(name, "show_expression")) { CHECK(!expr); expr = fn; }
+        if (!strcmp(name, "second_opinion")) consult = true;
+    }
+    CHECK(expr && consult == automatic);
+    const cJSON *params = cJSON_GetObjectItem(expr, "parameters");
+    const cJSON *required = cJSON_GetObjectItem(params, "required");
+    CHECK(cJSON_GetArraySize(required) == 1);
+    CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(required, 0)), "mood"));
+    const cJSON *props = cJSON_GetObjectItem(params, "properties");
+    CHECK(cJSON_HasObjectItem(props, "mood") && cJSON_HasObjectItem(props, "style"));
+    cJSON_Delete(root);
+    free(wire);
+}
+
+static void request(const char *json, jr_tool_status_t status, const char *expected)
+{
+    const jr_command_t cmd = {.tool_args = json, .session_gen = 17};
+    local_tool_result_t result = {0};
+    const unsigned was = calls, awake = pokes;
+    s_glass_poke_req = false;
+    device_show_expression(&cmd, &result, UINT32_MAX - 1000U);
+    CHECK(!held && result.status == status);
+    cJSON *reply = cJSON_ParseWithOpts(result.response_json, NULL, true);
+    CHECK(cJSON_IsObject(reply));
+    if (status == JR_TOOL_STATUS_OK) {
+        CHECK(cJSON_IsTrue(cJSON_GetObjectItem(reply, "accepted")));
+        CHECK(calls == was + 1 && pokes == awake + 1 && s_glass_poke_req);
+        CHECK(!strcmp(received.title, expected) && !strcmp(s_brain_surface.view.title, expected));
+        CHECK(s_brain_surface.active && s_brain_surface.voice_expression && !s_brain_surface.local_owned);
+        CHECK(!s_brain_surface.session[0] && !s_brain_surface.id[0]);
+        CHECK(s_brain_surface.expires_ms == 3999U);
+        CHECK(cJSON_GetObjectItem(reply, "ttl_ms")->valueint == 5000);
+        const char *style = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "style"));
+        const char *mood = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "mood"));
+        const char *dot = strchr(expected, '.');
+        CHECK(!strcmp(mood, dot ? dot + 1 : expected));
+        CHECK(dot ? strlen(style) == (size_t)(dot - expected) && !strncmp(style, expected, strlen(style))
+                  : !strcmp(style, "cyber"));
+    } else {
+        CHECK(calls == was + reject && awake == pokes && !s_glass_poke_req);
+        CHECK(!cJSON_HasObjectItem(reply, "accepted"));
+        CHECK(cJSON_IsObject(cJSON_GetObjectItem(reply, "error")));
+    }
+    cJSON_Delete(reply);
+}
+
+int main(void)
+{
+    setup(false); setup(true);
+    gateway = true;
+    setup(false); setup(true);
+    free(s_sys_instr);
+    s_app.orch.session.session_gen = 17;
+    for (int s = 0; s < JR_EX_STYLES; ++s) {
+        const char *prefix = jr_expression_prefix((ex_style_t)s);
+        for (int m = 0; m < JR_EX_MOODS; ++m) {
+            const char *mood = jr_expression_mood((ex_mood_t)m);
+            char json[96], expected[32];
+            snprintf(json, sizeof json, "{\"style\":\"%.*s\",\"mood\":\"%s\"}",
+                     s ? (int)strlen(prefix) - 1 : 5, s ? prefix : "cyber", mood);
+            snprintf(expected, sizeof expected, "%s%s", prefix, mood);
+            request(json, JR_TOOL_STATUS_OK, expected);
+            s_brain_surface.active = false;
+        }
+    }
+    const char *valid = "{\"mood\":\"Wink\"}";
+    request(valid, JR_TOOL_STATUS_OK, "wink");
+    request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    s_brain_surface = (brain_surface_state_t){0};
+    const char *invalid[] = {
+        NULL, "{}", "[]", "{", "{\"mood\":\"wink\"}{}", "{\"mood\":null}", "{\"style\":\"iris\"}",
+        "{\"mood\":\"nope\"}", "{\"mood\":\"iris.wink\"}", "{\"mood\":\"wink\\u0000BAD\"}",
+        "{\"mood\":\"wink\",\"style\":\"fake\"}", "{\"mood\":\"wink\",\"style\":\"\"}",
+        "{\"mood\":\"wink\",\"mood\":\"love\"}", "{\"mood\":\"wink\",\"caption\":\"no\"}",
+    };
+    for (size_t n = 0; n < sizeof invalid / sizeof *invalid; ++n)
+        request(invalid[n], JR_TOOL_STATUS_INVALID_ARGS, NULL);
+    for (blocked = 1; blocked <= 13; ++blocked) request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    blocked = 0;
+#define BUSY(flag) do { flag = true; request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL); flag = false; } while (0)
+    BUSY(s_voice_privacy_paused); BUSY(s_flip_muted); BUSY(s_ota_active); BUSY(contended);
+    BUSY(s_touch_challenge_active); BUSY(s_touch_challenge_start_requested); BUSY(s_tool_consent.active);
+    BUSY(s_brain_surface.local_owned); BUSY(s_brain_surface.active); BUSY(reject);
+    CHECK(!s_brain_surface.active);
+    s_demo_start_ms = 1U;
+    request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    s_demo_start_ms = 0U;
+    /* Requests run just before tick rollover. Protect the whole pairing
+     * window, then release immediately at its deadline. */
+    s_pairing_claim_code = 1U;
+    s_pairing_claim_until_ms = 1000U;
+    request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    s_pairing_claim_until_ms = UINT32_MAX - 1000U;
+    request(valid, JR_TOOL_STATUS_OK, "wink");
+    s_brain_surface = (brain_surface_state_t){0};
+    s_pairing_claim_code = s_pairing_claim_until_ms = 0U;
+    ++s_app.orch.session.session_gen;
+    request(valid, JR_TOOL_STATUS_STALE, NULL);
+    printf("voice expression passed (%u checks)\n", checks);
+    return 0;
+}
