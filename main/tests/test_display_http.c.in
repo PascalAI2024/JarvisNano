@@ -86,6 +86,7 @@ int main(int argc,char **argv) {
  cached.asset_load_failures=cached.flush_submissions=cached.flush_completions=UINT32_MAX;
  cached.flush_errors=cached.actual_fps=cached.render_us=cached.render_frames=UINT32_MAX;
  cached.render_frame_us=cached.current_asset_bytes=cached.free_psram_bytes=UINT32_MAX;
+ cached.motion_intervals=UINT32_MAX; cached.motion_slow=UINT32_MAX-1;
  cached.task_stack_hwm=UINT32_MAX;
  cached.light_gx_mg=cached.light_gy_mg=INT32_MIN;
  cached.light_shadow_dx_q4=cached.light_shadow_dy_q4=INT32_MIN;

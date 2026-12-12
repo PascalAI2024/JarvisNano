@@ -746,6 +746,21 @@ static void test_render_cadence_reaches_the_engine_and_clamps(void)
     s_display.gfx = saved;
 }
 
+static void test_motion_clock_ignores_still_frames_and_scene_changes(void)
+{
+    jr_display_ctx_t ctx = {0};
+    motion_account(&ctx, MOTION_WAVE, UINT32_MAX - 99u);
+    motion_account(&ctx, MOTION_WAVE, 99u);
+    CHECK(ctx.motion_intervals == 1 && ctx.motion_slow == 0, "199 ms across wrap");
+    motion_account(&ctx, MOTION_WAVE, 299u);
+    motion_account(&ctx, MOTION_NONE, 1500u);
+    motion_account(&ctx, MOTION_NONE, 4500u);
+    motion_account(&ctx, MOTION_TANK, 6000u);
+    motion_account(&ctx, MOTION_EXPRESSION, 6800u);
+    motion_account(&ctx, MOTION_EXPRESSION, 6842u);
+    CHECK(ctx.motion_intervals == 3 && ctx.motion_slow == 1, "only the 200 ms pause counts");
+}
+
 /* The render's own clock (E1): strip costs add up, frames count at frame
  * starts only, and a whole second of whole frames latches its average into
  * render_frame_us — the number /api/display serves. Four strips of 100 us
@@ -1664,8 +1679,25 @@ static void test_shade_hits_resolve_to_controls(void)
     const jr_display_aq_state_t tank = { .active = true };
     jr_display_aquarium_set(&tank);
     CHECK(!jr_display_aquarium_visible(), "no tap until first tank frame");
-    atomic_store(&s_aq_visible, true);
+    atomic_store(&s_aq_visible, atomic_load(&s_aq_slot) & ~AQ_INDEX);
     CHECK(jr_display_aquarium_visible(), "visible aquarium accepts a mirror tap");
+    const uint32_t pinned = aquarium_claim();
+    CHECK(pinned & AQ_OPEN, "claim pins the rendered tank");
+    jr_display_aq_state_t change = tank;
+    change.biome = 2;
+    for (int n = 0; n < 6; ++n) jr_display_aquarium_set(&change);
+    CHECK(s_aq_snap[pinned & AQ_INDEX].biome == 0 && jr_display_aquarium_visible(),
+          "new publications keep the old snapshot intact and the session visible");
+    atomic_store(&s_aq_reader, AQ_INDEX);
+    jr_display_aquarium_tap(30, 30);
+    jr_display_aquarium_shake();
+    jr_display_aquarium_set(NULL);
+    jr_display_aquarium_set(&tank);
+    atomic_store(&s_aq_visible, pinned & ~AQ_INDEX);
+    CHECK(!jr_display_aquarium_visible(), "a late first strip cannot revive the old visit");
+    CHECK(!atomic_load(&s_aq_shake_pending), "stale shake discarded");
+    for (int i = 0; i < 4; ++i) CHECK(!atomic_load(&s_aq_tap_ring[i]), "stale tap discarded");
+    atomic_store(&s_aq_visible, atomic_load(&s_aq_slot) & ~AQ_INDEX);
     jr_display_nav_shade(true);
     CHECK(!jr_display_aquarium_visible(), "opening controls immediately blocks feeding");
     jr_display_aquarium_set(NULL);
@@ -7456,6 +7488,20 @@ static void test_only_the_visible_tank_parks_the_home_clip(void)
     for (int i = 0; i < OUTER_ROWS * HUD_W; ++i) rim |= top[i] != 0;
     CHECK(rim && !top[0] && !memcmp(top, parked, sizeof top),
           "parking preserves every privacy rim pixel on a clean black backdrop");
+    uint16_t middle[HUD_W] = {0}, after[HUD_W] = {0};
+    apply_hud_overlay(&s_display, 0, 230, HUD_W, 231, middle);
+    jr_display_aquarium_set(NULL);
+    apply_hud_overlay(&s_display, 0, 230, HUD_W, 231, after);
+    CHECK(s_aq_frame && middle[233] && !memcmp(middle, after, sizeof middle),
+          "closing between strips finishes the current water scan");
+    apply_hud_overlay(&s_display, 0, 0, HUD_W, OUTER_ROWS, top);
+    jr_display_aquarium_set(&tank);
+    apply_hud_overlay(&s_display, 0, 230, HUD_W, 231, after);
+    CHECK(!s_aq_frame && !jr_display_aquarium_visible(),
+          "opening between strips cannot draw half a tank");
+    apply_hud_overlay(&s_display, 0, 0, HUD_W, OUTER_ROWS, top);
+    atomic_store(&s_aq_visible, s_aq_composed);
+    CHECK(s_aq_frame && s_frame_motion == MOTION_TANK, "fresh scan picks up the tank");
     jr_display_nav_shade(true);
     presenter_backdrop_tick(&s_display, s_display.requested_word);
     CHECK(!s_parked && s_stub_anim_visible, "control shade immediately recovers the face");
@@ -7471,6 +7517,8 @@ static void test_only_the_visible_tank_parks_the_home_clip(void)
     pk_tick();
     CHECK(!s_parked && s_stub_anim_visible, "closing the tank resumes the muted face");
     s_aq_composed = false;
+    s_aq_frame = false;
+    s_frame_motion = MOTION_NONE;
     jr_display_set_hud_enabled(hud);
     s_hud_env_word = env;
     s_clock_ease = clock_ease;
@@ -8922,6 +8970,7 @@ int main(void)
     test_pinned_caption_survives_other_writers();
     test_render_cadence_reaches_the_engine_and_clamps();
     test_render_clock_counts_frames_and_latches_a_second();
+    test_motion_clock_ignores_still_frames_and_scene_changes();
     test_missing_clip_falls_back_to_the_face_it_grew_from();
     test_dial_decodes_once_and_blits_every_strip();
     test_dial_cache_a_b_a_decodes_each_once();

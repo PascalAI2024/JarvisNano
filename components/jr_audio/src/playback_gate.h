@@ -38,6 +38,19 @@ static inline void jr_pb_queued(jr_pb_gate_t *g, size_t count, bool tone)
     else g->final = false;
 }
 
+/* Decide under the ring lock, using the level before this write. The first
+ * samples start the clock. While priming, only crossing the target releases
+ * PCM. Once playing, the feeder loops until empty. Keep the original retry
+ * on every write if the output path is still coming up. */
+static inline bool jr_pb_needs_wake(const jr_pb_gate_t *g, size_t level,
+                                    size_t added, bool output_ready)
+{
+    if (!added) return false;
+    if (!level || !output_ready) return true;
+    const bool waiting = g->phase == PB_START_WAIT || g->phase == PB_REFILL_WAIT;
+    return waiting && level < g->target && added >= g->target - level;
+}
+
 static inline bool jr_pb_complete(jr_pb_gate_t *g, size_t avail)
 {
     if (avail == 0) *g = (jr_pb_gate_t){0};

@@ -62,6 +62,7 @@ def run(root, out, mutation):
         equal(doc['init'],'failed' if bits&8 else 'ready')
         equal(doc['last_error'],'ESP_FAIL' if bits&8 else 'ESP_OK')
         equal(doc['requests'],4294967295)
+        equal(doc['motion_intervals'],4294967295); equal(doc['motion_slow'],4294967294)
         equal(doc['space'],3);equal(doc['overlay'],2);equal(len(doc['layer_us']),5)
         equal(doc['knob'],4294967295)
         equal(doc['dip'],256);equal(doc['dip_writes'],4294967295);equal(doc['dip_hold_ms'],4294967295)

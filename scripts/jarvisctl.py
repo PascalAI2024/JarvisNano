@@ -1900,9 +1900,13 @@ def cmd_ship(argv: list[str]) -> int:
           f"battery={bat_pct}% usb={usb_present} largest_internal={largest_internal}B")
 
     if not args.force:
-        if not usb_present and isinstance(bat_pct, (int, float)) and 0 <= bat_pct < 30:
+        if __package__:
+            from .jarvis_doctor import OTA_MIN_BATTERY
+        else:
+            from jarvis_doctor import OTA_MIN_BATTERY
+        if not usb_present and isinstance(bat_pct, (int, float)) and 0 <= bat_pct < OTA_MIN_BATTERY:
             print(f"ship aborted: battery is {bat_pct}% without USB power. "
-                  f"Connect USB-C power or charge above 30% (or pass --force).",
+                  f"Connect USB-C power or charge to {OTA_MIN_BATTERY}% (or pass --force).",
                   file=sys.stderr)
             return 1
         if isinstance(largest_internal, (int, float)) and largest_internal < 8192:

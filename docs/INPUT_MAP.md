@@ -44,7 +44,7 @@ Touch thresholds (`components/jr_hal/src/input_touch.c`): tap/hold drift slop = 
 | Gesture | Inner disc (`r < 168`) | Outer rim (`r ≥ 168`) |
 |---|---|---|
 | **Tap** | Dismiss a ringing timer → act on rim choice arc or shade control → speak an open detail sheet aloud | Same hit-test for choice arcs (`r223–231`) when an ask or Desk card is active |
-| **Double-tap** | **Home** — dismiss overlays and immediately release any Codex/ZeroChat operator lease (never outranks a live ask) | — *(rim rolls under a thumb)* |
+| **Double-tap** | **Home** — dismiss overlays and immediately release any Codex/ZeroChat operator lease. A live ask takes priority. [Nano Reef](#nano-reef) has its own double-tap. | — *(rim rolls under a thumb)* |
 | **Hold (850 ms)** | **Physical privacy mute / unmute** — commit ring fills to 850 ms; lifting early cancels in silence. Rising chime on unmute, descending chime on mute. | **Ignored** — neutral ripple + legend `RIM - SLIDE FOR VOLUME OR LIGHT` so a slow level slide can never accidentally mute |
 | **Top-edge pull** | On the ring, start at `y < 72` and drag mostly vertically down at least 70 px to open the shade. A downward swipe closes an open detail sheet first. | Takes priority over a rim slide. |
 | **Vertical slide (↑ / ↓)** | Down selects the next ring screen, up the previous. Either direction closes the shade. | Slide up to raise volume on the left (`x ≤ 232`) or brightness on the right by 5. Slide down to lower it. |
@@ -66,15 +66,21 @@ Focus and Breathe require a physical tap. To change pages one-handed, hold the d
 
 ![Reef, Abyss and Koi rendered by the firmware with the same sample fish](../images/showcase/nano-habitats.png)
 
-**Reef · Abyss · Koi** — Swipe left or right to change habitat. Watch the drifting points of light. Eight small patches of plankton evolve independently using Conway’s Game of Life. Fish can graze through them.
+**Apps → Reef** opens the last habitat. If Nano is saving, the tank opens automatically when the save finishes. Wait for the water to appear before tapping.
+
+Eight patches of plankton evolve independently using Conway’s Game of Life. Watch the fish graze as they pass.
 
 | Gesture | What to watch for |
 |---|---|
-| Tap the water | Food drops and a fresh colony blooms at your fingertip. |
+| Tap the water | Food drops and a fresh colony blooms at your fingertip. Tap another spot to spread the food. |
+| Double-tap the same spot | The first tap feeds. The second leaves the tank if it lands within 48 px on each axis in under 400 ms. |
+| Swipe left / right | Move forward / back through Reef, Abyss and Koi. |
 | Tilt gently | The colonies drift with the current. |
 | Shake | Bubbles rise and the colonies reseed. A ringing timer or active voice turn takes priority. |
 | Swipe up | Clear algae or stir bubbles if the glass is clean. |
-| Swipe down | Leave the tank. |
+| Swipe down | Leave without feeding. |
+
+**Busy tank?** If you see a rejection ripple, tap again. The retry counts as a fresh tap. A swipe or habitat change also clears a pending double-tap.
 
 <details>
 <summary>Meet all eight species</summary>
@@ -93,7 +99,13 @@ This view shows the firmware’s pixels at 3×. Watch for the jelly’s trailing
 <details>
 <summary>Feed from the paired Command Deck</summary>
 
-Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers. Use both coordinates inside the 466 × 466 circle or omit both for a standard feed. Coordinates follow the upright view even when the case turns. Invalid coordinates return 400. A targeted feed returns 409 if `display.aquarium_visible` is false in `/api/cockpit`. A busy tank returns 503.
+Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers. Coordinates follow the upright mirror even when the case turns. Omit both coordinates for a standard feed. Voice and standard feeds work in the background without replaying pellets on the next visit.
+
+| Response | What to do |
+|---|---|
+| `400` Invalid coordinates | Send both pixel indices inside the 466 × 466 circle, or omit both. |
+| `409` Tank hidden | Wait for `display.aquarium_visible` in `/api/cockpit` before targeting the water. |
+| `503` Tank busy | Check visibility again and retry. A targeted feed can lose its view while waiting for the tank. |
 
 </details>
 

@@ -634,6 +634,54 @@ static void test_build_audio_chunk_roundtrip(void)
     free(chunk);
 }
 
+static void test_build_audio_wire_format_and_bounds(void)
+{
+    /* Independent PCM16-LE vectors, including both padding cases. */
+    const jr_pcm_t pcm[] = {INT16_MIN, INT16_MAX, -1, 12345};
+    const char *vectors[] = {"", "AIA=", "AID/fw==", "AID/f///", "AID/f///OTA="};
+    for (size_t n = 0; n <= 4; ++n) {
+        char expected[128];
+        snprintf(expected, sizeof expected, "{\"realtimeInput\":{\"audio\":"
+                 "{\"mimeType\":\"audio/pcm;rate=4294967295\",\"data\":\"%s\"}}}",
+                 vectors[n]);
+        char *wire = jr_gemini_build_audio_chunk(n ? pcm : NULL, n, UINT32_MAX);
+        TEST_ASSERT_EQUAL_STRING(expected, wire);
+        free(wire);
+    }
+    TEST_ASSERT_NULL(jr_gemini_build_audio_chunk(NULL, 1, 16000));
+    TEST_ASSERT_NULL(jr_gemini_build_audio_chunk(pcm, SIZE_MAX, 16000));
+    TEST_ASSERT_NULL(jr_gemini_build_audio_chunk(pcm, SIZE_MAX / 2u, 16000));
+}
+
+static void test_audio_retry_owns_full_capture_batches(void)
+{
+    fake_ws_t f; fake_ws_init(&f); f.state = JR_WS_OPEN;
+    f.send_mode = FWS_PARTIAL; f.partial_bytes = 91;
+    jr_gemini_client_t c;
+    jr_gemini_client_init(&c, fake_ws_make(&f), fake_clock_make(), NULL);
+    jr_realtime_voice_client_t rvc = jr_gemini_client_as_rvc(&c);
+    jr_pcm_t pcm[1024];
+    for (int i = 0; i < 1024; ++i) { pcm[i] = (jr_pcm_t)(i * 61 - 32000); }
+    char *first = jr_gemini_build_audio_chunk(pcm, 1024, 16000);
+    TEST_ASSERT_NOT_NULL(first);
+    TEST_ASSERT_TRUE(strlen(first) < JR_GEMINI_TXQ_SLOT);
+    TEST_ASSERT_EQUAL_INT(JR_ERR_WOULD_BLOCK, rvc.send_audio(rvc.ctx, pcm, 1024));
+    f.send_mode = FWS_WOULD_BLOCK;
+    memset(pcm, 0, sizeof pcm);
+    char *second = jr_gemini_build_audio_chunk(pcm, 512, 16000);
+    TEST_ASSERT_NOT_NULL(second);
+    TEST_ASSERT_EQUAL_INT(JR_ERR_WOULD_BLOCK, rvc.send_audio(rvc.ctx, pcm, 512));
+    TEST_ASSERT_EQUAL_size_t(2, jr_gemini_txq_depth(&c));
+    f.send_mode = FWS_OK;
+    TEST_ASSERT_EQUAL_INT(JR_OK, jr_gemini_flush(&c));
+    TEST_ASSERT_EQUAL_size_t(strlen(first) + strlen(second), f.sent_log_len);
+    TEST_ASSERT_EQUAL_MEMORY(first, f.sent_log, strlen(first));
+    TEST_ASSERT_EQUAL_STRING(second, f.sent_log + strlen(first));
+    free(first);
+    free(second);
+    jr_gemini_client_deinit(&c);
+}
+
 static void test_build_tool_response_preserves_original_id(void)
 {
     char *j = jr_gemini_build_tool_response(
@@ -1271,6 +1319,8 @@ void transport_tests_run(void)
     RUN_TEST(test_setup_legacy_single_string_decl_byte_identical);
     RUN_TEST(test_build_control_frames);
     RUN_TEST(test_build_audio_chunk_roundtrip);
+    RUN_TEST(test_build_audio_wire_format_and_bounds);
+    RUN_TEST(test_audio_retry_owns_full_capture_batches);
     RUN_TEST(test_build_tool_response_preserves_original_id);
     RUN_TEST(test_build_ask_user_response_for_chosen_option);
     RUN_TEST(test_setup_refuses_overlong_declaration);

@@ -15,8 +15,12 @@ export JARVIS_DEVICE_HOST='<device-ip>'
 
 python3 scripts/usb-monitor.py --seconds 10 --send status
 python3 scripts/jarvisctl.py status
+python3 scripts/jarvisctl.py doctor
 python3 scripts/jarvis-desk.py --host "$JARVIS_DEVICE_HOST" doctor
 ```
+
+**Power before OTA.** Below 30% on battery, `doctor` gives an advisory and
+`ship` normally stops. Connect USB power or charge to at least 30%.
 
 The firmware does not advertise mDNS. Keep host addresses and all captured
 logs outside the repository.
@@ -114,14 +118,35 @@ expose the counters below.
 | `render_frame_us` | Time spent composing one frame, averaged across a short window. It excludes time waiting for the panel. |
 | `actual_fps` | Legacy engine rate over 100 handler calls. It can lag behind a screen change. Health and OTA checks still use it. |
 
-**Check panel sync during motion** with `jarvisctl doctor --watch 5`. On a lit
-aquarium, the Sync line should show new waits with few or no timeouts. These
-come from the cockpit counters. A quiet screen may skip waits. The board
-probe measures the panel's pulse rate separately through the same interrupt.
+### Catch a hitch during motion
 
-A stalled frame count during visible motion, rising `flush_errors` or a steadily
-shrinking internal memory block warrants investigation. Use the physical panel
-to check tearing and brightness.
+Open **Apps → Reef** and let the water settle. On a paired host, run a
+read-only watch for 1–60 seconds. Repeat separately during an expression or
+while the live voice wave moves to compare scenes.
+
+```bash
+python3 scripts/jarvisctl.py doctor --watch 10
+python3 scripts/jarvisctl.py doctor --watch 10 --json
+```
+
+| Line | What it measures | What to check |
+|---|---|---|
+| **Motion** | Frames, flushes and sampled rates | A steady average can hide a pause. If frames stop, check the screen is awake. |
+| **Pacing** | `motion_slow` of `motion_intervals` | Nano counts consecutive frame starts in the same active animation type. Gaps **≥ 200 ms** count as slow, including scheduling and transfer waits. |
+| **Sync** | `te_waits` and `te_timeouts` | Look for new waits with few or no timeouts on a moving tank. Quiet screens can skip waits. |
+
+The host samples the firmware counters at most once a second. JSON shows
+changes under `watch`. Only the tank, expressions and live voice wave count
+towards **Pacing**. Switching between these types or entering low-rate rest
+breaks the run.
+
+**No Pacing line?** Check for a still scene, a restart or older firmware.
+**Zero slow intervals?** Shorter hitches can still occur. A long gap only
+registers when the next eligible frame starts.
+
+Investigate rising `flush_errors` or a steadily shrinking internal memory block.
+The board probe measures the panel pulse rate separately. Check the glass for
+tearing and brightness.
 
 ### Input proof
 
@@ -135,6 +160,9 @@ Keep `jarvisctl gestures 80` visible while exercising:
 6. Centre vertical swipe → the ring: Jarvis/Watch/Weather/Status/(Desk while live)/Activity, wrapping; horizontal → Watch peek; `scripts/screens.py` photographs the whole walk.
 7. Top-edge down → controls; double tap → Jarvis Home.
 8. Glass hold and flip → physical privacy; remote resume must refuse to clear it.
+9. [Nano Reef](INPUT_MAP.md#nano-reef) → tap opposite sides quickly for two feeds.
+   Double-tap one spot for one feed and an exit. Reopen and swipe down to leave
+   without feeding.
 
 HTTP input injection proves queue routing only. It cannot prove PWR, BOOT,
 physical touch, motion orientation, audio, or panel output.

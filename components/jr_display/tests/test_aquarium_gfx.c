@@ -74,6 +74,25 @@ static void test_motion(void)
     CHECK((uint16_t)(jelly->pulse_q8 - pulse) == 5 * 512);
 }
 
+static void test_slow_frames(void)
+{
+    /* Cross the 32-bit clock boundary on the 127 ms frame. */
+    uint32_t now = UINT32_MAX - 200u;
+    memset(&s_aq, 0, sizeof s_aq);
+    jr_aquarium_step(now, 0, 0, &tank);
+    const aq_fish_sim_t *jelly = &s_aq.fish[4];
+    static const uint32_t gaps[] = {126, 127, 160, 500, 501, 60000};
+    for (unsigned i = 0; i < sizeof gaps / sizeof gaps[0]; ++i) {
+        const uint16_t pulse = jelly->pulse_q8;
+        const uint16_t flow = s_aq.plankton.flow_ms;
+        const int beats = gaps[i] <= 500 ? 2 : 1;
+        now += gaps[i];
+        jr_aquarium_step(now, 0, 0, &tank);
+        CHECK((uint16_t)(jelly->pulse_q8 - pulse) == 5 * 256 * beats);
+        CHECK(s_aq.plankton.flow_ms - flow == 42 * beats);
+    }
+}
+
 /* Render real, frozen poses at the centre, where the panel cannot hide a
  * clipped fin. The reference row bypasses just the species bounding box.
  * Draw the production row in two pieces to exercise the panel clip too. */
@@ -446,6 +465,41 @@ static void test_render(int biome, int hour)
     CHECK(!memcmp(&frozen, &s_aq, sizeof frozen));
 }
 
+/* Independent scalar reference for pond dithering and the original
+ * 44-pixel caustics. Check quantisation, moving overlaps and both orders. */
+static void test_pond_light(void)
+{
+    memset(&s_aq, 0, sizeof s_aq);
+    jr_display_aq_state_t state = tank;
+    state.biome = AQ_BIOME_KOI;
+    for (int t = 0; t < 256; t += 47) {
+        jr_aquarium_step(48u * t, 0, 0, &state);
+        const int cx[] = {174, 294, 224}, cy[] = {178, 228, 296};
+        uint16_t native[JR_AQ_W], swapped[JR_AQ_W];
+        unsigned errors = 0;
+        for (int y = 0; y < JR_AQ_H; ++y) {
+            int lo, hi;
+            if (!aq_clip_row(y, &lo, &hi)) continue;
+            aq_render_bg_row(native, y, lo, hi, false);
+            aq_render_bg_row(swapped, y, lo, hi, true);
+            for (int x = lo; x <= hi; ++x) {
+                const int dx = x - JR_AQ_CX, dy = y - JR_AQ_CY;
+                const int dither = ((x & 1) + (y & 1) * 2) * 140 - 210;
+                const int index = aq_max(0, dx*dx + dy*dy + dither) >> 9;
+                uint16_t colour = s_aq.koi_rad_lut[0][index];
+                for (int i = 0; i < 3; ++i) {
+                    const int u = x - cx[i] - ((aq_sin(t + i*73) * 16) >> 14);
+                    const int v = y - cy[i] - ((aq_cos(t + i*87) * 14) >> 14);
+                    const int strength = aq_max(0, 44*44 - u*u - v*v) * 34 >> 11;
+                    colour = aq_add565(colour, aq_rgb565(36, 118, 96), strength, false);
+                }
+                errors += native[x] != colour || swapped[x] != aq_bswap(colour);
+            }
+        }
+        CHECK(!errors);
+    }
+}
+
 static void test_glass_mask(void)
 {
     memset(&s_aq, 0, sizeof s_aq);
@@ -488,7 +542,9 @@ int main(void)
 {
     test_storage();
     test_glass_mask();
+    test_pond_light();
     test_motion();
+    test_slow_frames();
     test_fish_poses();
     test_feeding();
     test_edge_and_resume();

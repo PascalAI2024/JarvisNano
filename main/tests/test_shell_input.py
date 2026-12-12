@@ -18,7 +18,7 @@ import tempfile
 
 
 def extract_function(source: str, name: str) -> str:
-    match = re.search(r"^(?:static )?(?:void|bool) " + re.escape(name) + r"\(", source,
+    match = re.search(r"^(?:static )?(?:void|bool|int) " + re.escape(name) + r"\(", source,
                       re.MULTILINE)
     if not match:
         raise AssertionError(f"missing production helper: {name}")
@@ -68,10 +68,19 @@ def validate_dispatch(source: str) -> None:
                         r'\s*break;\s*', dismiss_dispatch):
         raise AssertionError("production DISMISS dispatch bypasses tested policy")
     voice = source[source.index("static void voice_task(void *arg)"):]
+    if not (voice.index("app_aquarium_sync_active();") < voice.index("app_aquarium_tick(") <
+            voice.index("while (input_next(")):
+        raise AssertionError("a contended Reef open must retry before the next input batch")
     if not (voice.index("shell_apps_input(&iev, physical, (uint32_t)now)") <
             voice.index("const bool double_tap =") <
             voice.index("bool style_changed") < voice.index("shell_apps_tilt(")):
         raise AssertionError("launcher must own input before Home and rim, tilt only after touch")
+    if not (voice.index("!app_aquarium_is_active() && jr_display_inbox_hit(") <
+            voice.index("const bool double_tap =") <
+            voice.index("ask: trailing tap swallowed") <
+            voice.index("shell_reef_tap(&iev, physical, (uint32_t)now)") <
+            voice.index("bool style_changed")):
+        raise AssertionError("Reef taps must bypass generic Home and respect ask grace")
     if not re.search(r"while \(input_next\(&s_app.input, &iev\)\) \{\s*"
                      r"/\*.*?\*/\s*poll_tilt = true;\s*tilt_usable = false;", voice, re.DOTALL):
         raise AssertionError("a queued touch must invalidate pending tilt")
@@ -86,11 +95,15 @@ def validate_dispatch(source: str) -> None:
 def run(root: Path, output: Path, mutation: str | None) -> int:
     source = (root / "main/main.c").read_text(encoding="utf-8")
     validate_dispatch(source)
+    reef = "\n\n".join(extract_function(source, name) for name in (
+        "app_aquarium_publish_locked", "app_aquarium_save_locked", "app_aquarium_feed",
+        "app_aquarium_step_biome", "app_aquarium_set_biome", "app_aquarium_sync_active"))
     helpers = "\n\n".join(extract_function(source, name) for name in (
         "shell_caption_space", "shell_vertical_navigation", "shell_dismiss",
         "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "glass_vector", "tilt_source",
         "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
-        "shell_apps_swipe", "shell_apps_tap", "shell_apps_input", "shell_apps_tilt"))
+        "shell_apps_swipe", "shell_apps_tap", "shell_apps_input", "shell_reef_tap",
+        "shell_apps_tilt"))
     axes = re.findall(r"^#define JR_TILT_IMU_[XY]_SIGN\s+[^\n]+", source, re.MULTILINE)
     helpers = "\n".join(axes) + "\n" + helpers
     app = (root / "main/app.h").read_text(encoding="utf-8")
@@ -123,7 +136,9 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
         helpers = helpers.replace(before, after)
     template = (root / "main/tests/test_shell_input.c.in").read_text(
         encoding="utf-8")
-    # One code insertion. The explanatory comment uses the same marker name.
+    # Aquarium and navigation lock stubs are deliberately separate.
+    assert template.count("\n__PRODUCTION_REEF__\n") == 1
+    template = template.replace("\n__PRODUCTION_REEF__\n", "\n" + reef + "\n")
     assert template.count("\n__PRODUCTION_HELPERS__\n") == 1
     output.mkdir(parents=True, exist_ok=True)
     generated = output / "test_shell_input.c"
@@ -136,6 +151,7 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
         raise RuntimeError("no cc/gcc; use scripts/host-tests.sh Docker fallback")
     command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
                "-Wno-unused-function", "-D_GNU_SOURCE", str(generated),
+               str(root / "components/jr_core/src/aquarium.c"),
                str(root / "components/jr_core/src/timer.c"),
                str(root / "components/jr_core/src/desk_mode.c"),
                str(root / "components/jr_core/src/mood.c"),

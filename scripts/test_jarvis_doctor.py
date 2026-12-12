@@ -190,6 +190,30 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(motion["expression_seen"])
         self.assertEqual(motion["render_us_max_sampled"], 8002)
 
+    def test_watch_counts_active_gaps_and_handles_old_firmware_or_reset(self):
+        first, last = cockpit(), cockpit(1)
+        first["display"].update(motion_intervals=50, motion_slow=8)
+        last["display"].update(motion_intervals=59, motion_slow=9)
+        status, out = self.invoke(health(), first, last, args=("--watch", "1"))
+        self.assertEqual(status, 0)
+        self.assertIn("1 of 9 active frame intervals took 200 ms or more", out)
+        torn = cockpit(1)
+        torn["display"].update(motion_intervals=51, motion_slow=10)
+        for sample in (cockpit(1), cockpit(-1), torn):
+            if sample["uptime_ms"] < first["uptime_ms"]:
+                sample["display"].update(last["display"])
+            _, out = self.invoke(health(), first, sample, args=("--json", "--watch", "1"))
+            self.assertIsNone(out["watch"]["motion_intervals"])
+            self.assertIsNone(out["watch"]["motion_slow"])
+
+    def test_update_power_notice_matches_ship_threshold(self):
+        for percent, usb, warn in [(29, False, True), (30, False, False), (17, True, False)]:
+            c = cockpit()
+            c["power"].update(percent=percent, usb=usb)
+            status, report = self.invoke(health(), c)
+            self.assertEqual(status, 0)
+            self.assertEqual(any(f["code"] == "battery" for f in report["findings"]), warn)
+
     def test_sync_reports_new_misses_only_during_watch(self):
         for waits, misses, warn in ((0, 0, False), (3, 3, True), (20, 1, False)):
             first, last = cockpit(), cockpit(2)

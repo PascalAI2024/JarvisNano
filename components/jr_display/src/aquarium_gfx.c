@@ -41,10 +41,14 @@
 #define AQ_MAX_SPORES     128
 #define AQ_NUM_BEAMS        4
 #define AQ_NUM_LILIES       4
+#define AQ_DAPPLE_RADIUS   40
+#define AQ_DAPPLE_BANDS     5
 #define AQ_MAX_WAKES       12
 #define AQ_AMBIENT_BUBBLES 16
 #define AQ_AIR_END_Y       80  /* gradient is flat from this row onward */
 
+#define AQ_BEAT_MS         42u  /* nominal 24 fps physics step */
+#define AQ_PAUSE_MS       500u
 #define AQ_RIPPLE_MS      900u
 #define AQ_SAVOR_MS      1100u
 #define AQ_SHAKE_MS      1200u
@@ -422,6 +426,8 @@ typedef struct {
     uint16_t row_water[JR_AQ_H];
     uint16_t row_air[AQ_AIR_END_Y + 1];
     uint16_t koi_rad_lut[2][96];  /* native and panel order */
+    uint16_t lily_lut[2][256];    /* two sunlit leaf palettes, native order */
+    int8_t dapple_half[AQ_DAPPLE_RADIUS + 1][AQ_DAPPLE_BANDS];
     uint8_t  men_y[JR_AQ_W];    /* 34..128 from the top */
     int16_t  men_y_min;
     int16_t  men_y_max;
@@ -566,6 +572,22 @@ static void aq_build_terrain(uint8_t biome)
             s_aq.koi_rad_lut[0][i] = aq_lerp565(aq_rgb565(11, 82, 75), aq_rgb565(4, 29, 34), t);
         }
         s_aq.koi_rad_lut[1][i] = aq_bswap(s_aq.koi_rad_lut[0][i]);
+    }
+    if (biome == AQ_BIOME_KOI) {
+        /* The 44 px light falloff quantises to just five nonzero RGB565
+         * increments. Cache their inclusive chord ends for one quadrant. */
+        static const uint16_t outer2[AQ_DAPPLE_BANDS] = {1634, 1273, 1092, 550, 68};
+        for (int y = 0; y <= AQ_DAPPLE_RADIUS; ++y) {
+            for (int i = 0; i < AQ_DAPPLE_BANDS; ++i) {
+                const int x2 = outer2[i] - y * y;
+                s_aq.dapple_half[y][i] = x2 < 0 ? -1 : (int8_t)aq_isqrt((unsigned)x2);
+            }
+        }
+        const uint16_t shade = aq_rgb565(7, 63, 51);
+        for (int i = 0; i < 256; ++i) {
+            s_aq.lily_lut[0][i] = aq_lerp565(shade, aq_rgb565(95, 175, 90), i);
+            s_aq.lily_lut[1][i] = aq_lerp565(shade, aq_rgb565(146, 187, 84), i);
+        }
     }
 }
 
@@ -1409,12 +1431,11 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
     }
 
     const uint32_t elapsed_ms = now_ms - s_aq.prev_ms;
-    uint32_t dt_ms = elapsed_ms;
-    if (dt_ms > 126u) {
-        dt_ms = 42u; /* resume gently after sleep/pause */
-    } else if (dt_ms > 84u) {
-        dt_ms = 84u; /* integrate at most two 24 fps beats in a slow frame */
-    }
+    /* A busy tank can straddle 125 ms per frame. Hold the same two-beat
+     * physics cap throughout a slowdown and restart gently after a pause.
+     * Wall-time leases still use the unabridged elapsed_ms below. */
+    const uint32_t dt_ms = elapsed_ms > AQ_PAUSE_MS ? AQ_BEAT_MS
+                         : elapsed_ms > 2 * AQ_BEAT_MS ? 2 * AQ_BEAT_MS : elapsed_ms;
     s_aq.prev_ms = now_ms;
     s_aq.now_ms = now_ms;
 
@@ -1462,7 +1483,7 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
     }
 
     /* Scale step factor relative to nominal 42 ms (24 fps) frame, Q8 */
-    const int32_t dt_q8 = (int32_t)((dt_ms * 256u) / 42u);
+    const int32_t dt_q8 = (int32_t)((dt_ms * 256u) / AQ_BEAT_MS);
 
     /* ---- Update food pellets --------------------------------------------- */
     for (int i = 0; i < JR_AQ_MAX_PELLETS; ++i) {
@@ -1926,50 +1947,43 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
     }
 
     if (s_aq.biome == AQ_BIOME_KOI) {
-        /* Fast DDA radial emerald-jade pond gradient with 2x2 ordered dither */
+        /* Walk the two Bayer phases together, starting at odd x = 233.
+         * Mirrored samples share both radius and parity. */
         const int dy = y - JR_AQ_CY;
-        const int dy2 = dy * dy;
-        const int dx = lo - JR_AQ_CX;
-        int32_t r2 = dx * dx + dy2;
-        int step = 2 * dx + 1;
-        const int ybit = (y & 1) << 1;
-        int dith = ((lo & 1) ^ ybit) * 140 - 210;
-        const int flip = (ybit * 140 - 210) ^ ((1 ^ ybit) * 140 - 210);
+        const int even_x = dy * dy + (y & 1) * 280 - 210;
+        const int odd_x = even_x + 140;
         const uint16_t *palette = s_aq.koi_rad_lut[swap];
-        for (int x = lo; x <= JR_AQ_CX; ++x) {
-            /* Mirrored columns share radius and Bayer dither parity. */
-            int32_t r2d = r2 + dith;
-            if (r2d < 0) { r2d = 0; }
-            const int idx = (int)(r2d >> 9); /* (213² + 210) >> 9 < 96 */
-            const uint16_t c = palette[idx];
-            row[x] = row[2 * JR_AQ_CX - x] = c;
-            r2 += step;
-            step += 2;
-            dith ^= flip;
+        uint16_t *centre = row + JR_AQ_CX;
+        const int radius = hi - JR_AQ_CX;
+        centre[0] = palette[aq_max(0, odd_x) >> 9];
+        int d = 1;
+        for (; d < radius; d += 2) {
+            const uint16_t a = palette[aq_max(0, even_x + d * d) >> 9];
+            const uint16_t b = palette[aq_max(0, odd_x + (d + 1) * (d + 1)) >> 9];
+            centre[-d] = centre[d] = a;
+            centre[-d - 1] = centre[d + 1] = b;
         }
+        if (d == radius) centre[-d] = centre[d] = palette[aq_max(0, even_x + d * d) >> 9];
         /* Subtle sunlit dappled water caustics (3 soft slow pools) */
         const int t = (int)((s_aq.now_ms / 48u) & 255u);
         static const int16_t k_cx[3] = { 174, 294, 224 };
         static const int16_t k_cy[3] = { 178, 228, 296 };
-        const uint16_t dap_col = aq_rgb565(36, 118, 96);
+        static const uint16_t light[AQ_DAPPLE_BANDS] = {32, 33, 65, 97, 129};
         for (int i = 0; i < 3; ++i) {
             const int cy = k_cy[i] + ((aq_cos(t + i * 87) * 14) >> 14);
-            const int ddy = y - cy;
-            if (aq_abs(ddy) >= 44) {
-                continue;
-            }
+            const int dy_abs = aq_abs(y - cy);
+            if (dy_abs > AQ_DAPPLE_RADIUS) continue;
             const int cx = k_cx[i] + ((aq_sin(t + i * 73) * 16) >> 14);
-            const int x0 = aq_max(lo, cx - 44);
-            const int x1 = aq_min(hi, cx + 44);
-            const int ddy2 = ddy * ddy;
-            for (int x = x0; x <= x1; ++x) {
-                const int ddx = x - cx;
-                const int d2 = ddx * ddx + ddy2;
-                if (d2 < 1936) {
-                    const unsigned a = (unsigned)(((1936 - d2) * 34) >> 11);
-                    if (a > 0u) {
-                        row[x] = aq_add565(row[x], dap_col, a, swap);
-                    }
+            /* Even three overlapping lights only add (0,12,3) to water
+             * bounded by (1,20,9). All three pools stay inside the bowl. */
+            const int8_t *half = s_aq.dapple_half[dy_abs];
+            int x = 0;
+            for (int j = AQ_DAPPLE_BANDS - 1; j >= 0; --j) {
+                const uint16_t add = light[j];
+                for (; x <= half[j]; ++x) {
+                    const uint16_t a = row[cx - x], b = row[cx + x];
+                    row[cx - x] = swap ? aq_bswap(aq_bswap(a) + add) : a + add;
+                    row[cx + x] = swap ? aq_bswap(aq_bswap(b) + add) : b + add;
                 }
             }
         }
@@ -2976,7 +2990,7 @@ static void aq_render_lilies_row(uint16_t *row, int y, int lo, int hi, bool swap
         const int r2 = r * r;
         const int shadow_y = (dy - 5) * (dy - 5) * 5 >> 2;
         const int base_y = dy * dy * 5 >> 2;
-        const uint16_t sun = (i & 1) ? aq_rgb565(146, 187, 84) : aq_rgb565(95, 175, 90);
+        const uint16_t *palette = s_aq.lily_lut[i & 1];
         /* Advance the rotating slit by addition. Only the exposed crescent
          * and notch need the shadow blend; the rest is opaque leaf. */
         const int ns = l->nsin, nc = l->ncos;
@@ -2999,7 +3013,7 @@ static void aq_render_lilies_row(uint16_t *row, int y, int lo, int hi, bool swap
             int light = 116 - 2*dy - dx + aq_min(vein * 2, 14);
             if (edge < 2*r || slit < 0) light += dy < 0 ? 70 : 23;
             else if (vein < 1 && d2 > 20 && edge > r*5) light += 34;
-            const uint16_t c = aq_lerp565(aq_rgb565(7, 63, 51), sun, aq_clamp(light, 0, 255));
+            const uint16_t c = palette[aq_clamp(light, 0, 255)];
             row[x] = swap ? aq_bswap(c) : c;
         }
 

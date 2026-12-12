@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * parser). Host builds depend only on portable libc/cJSON; ESP-IDF builds use
- * heap capabilities solely to place queued WebSocket payloads in PSRAM. The
+ * heap capabilities solely to place outbound WebSocket payloads in PSRAM. The
  * SAME framer/parser behavior is exercised by the host Unity suite; only the
  * allocator placement and byte-level ws_transport adapter differ.
  *
@@ -30,38 +30,52 @@
 static const char B64[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-static char *b64_encode(const uint8_t *data, size_t len)
+static char *frame_alloc(size_t len)
 {
-    size_t olen = 4 * ((len + 2) / 3);
-    char *out = (char *)malloc(olen + 1);
-    if (!out) {
-        return NULL;
+#ifdef ESP_PLATFORM
+    char *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf != NULL) { return buf; }
+#endif
+    return malloc(len);
+}
+
+/* A blocked send has its own queue copy. Scrub each owned payload when
+ * released, including queued speech abandoned by a session reset. */
+static void frame_release(char *buf, size_t len)
+{
+    volatile char *p = buf;
+    while (len-- > 0) { *p++ = 0; }
+    free(buf);
+}
+
+static inline char *b64_triple(char *out, uint8_t a, uint8_t b, uint8_t c)
+{
+    const uint32_t n = ((uint32_t)a << 16) | ((uint32_t)b << 8) | c;
+    *out++ = B64[n >> 18];
+    *out++ = B64[(n >> 12) & 63];
+    *out++ = B64[(n >> 6) & 63];
+    *out++ = B64[n & 63];
+    return out;
+}
+
+/* Three PCM16 samples make two complete base64 groups. Pass low byte
+ * first on every host without staging a second copy of the microphone. */
+static char *b64_encode_pcm(char *out, const jr_pcm_t *pcm, size_t samples)
+{
+    while (samples >= 3) {
+        const uint16_t a = pcm[0], b = pcm[1], c = pcm[2];
+        out = b64_triple(out, a, a >> 8, b);
+        out = b64_triple(out, b >> 8, c, c >> 8);
+        samples -= 3;
+        pcm += 3;
     }
-    size_t i = 0, o = 0;
-    while (i + 3 <= len) {
-        uint32_t n = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) |
-                     (uint32_t)data[i + 2];
-        i += 3;
-        out[o++] = B64[(n >> 18) & 63];
-        out[o++] = B64[(n >> 12) & 63];
-        out[o++] = B64[(n >> 6) & 63];
-        out[o++] = B64[n & 63];
+    if (samples) {
+        const uint16_t a = pcm[0], b = samples == 2 ? pcm[1] : 0;
+        out = b64_triple(out, a, a >> 8, b);
+        if (samples == 2) { out = b64_triple(out, b >> 8, 0, 0); }
+        out[-1] = '=';
+        if (samples == 2) { out[-2] = '='; }
     }
-    size_t rem = len - i;
-    if (rem == 1) {
-        uint32_t n = (uint32_t)data[i] << 16;
-        out[o++] = B64[(n >> 18) & 63];
-        out[o++] = B64[(n >> 12) & 63];
-        out[o++] = '=';
-        out[o++] = '=';
-    } else if (rem == 2) {
-        uint32_t n = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8);
-        out[o++] = B64[(n >> 18) & 63];
-        out[o++] = B64[(n >> 12) & 63];
-        out[o++] = B64[(n >> 6) & 63];
-        out[o++] = '=';
-    }
-    out[o] = '\0';
     return out;
 }
 
@@ -423,32 +437,39 @@ char *jr_gemini_build_ask_user_response(const char *call_id, const char *answer)
     return frame;
 }
 
+/* The only variable fields are decimal digits and the base64 alphabet.
+ * Encode straight into one owned frame, independent of the receive pump. */
+static char *build_audio_chunk(const jr_pcm_t *pcm, size_t samples, uint32_t rate,
+                               size_t *len)
+{
+    static const char prefix[] =
+        "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=%u\",\"data\":\"";
+    static const char suffix[] = "\"}}}";
+    /* Reserve ten digits for a uint32 rate and room for the final NUL.
+     * Check all arithmetic before reading any samples. */
+    const size_t header_cap = sizeof(prefix) - 2u + 10u;
+    const size_t fixed = header_cap - 1u + sizeof(suffix);
+    const size_t tail = (samples % 3u) * 4u;
+    if ((!pcm && samples) || samples / 3u > (SIZE_MAX - fixed - tail) / 8u) {
+        return NULL;
+    }
+    char *json = frame_alloc(fixed + (samples / 3u) * 8u + tail);
+    if (!json) { return NULL; }
+    const int n = snprintf(json, header_cap, prefix, (unsigned)rate);
+    if (n < 0 || (size_t)n >= header_cap) {
+        free(json);
+        return NULL;
+    }
+    char *end = b64_encode_pcm(json + n, pcm, samples);
+    memcpy(end, suffix, sizeof(suffix));
+    *len = (size_t)(end - json) + sizeof(suffix) - 1u;
+    return json;
+}
+
 char *jr_gemini_build_audio_chunk(const jr_pcm_t *pcm, size_t samples, uint32_t rate)
 {
-    size_t nbytes = samples * sizeof(int16_t);
-    uint8_t *le = (uint8_t *)malloc(nbytes ? nbytes : 1);
-    if (!le) { return NULL; }
-    for (size_t i = 0; i < samples; i++) {
-        uint16_t s = (uint16_t)pcm[i];
-        le[2 * i]     = (uint8_t)(s & 0xff);
-        le[2 * i + 1] = (uint8_t)((s >> 8) & 0xff);
-    }
-    char *b64 = b64_encode(le, nbytes);
-    free(le);
-    if (!b64) { return NULL; }
-
-    cJSON *root = cJSON_CreateObject();
-    if (!root) { free(b64); return NULL; }
-    cJSON *ri = cJSON_AddObjectToObject(root, "realtimeInput");
-    cJSON *audio = cJSON_AddObjectToObject(ri, "audio");
-    char mime[40];
-    snprintf(mime, sizeof(mime), "audio/pcm;rate=%u", (unsigned)rate);
-    cJSON_AddStringToObject(audio, "mimeType", mime);
-    cJSON_AddStringToObject(audio, "data", b64);
-    free(b64);
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return json;
+    size_t len;
+    return build_audio_chunk(pcm, samples, rate, &len);
 }
 
 /* ======================================================================== *
@@ -843,17 +864,6 @@ static void feed_tx(jr_gemini_client_t *c, jr_err_t r)
     }
 }
 
-static char *txq_alloc(size_t len)
-{
-#ifdef ESP_PLATFORM
-    char *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (buf != NULL) {
-        return buf;
-    }
-#endif
-    return malloc(len);
-}
-
 /* Enqueue a (possibly partial) frame; drop-newest at the bounded depth, on
  * oversize input, or on allocation failure. */
 static void txq_enqueue(jr_gemini_client_t *c, const char *data, size_t len,
@@ -863,7 +873,7 @@ static void txq_enqueue(jr_gemini_client_t *c, const char *data, size_t len,
         c->live.tx_drops++;
         return;
     }
-    char *copy = txq_alloc(len);
+    char *copy = frame_alloc(len);
     if (copy == NULL) {
         c->live.tx_drops++;
         return;
@@ -886,7 +896,7 @@ jr_err_t jr_gemini_flush(jr_gemini_client_t *c)
                                                   f->len - f->off);
         switch (r.kind) {
         case JR_WS_TX_OK:
-            free(f->buf);
+            frame_release(f->buf, f->len);
             f->buf = NULL;
             f->len = 0;
             f->off = 0;
@@ -927,7 +937,7 @@ void jr_gemini_reset_tx(jr_gemini_client_t *c)
     }
     while (c->depth > 0) {
         jr_gemini_txframe_t *f = &c->txq[c->head];
-        free(f->buf);
+        frame_release(f->buf, f->len);
         f->buf = NULL;
         f->len = 0;
         f->off = 0;
@@ -1146,10 +1156,11 @@ static jr_err_t rvc_connect(void *ctx)
 static jr_err_t rvc_send_audio(void *ctx, const jr_pcm_t *frame, size_t samples)
 {
     jr_gemini_client_t *c = (jr_gemini_client_t *)ctx;
-    char *json = jr_gemini_build_audio_chunk(frame, samples, JR_GEMINI_TX_RATE);
+    size_t len;
+    char *json = build_audio_chunk(frame, samples, JR_GEMINI_TX_RATE, &len);
     if (!json) { return JR_ERR_NO_MEM; }
-    jr_err_t r = jr_gemini_send_frame(c, json, strlen(json));
-    free(json);
+    jr_err_t r = jr_gemini_send_frame(c, json, len);
+    frame_release(json, len);
     return r;
 }
 

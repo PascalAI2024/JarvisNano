@@ -10,6 +10,10 @@
 #include <strings.h>
 #include "cJSON.h"
 #include "jr_ports/input.h"
+enum { DISPLAY_MAX_FISH = JR_AQ_MAX_FISH };
+#undef JR_AQ_MAX_FISH
+#include "jr_core/aquarium.h"
+_Static_assert(DISPLAY_MAX_FISH == JR_AQ_MAX_FISH, "tank and display capacity must agree");
 #include "jr_core/desk_mode.h"
 #include "jr_core/mood.h"
 #include "jr_core/session.h"
@@ -23,13 +27,70 @@ static _Atomic bool s_voice_privacy_paused, s_flip_muted;
 static _Atomic int s_voice_control_request;
 static _Atomic bool s_touch_challenge_active, s_ota_active;
 static uint32_t s_demo_start_ms, s_ask_tap_grace_ms, s_last_tap_ms;
-static bool reef, lease, tilt_available;
+static bool lease, tilt_available;
+static _Atomic bool s_reef_repeat;
+static _Atomic bool s_aquarium_active;
+static jr_aq_tank_t s_aquarium, stored_tank;
+static SemaphoreHandle_t s_aquarium_lock;
+static uint32_t s_aquarium_last_save_ms;
 static int tilt_x, tilt_y;
 static unsigned cue_count;
 
 static bool operator_mode_active(uint32_t now) { (void)now; return lease; }
-static bool app_aquarium_is_active(void) { return reef; }
-static void app_aquarium_set_active(bool on) { reef = on; }
+static bool app_aquarium_is_active(void) { return s_aquarium_active; }
+static void app_aquarium_sync_active(void);
+static void app_aquarium_set_active(bool on)
+{
+    s_aquarium_active = on;
+    atomic_store(&s_reef_repeat, false);
+    app_aquarium_sync_active();
+}
+static uint8_t app_aquarium_wall_hour(void) { return 12U; }
+static uint32_t app_aquarium_now_epoch_s(void) { return 1000U; }
+static void app_play_soft_cue(jr_cue_kind_t kind) { CHECK(kind == JR_CUE_TICK, "feed cue"); }
+
+typedef int nvs_handle_t;
+enum { NVS_READWRITE = 1 };
+static unsigned opens, commits, closes;
+static bool fail_commit;
+static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h)
+{
+    CHECK(!strcmp(ns, "app") && mode == NVS_READWRITE, "Reef namespace");
+    if (jr_display_aquarium_visible()) {
+        const jr_display_aq_state_t *scene = &s_aq_snap[atomic_load(&s_aq_slot) & AQ_INDEX];
+        CHECK(scene->biome == s_aquarium.biome && scene->fish_count == s_aquarium.fish_count &&
+              scene->fish[0].hunger == s_aquarium.fish[0].hunger, "publish before flash I/O");
+        CHECK(atomic_load(&s_aq_tap_wr) == s_aquarium.total_feeds, "queue pellets before flash I/O");
+    }
+    *h = ++opens;
+    return ESP_OK;
+}
+static esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *buf, size_t bytes)
+{
+    CHECK(h == (int)opens && !strcmp(key, "aq_tank") &&
+          jr_aq_blob_unpack(&stored_tank, buf, bytes) && stored_tank.biome == s_aquarium.biome &&
+          stored_tank.total_feeds == s_aquarium.total_feeds, "persist current tank in existing format");
+    return ESP_OK;
+}
+static esp_err_t nvs_commit(nvs_handle_t h)
+{
+    ++commits;
+    CHECK(h == (int)opens, "commit open tank handle");
+    return fail_commit ? ESP_FAIL : ESP_OK;
+}
+static void nvs_close(nvs_handle_t h) { CHECK(h == (int)opens, "close tank handle"); ++closes; }
+static bool reef_busy;
+static BaseType_t reef_take(SemaphoreHandle_t lock, TickType_t wait)
+{
+    CHECK(lock == s_aquarium_lock, "use the tank lock");
+    if (reef_busy && app_aquarium_is_active() != jr_display_aquarium_active()) {
+        CHECK(wait == 0, "contended screen changes must never wait for flash");
+    }
+    return !reef_busy;
+}
+#define xSemaphoreTake reef_take
+__PRODUCTION_REEF__
+#undef xSemaphoreTake
 static void ui_cue(jr_cue_kind_t kind, bool physical)
 {
     (void)kind;
@@ -281,7 +342,7 @@ static void test_launcher(void)
           s_last_tap_ms == 0, "Apps wins over double-tap Home");
     atomic_store(&s_apps_visible, 0);  /* compositor has settled on page 0 */
     CHECK(shell_apps_input(&event, true, 1100) && jr_display_apps_page() == 0 &&
-          !reef, "rapid second tap never selects Reef under the button");
+          !s_aquarium_active, "rapid second tap never selects Reef under the button");
     event.x = 24;
     event.y = 174;
     CHECK(shell_apps_input(&event, true, 1200) && jr_display_apps_page() == 0,
@@ -330,8 +391,8 @@ static void test_launcher(void)
                   "rapid repeat cannot leave the new preset");
             jr_desk_set_normal(&s_desk_mode);
         } else if (i == 2) {
-            CHECK(reef, "Reef opened");
-            reef = false;
+            CHECK(s_aquarium_active, "Reef opened");
+            s_aquarium_active = false;
         } else if (i == 8) {
             CHECK(sp_shade_open(), "Controls opened");
         } else {
@@ -397,7 +458,7 @@ static void test_launcher_tilt(void)
     lean_for(160, 400, true, 5);
     CHECK(!lean_for(480, 400, true, 5), "ringing timer owns input");
     s_timers.slots[0].state = JR_TIMER_IDLE;
-    CHECK(!reef && s_desk_mode.mode == JR_DESK_NORMAL && s_voice_privacy_paused &&
+    CHECK(!s_aquarium_active && s_desk_mode.mode == JR_DESK_NORMAL && s_voice_privacy_paused &&
           cue_count == cues, "tilt cannot launch, unmute or beep");
     reset_nav();
 }
@@ -473,7 +534,7 @@ static void nav_request(const char *args, jr_tool_status_t expected, const char 
     const jr_watch_style_t dial = jr_display_watch_style();
     const uint32_t nav = s_nav_word, glance = s_glance_until_ms, last = last_lesson_ms;
     const int cursor = lesson, caption = s_caption_on;
-    const bool was_reef = reef, gist = jr_display_gist_active();
+    const bool was_reef = s_aquarium_active, gist = jr_display_gist_active();
     const jr_command_t cmd = { .tool_args = args,
         .session_gen = s_app.orch.session.session_gen - (expected == JR_TOOL_STATUS_STALE) };
     local_tool_result_t result = {0};
@@ -508,7 +569,7 @@ static void nav_request(const char *args, jr_tool_status_t expected, const char 
                            expected == JR_TOOL_STATUS_UNAVAILABLE ? "screen_busy" : "invalid_glass";
         CHECK(code && !strcmp(code, want), "%s: expected %s", label, want);
         CHECK(s_nav_word == nav && s_glance_until_ms == glance && s_caption_on == caption &&
-              reef == was_reef && jr_display_gist_active() == gist && lesson == cursor &&
+              s_aquarium_active == was_reef && jr_display_gist_active() == gist && lesson == cursor &&
               last_lesson_ms == last && jr_display_watch_style() == dial && style_writes == writes &&
               !s_glass_poke_req && s_mood.mood == JR_MOOD_DREAM, "%s: rejection has no effects", label);
     }
@@ -527,7 +588,7 @@ static void test_voice_tour(void)
     s_app.orch.session.session_gen = 17;
     jr_desk_set_normal(&s_desk_mode);
     s_timers = (jr_timer_bank_t){0};
-    lease = reef = false;
+    lease = s_aquarium_active = false;
     nav_now = 1000;
     CHECK(!navigation_busy(nav_now) && voice_tour_steps() == 9, "ready for nine guided screens");
     const unsigned cues = cue_count, writes = style_writes;
@@ -546,7 +607,7 @@ static void test_voice_tour(void)
     NAV("next", "reef", 7, "feed");
     NAV("next", "controls", 8, "Volume");
     NAV("next", "jarvis", 9, "complete");
-    CHECK(!reef && !s_voice_privacy_paused && !s_flip_muted && cue_count == cues &&
+    CHECK(!s_aquarium_active && !s_voice_privacy_paused && !s_flip_muted && cue_count == cues &&
           style_writes == writes && s_desk_mode.mode == JR_DESK_NORMAL, "tour only visits screens");
     INVALID(SCREEN("repeat"));
     NAV("next", "watch", 0, NULL);
@@ -667,6 +728,111 @@ static void test_orientation(void)
     tilt_available = false;
 }
 
+static uint32_t last_pellet(void)
+{
+    return atomic_load(&s_aq_tap_ring[(atomic_load(&s_aq_tap_wr) - 1U) & 3U]);
+}
+
+static void test_reef_taps(void)
+{
+    reset_nav();
+    s_aquarium_lock = xSemaphoreCreateMutex();
+    jr_aq_init_default(&s_aquarium, app_aquarium_now_epoch_s());
+    reef_busy = true;
+    app_aquarium_set_active(true);
+    CHECK(!jr_display_aquarium_active(), "leave hidden while the save owns the tank");
+    app_aquarium_set_active(false);
+    reef_busy = false;
+    app_aquarium_sync_active();
+    CHECK(!jr_display_aquarium_active(), "close cancels pending open");
+    reef_busy = true;
+    app_aquarium_set_active(true);
+    reef_busy = false;
+    app_aquarium_sync_active();
+    CHECK(jr_display_aquarium_active(), "next input loop retries once flash releases the tank");
+    jr_input_event_t ev = { .kind = JR_INPUT_TAP, .x = 96, .y = 215 };
+    s_last_tap_ms = 950;
+    shell_reef_tap(&ev, true, 1000);
+    CHECK(!s_aquarium.total_feeds && s_aquarium_active && !s_last_tap_ms,
+          "first frame pending, no hidden feed or Home");
+    CHECK(app_aquarium_feed(ev.x, ev.y, true) < 0 && !opens, "hidden target refused under lock");
+    const uint32_t visit = atomic_load(&s_aq_slot) & ~AQ_INDEX;
+    atomic_store(&s_aq_visible, visit);
+    const size_t baseline = s_stub_heap_bytes;
+    s_stub_malloc_fail = 1;
+    shell_reef_tap(&ev, true, 1100);
+    CHECK(s_aquarium.total_feeds == 1 && last_pellet() == (0x80000000U | (215U << 12) | 96U),
+          "first tap feeds immediately");
+    CHECK(commits == 1 && s_stub_heap_bytes == baseline, "still persists without PSRAM");
+    ev.x = 365;
+    shell_reef_tap(&ev, true, 1200);
+    CHECK(s_aquarium.total_feeds == 2 && (last_pellet() & 4095U) == 365 && s_aquarium_active,
+          "tap the other side without leaving");
+    ev.y = 285;
+    shell_reef_tap(&ev, true, 1300);
+    CHECK(s_aquarium.total_feeds == 3 && ((last_pellet() >> 12) & 4095U) == 285 &&
+          s_aquarium_active, "vertical separation counts too");
+    shell_reef_tap(&ev, false, 1400);
+    shell_reef_tap(&ev, true, 1500);
+    CHECK(s_aquarium.total_feeds == 5 && s_aquarium_active,
+          "physical and synthetic taps cannot form a double-tap");
+    jr_display_nav_shade(true);
+    shell_reef_tap(&ev, true, 1550);
+    CHECK(s_aquarium.total_feeds == 5 && s_aquarium_active, "opening the shade blocks a pending exit");
+    jr_display_nav_shade(false);
+    reef_busy = true;
+    shell_reef_tap(&ev, true, 1600);
+    reef_busy = false;
+    shell_reef_tap(&ev, true, 1700);
+    CHECK(s_aquarium.total_feeds == 6 && s_aquarium_active, "busy tank allows immediate retry");
+    ev.emitted_ms = 2100;
+    shell_reef_tap(&ev, true, 2600);
+    ev.emitted_ms = 2500;
+    shell_reef_tap(&ev, true, 2600);
+    CHECK(s_aquarium.total_feeds == 8 && s_aquarium_active,
+          "delayed dispatch keeps the original 400 ms boundary");
+    ev.emitted_ms = UINT32_MAX - 80U;
+    shell_reef_tap(&ev, true, 70);
+    ev.emitted_ms = 60;
+    ev.x -= 10;
+    shell_reef_tap(&ev, true, 70);
+    CHECK(s_aquarium.total_feeds == 9 && !s_aquarium_active && !s_last_tap_ms,
+          "near repeat exits once across clock wrap");
+    CHECK(commits == 9 && s_stub_heap_bytes == baseline + 2U * JR_AQ_BLOB_MAX,
+          "every feed persists, scratch space stays bounded");
+    app_aquarium_publish_locked();
+    CHECK(!jr_display_aquarium_visible(), "closing withdraws the visible target");
+    const uint32_t rev = s_data_rev;
+    app_aquarium_publish_locked();
+    CHECK(rev == s_data_rev, "hidden tank does not wake display");
+    app_aquarium_set_active(true);
+    app_aquarium_publish_locked();
+    atomic_store(&s_aq_visible, visit); /* An old frame completes after reopening. */
+    CHECK(!jr_display_aquarium_visible() && !last_pellet(),
+          "a late frame cannot restore an old target or replay pellets");
+    CHECK(app_aquarium_feed(ev.x, ev.y, true) < 0 && opens == 9,
+          "a targeted feed waits for a frame of the current visit");
+    atomic_store(&s_aq_visible, atomic_load(&s_aq_slot) & ~AQ_INDEX);
+    CHECK(jr_display_aquarium_visible(), "first fresh frame restores the target");
+    app_aquarium_step_biome(1);
+    CHECK(commits == 10 && stored_tank.biome == JR_AQ_BIOME_ABYSS, "save changed habitat");
+    app_aquarium_set_biome(JR_AQ_BIOME_ABYSS);
+    CHECK(opens == 10, "identical image skips opening flash");
+    uint32_t before = s_aquarium_last_save_ms;
+    s_fake_us += 1000000;
+    fail_commit = true;
+    app_aquarium_set_biome(JR_AQ_BIOME_KOI);
+    CHECK(commits == 11 && s_aquarium_last_save_ms == before, "failed commit leaves timestamp intact");
+    fail_commit = false;
+    app_aquarium_set_biome(JR_AQ_BIOME_KOI);
+    CHECK(commits == 12 && s_aquarium_last_save_ms != before, "retry failed commit");
+    app_aquarium_set_active(false);
+    app_aquarium_publish_locked();
+    CHECK(app_aquarium_feed(0, 0, false) > 0 && s_aq_tap_wr == 9 && commits == 13 &&
+          opens == closes, "background feeding saves without queuing pellets");
+    reset_nav();
+}
+
 int main(void)
 {
     test_detail_down_retains_panel();
@@ -680,6 +846,7 @@ int main(void)
     test_voice_tour();
     test_voice_navigation_rejections();
     test_orientation();
+    test_reef_taps();
     if (g_failures) {
         printf("%d failure(s) of %d checks\n", g_failures, g_checks);
         return 1;

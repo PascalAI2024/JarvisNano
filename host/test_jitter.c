@@ -305,6 +305,60 @@ static jr_pb_pass_t feed(jr_pb_gate_t *g, uint32_t now, size_t avail, bool tail)
     return jr_pb_step(g, now, avail, 768u, tail, 600u, -1);
 }
 
+static void test_playback_burst_wakes_on_first_write_and_preroll_only(void)
+{
+    jr_pb_gate_t g = {0};
+    size_t level = 0, drained = 0;
+    unsigned wakes = 0;
+    /* A 1024 ms burst. Service notifications immediately, then let the
+     * first DAC write pace the consumer while the burst finishes. */
+    for (unsigned i = 1; i <= 32; ++i) {
+        jr_pb_queued(&g, 768, false);
+        const bool wake = jr_pb_needs_wake(&g, level, 768, true);
+        level += 768;
+        if (!wake) continue;
+        ++wakes;
+        jr_pb_pass_t p = feed(&g, i, level, false);
+        if (i == 1) {
+            TEST_ASSERT_EQUAL_UINT(0, p.take);
+            TEST_ASSERT_TRUE(p.wait_ms > 0);
+        } else {
+            TEST_ASSERT_EQUAL_UINT(19, i); /* first write past 600 ms */
+            TEST_ASSERT_TRUE(p.full);
+        }
+        drained += p.take;
+        level -= p.take;
+    }
+    TEST_ASSERT_EQUAL_UINT(2, wakes);
+    while (level) {
+        const size_t take = feed(&g, 32, level, true).take;
+        TEST_ASSERT_EQUAL_UINT(768, take);
+        drained += take;
+        level -= take;
+    }
+    TEST_ASSERT_EQUAL_UINT(32 * 768, drained);
+    TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, 0, 1, true));
+}
+
+static void test_playback_refill_wakes_at_target_or_completion_and_retries_power(void)
+{
+    jr_pb_gate_t g = {.phase = PB_PLAYING};
+    feed(&g, 1000, 0, true);
+    TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, 0, 96, true));
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1500, 96, false).take);
+    const size_t target = 400 * 24;
+    TEST_ASSERT_FALSE(jr_pb_needs_wake(&g, 96, target - 97, true));
+    TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, target - 1, 1, true));
+    TEST_ASSERT_FALSE(jr_pb_needs_wake(&g, target, 1, true));
+    TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, 96, 1, false));
+    TEST_ASSERT_FALSE(jr_pb_needs_wake(&g, 96, 0, false));
+    /* A short final packet still releases the gate without a full lead. */
+    TEST_ASSERT_TRUE(jr_pb_complete(&g, 96));
+    TEST_ASSERT_EQUAL_UINT(96, feed(&g, 1510, 96, false).take);
+    jr_pb_queued(&g, 800, true);
+    TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, 0, 800, true));
+}
+
 static void test_playback_bridges_only_a_live_dac_tail(void)
 {
     jr_pb_gate_t g = {0};
@@ -428,6 +482,8 @@ static void test_playback_ring_copy_preserves_order_across_every_split(void)
 /* ---- registration (called from test_core.c main, inside UNITY_BEGIN/END) ---- */
 void jitter_tests_run(void)
 {
+    RUN_TEST(test_playback_burst_wakes_on_first_write_and_preroll_only);
+    RUN_TEST(test_playback_refill_wakes_at_target_or_completion_and_retries_power);
     RUN_TEST(test_playback_bridges_only_a_live_dac_tail);
     RUN_TEST(test_playback_real_gap_rebuilds_lead_and_respects_pins);
     RUN_TEST(test_playback_terminal_drains_once_and_never_primes_next_reply);

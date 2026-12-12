@@ -1058,6 +1058,7 @@ static size_t pb_enqueue(const int16_t *frame, size_t samples,
                          bool diagnostic)
 {
     size_t accepted = 0;
+    bool wake = false;
     portENTER_CRITICAL(&s_pb_lock);
     /* Recheck under the ring lock so a normal writer that raced the chirp flag
      * cannot interleave with its all-or-nothing enqueue. */
@@ -1082,9 +1083,11 @@ static size_t pb_enqueue(const int16_t *frame, size_t samples,
         s_pb_tail = (s_pb_tail + take) % PB_RING_SAMPLES;
         accepted = take;
         jr_pb_queued(&s_pb_gate, take, diagnostic);
+        wake = jr_pb_needs_wake(&s_pb_gate, level, take,
+                                atomic_load(&s_dac_open) && atomic_load(&s_pa_on));
     }
     portEXIT_CRITICAL(&s_pb_lock);
-    if (accepted > 0 && s_feeder != NULL) xTaskNotifyGive(s_feeder);
+    if (wake && s_feeder != NULL) xTaskNotifyGive(s_feeder);
     return accepted;
 }
 
@@ -1283,7 +1286,7 @@ static void feeder_task(void *arg)
         if (pass.wait_ms) {
             atomic_store(&s_pb_live_rms, 0u);
             pb_spec_clear_if_active();
-            /* Arrival or end of generation wakes us immediately. Keep a
+            /* Reaching the target or end of generation wakes us. Keep a
              * bounded backstop for a stalled stream without a terminal. */
             const uint32_t wait_ms = pass.wait_ms < 100u ? pass.wait_ms : 100u;
             const TickType_t wait_ticks = pdMS_TO_TICKS(wait_ms);

@@ -180,6 +180,8 @@ typedef struct {
     uint32_t flush_errors;
     uint32_t actual_fps;      /* vendor engine rate used by health and OTA */
     uint32_t render_fps_x10;  /* compositor frame starts/s in tenths, 0 at rest */
+    uint32_t motion_intervals; /* adjacent frames in the same active animation */
+    uint32_t motion_slow;      /* subset with start-to-start delay >= 200 ms */
     uint32_t current_asset_bytes;
     uint32_t free_psram_bytes;
     uint32_t task_stack_hwm;
@@ -978,7 +980,7 @@ void jr_display_gist_show(const jr_display_gist_t *gist);
 void jr_display_gist_dismiss(void);
 bool jr_display_gist_active(void);
 
-/* Glass 3.7+: Nano Reef Virtual Aquarium (lock-free double-buffered snapshot). */
+/* Nano Reef. One serialized publisher and one render task. */
 typedef struct {
     uint8_t  species;      /* 0=clown, 1=tang, 2=tetra, 3=koi, 4=mandarin, 5=jelly, 6=manta, 7=seahorse */
     uint8_t  stage;        /* 0=fry, 1=juvenile, 2=adult, 3=elder */

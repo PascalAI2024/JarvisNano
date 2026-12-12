@@ -2099,6 +2099,9 @@ void desk_mode_apply_now(const desk_mode_req_t *req, uint32_t now_ms,
 /* ---- Glass 3.7+: Nano Reef Persistent Virtual Aquarium ------------------ */
 static jr_aq_tank_t s_aquarium;
 static _Atomic bool s_aquarium_active;
+/* Only the input loop arms a repeat. A remote screen or habitat change
+ * can cancel it without touching the loop's contact coordinates. */
+static _Atomic bool s_reef_repeat;
 static SemaphoreHandle_t s_aquarium_lock;
 static uint32_t s_aquarium_last_save_ms;
 
@@ -2123,9 +2126,14 @@ static uint8_t app_aquarium_wall_hour(void)
 
 static void app_aquarium_publish_locked(void)
 {
+    if (!atomic_load(&s_aquarium_active)) {
+        /* Clearing an already hidden Reef leaves the presenter asleep. */
+        jr_display_aquarium_set(NULL);
+        return;
+    }
     jr_display_aq_state_t st;
     memset(&st, 0, sizeof(st));
-    st.active = atomic_load(&s_aquarium_active);
+    st.active = true;
     st.biome = (s_aquarium.biome < JR_AQ_BIOME_COUNT) ? s_aquarium.biome : 0U;
     st.coral_level = jr_aq_coral_level(&s_aquarium);
     st.algae = s_aquarium.algae <= 100U ? s_aquarium.algae : 100U;
@@ -2144,33 +2152,54 @@ static void app_aquarium_publish_locked(void)
     }
     st.fish_count = n;
     jr_display_aquarium_set(&st);
+    /* Closing never waits for this lock. An open already in progress
+     * must not leave a background tank on the next screen. */
+    if (!atomic_load(&s_aquarium_active)) jr_display_aquarium_set(NULL);
 }
 
 static void app_aquarium_save_locked(void)
 {
-    uint8_t *buf = heap_caps_calloc(1, JR_AQ_BLOB_MAX,
-                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (buf == NULL) {
-        buf = calloc(1, JR_AQ_BLOB_MAX);
+    /* The tank lock serializes every save. Reuse one PSRAM allocation for
+     * the next image and the exact bytes of the last successful commit. */
+    static uint8_t *images;
+    static size_t saved_len;
+    if (images == NULL) {
+        images = heap_caps_malloc(2U * JR_AQ_BLOB_MAX,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
+    uint8_t *buf = images != NULL ? images : malloc(JR_AQ_BLOB_MAX);
     if (buf == NULL) {
         return;
     }
     const size_t packed = jr_aq_blob_pack(&s_aquarium, buf, JR_AQ_BLOB_MAX);
+    if (images != NULL && packed > 0U && saved_len == packed &&
+        memcmp(buf, images + JR_AQ_BLOB_MAX, packed) == 0) {
+        return;
+    }
     if (packed > 0U) {
         nvs_handle_t h;
-        if (nvs_open("app", NVS_READWRITE, &h) == ESP_OK) {
-            const esp_err_t err = nvs_set_blob(h, "aq_tank", buf, packed);
+        esp_err_t err = nvs_open("app", NVS_READWRITE, &h);
+        if (err == ESP_OK) {
+            err = nvs_set_blob(h, "aq_tank", buf, packed);
             if (err == ESP_OK) {
-                (void)nvs_commit(h);
-                s_aquarium_last_save_ms = (uint32_t)(esp_timer_get_time() / 1000);
-            } else {
-                ESP_LOGW(TAG, "aquarium: NVS write failed: %s", esp_err_to_name(err));
+                err = nvs_commit(h);
             }
             nvs_close(h);
         }
+        if (err == ESP_OK) {
+            if (images != NULL) {
+                memcpy(images + JR_AQ_BLOB_MAX, buf, packed);
+                saved_len = packed;
+            }
+            s_aquarium_last_save_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        } else {
+            saved_len = 0U;  /* A failed commit leaves flash contents uncertain. */
+            ESP_LOGW(TAG, "aquarium: NVS save failed: %s", esp_err_to_name(err));
+        }
     }
-    free(buf);
+    if (images == NULL) {
+        free(buf);
+    }
 }
 
 static void app_aquarium_init(void)
@@ -2224,12 +2253,12 @@ static void app_aquarium_tick(uint32_t now_ms)
     }
     const uint32_t prev_tick = s_aquarium.last_tick_epoch_s;
     jr_aq_advance_time(&s_aquarium, app_aquarium_now_epoch_s());
+    app_aquarium_publish_locked();
     if (s_aquarium.last_tick_epoch_s != prev_tick &&
         (s_aquarium_last_save_ms == 0U ||
          (uint32_t)(now_ms - s_aquarium_last_save_ms) >= 900000U)) {
         app_aquarium_save_locked();
     }
-    app_aquarium_publish_locked();
     xSemaphoreGive(s_aquarium_lock);
 }
 
@@ -2238,8 +2267,26 @@ bool app_aquarium_is_active(void)
     return atomic_load(&s_aquarium_active);
 }
 
+/* A background save can own the tank during a screen change. Keep input
+ * responsive and let the voice loop retry until the display catches up. */
+static void app_aquarium_sync_active(void)
+{
+    const bool active = atomic_load(&s_aquarium_active);
+    if (active == jr_display_aquarium_active()) {
+        return;
+    }
+    if (!active) {
+        jr_display_aquarium_set(NULL);
+    } else if (s_aquarium_lock != NULL && xSemaphoreTake(s_aquarium_lock, 0) == pdTRUE) {
+        jr_aq_advance_time(&s_aquarium, app_aquarium_now_epoch_s());
+        app_aquarium_publish_locked();
+        xSemaphoreGive(s_aquarium_lock);
+    }
+}
+
 void app_aquarium_set_active(bool active)
 {
+    atomic_store(&s_reef_repeat, false);
     if (active) {
         desk_mode_snap_t ds = {0};
         desk_mode_snapshot(&ds);
@@ -2253,23 +2300,8 @@ void app_aquarium_set_active(bool active)
         (void)jr_display_set_render_fps(RENDER_FPS_LIVE);
         atomic_store(&s_glass_poke_req, true);
     }
-    if (s_aquarium_lock != NULL &&
-        xSemaphoreTake(s_aquarium_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (active) {
-            jr_aq_advance_time(&s_aquarium, app_aquarium_now_epoch_s());
-        }
-        atomic_store(&s_aquarium_active, active);
-        app_aquarium_publish_locked();
-        xSemaphoreGive(s_aquarium_lock);
-    } else {
-        atomic_store(&s_aquarium_active, active);
-        if (!active) {
-            jr_display_aq_state_t off;
-            memset(&off, 0, sizeof(off));
-            off.active = false;
-            jr_display_aquarium_set(&off);
-        }
-    }
+    atomic_store(&s_aquarium_active, active);
+    app_aquarium_sync_active();
 }
 
 void app_aquarium_step_biome(int dir)
@@ -2279,8 +2311,9 @@ void app_aquarium_step_biome(int dir)
         return;
     }
     jr_aq_step_biome(&s_aquarium, dir);
-    app_aquarium_save_locked();
+    atomic_store(&s_reef_repeat, false);
     app_aquarium_publish_locked();
+    app_aquarium_save_locked();
     xSemaphoreGive(s_aquarium_lock);
 }
 
@@ -2292,8 +2325,9 @@ void app_aquarium_set_biome(jr_aq_biome_t biome)
         return;
     }
     jr_aq_set_biome(&s_aquarium, biome);
-    app_aquarium_save_locked();
+    atomic_store(&s_reef_repeat, false);
     app_aquarium_publish_locked();
+    app_aquarium_save_locked();
     xSemaphoreGive(s_aquarium_lock);
 }
 
@@ -2303,14 +2337,21 @@ int app_aquarium_feed(uint16_t tap_x, uint16_t tap_y, bool from_tap)
         xSemaphoreTake(s_aquarium_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return -1;
     }
+    /* The visible tank may have closed while a targeted feed waited for
+     * the lock. Voice and standard deck feeds still work in the background. */
+    if (from_tap && !jr_display_aquarium_visible()) {
+        xSemaphoreGive(s_aquarium_lock);
+        return -1;
+    }
     const uint8_t fed = jr_aq_feed(&s_aquarium, app_aquarium_now_epoch_s());
-    app_aquarium_save_locked();
     app_aquarium_publish_locked();
-    xSemaphoreGive(s_aquarium_lock);
-    /* A voice or CLI feed while away must not replay pellets on next open. */
+    /* Queue pellets before touching flash. A background voice or CLI feed
+     * must not replay them on next open. */
     if (jr_display_aquarium_visible()) {
         jr_display_aquarium_tap(from_tap ? tap_x : 233U, from_tap ? tap_y : 180U);
     }
+    app_aquarium_save_locked();
+    xSemaphoreGive(s_aquarium_lock);
     app_play_soft_cue(JR_CUE_TICK);
     return fed;
 }
@@ -2322,8 +2363,8 @@ void app_aquarium_clean(void)
         return;
     }
     jr_aq_clean(&s_aquarium);
-    app_aquarium_save_locked();
     app_aquarium_publish_locked();
+    app_aquarium_save_locked();
     xSemaphoreGive(s_aquarium_lock);
 }
 
@@ -2341,8 +2382,8 @@ void app_aquarium_reward(uint16_t pearls, uint16_t coral_bonus)
     }
     jr_aq_reward_productivity(&s_aquarium, pearls, coral_bonus,
                               app_aquarium_now_epoch_s());
-    app_aquarium_save_locked();
     app_aquarium_publish_locked();
+    app_aquarium_save_locked();
     xSemaphoreGive(s_aquarium_lock);
     ESP_LOGI(TAG, "aquarium: reward +%u pearls +%u coral_xp",
              (unsigned)pearls, (unsigned)coral_bonus);
@@ -2377,8 +2418,8 @@ int app_aquarium_add(jr_aq_species_t sp, const char *name)
     const int idx = jr_aq_add_fish(&s_aquarium, sp, name,
                                    app_aquarium_now_epoch_s());
     if (idx >= 0) {
-        app_aquarium_save_locked();
         app_aquarium_publish_locked();
+        app_aquarium_save_locked();
     }
     xSemaphoreGive(s_aquarium_lock);
     return idx;
@@ -2392,8 +2433,8 @@ bool app_aquarium_remove(uint8_t idx)
     }
     const bool ok = jr_aq_remove_fish(&s_aquarium, idx);
     if (ok) {
-        app_aquarium_save_locked();
         app_aquarium_publish_locked();
+        app_aquarium_save_locked();
     }
     xSemaphoreGive(s_aquarium_lock);
     return ok;
@@ -2407,8 +2448,8 @@ bool app_aquarium_remove_by_name(const char *name)
     }
     const bool ok = jr_aq_remove_fish_by_name(&s_aquarium, name);
     if (ok) {
-        app_aquarium_save_locked();
         app_aquarium_publish_locked();
+        app_aquarium_save_locked();
     }
     xSemaphoreGive(s_aquarium_lock);
     return ok;
@@ -3567,6 +3608,38 @@ static bool shell_apps_input(const jr_input_event_t *ev, bool physical, uint32_t
         tap_y = ev->y;
     }
     return true;
+}
+
+/* Feed on the first tap. Only a quick repeat in the same spot exits.
+ * Use the contact clock so two queued taps keep their spacing. */
+static void shell_reef_tap(const jr_input_event_t *ev, bool physical, uint32_t now_ms)
+{
+    static uint32_t tap_ms;
+    static uint16_t tap_x, tap_y;
+    static bool tap_physical;
+    s_last_tap_ms = 0U; /* a Reef tap cannot start a Home double-tap */
+    const bool armed = atomic_exchange(&s_reef_repeat, false);
+    if (!jr_display_aquarium_visible()) return;
+    const uint32_t pressed = ev->emitted_ms ? ev->emitted_ms : now_ms;
+    if (armed && physical == tap_physical && pressed - tap_ms < 400U &&
+        abs((int)ev->x - tap_x) <= 48 && abs((int)ev->y - tap_y) <= 48) {
+        app_aquarium_set_active(false);
+        jr_display_caption_set("SWIPE LEFT FOR REEF");
+        ui_cue(JR_CUE_DISMISS, physical);
+        ESP_LOGI(TAG, "aquarium: exited by double-tap");
+        return;
+    }
+    tap_ms = pressed;
+    tap_x = ev->x;
+    tap_y = ev->y;
+    tap_physical = physical;
+    atomic_store(&s_reef_repeat, true);
+    if (app_aquarium_feed(ev->x, ev->y, true) < 0) {
+        atomic_store(&s_reef_repeat, false);
+        jr_display_ripple_reject(ev->x, ev->y);
+    } else {
+        ESP_LOGI(TAG, "aquarium: fed at (%u,%u)", (unsigned)ev->x, (unsigned)ev->y);
+    }
 }
 
 /* Only the open launcher accepts a lean. Learn the grip from four steady
@@ -5412,6 +5485,7 @@ static void voice_task(void *arg)
         /* 2d) Glass 3.7+ Nano Reef Aquarium 60 s background tick */
         {
             static uint32_t s_aq_next_tick_ms;
+            app_aquarium_sync_active();
             if ((int32_t)((uint32_t)now - s_aq_next_tick_ms) >= 0) {
                 s_aq_next_tick_ms = (uint32_t)now + 60000U;
                 app_aquarium_tick((uint32_t)now);
@@ -5429,6 +5503,10 @@ static void voice_task(void *arg)
              * lean poll. Require a centred grip again after release. */
             poll_tilt = true;
             tilt_usable = false;
+            if (iev.kind != JR_INPUT_PRESS_UP && iev.kind != JR_INPUT_PRESS_DOWN &&
+                (iev.kind != JR_INPUT_TAP || !jr_display_aquarium_visible())) {
+                atomic_store(&s_reef_repeat, false);
+            }
             /* Drain hidden targets without passing a tap, scrub or approval
              * through the updater to a screen the owner cannot see. */
             if (jr_display_update_visible() || atomic_load(&s_ota_active)) {
@@ -5851,19 +5929,11 @@ static void voice_task(void *arg)
             if (iev.kind == JR_INPUT_TAP && !jr_display_choices_active() &&
                 !jr_display_surface_is_active() &&
                 jr_display_nav_overlay() != JR_DISPLAY_OVERLAY_SHADE &&
-                (app_aquarium_is_active() ||
-                 jr_display_inbox_hit(iev.x, iev.y) == 0U)) {
+                !app_aquarium_is_active() && jr_display_inbox_hit(iev.x, iev.y) == 0U) {
                 const bool double_tap = s_last_tap_ms != 0U &&
                     (uint32_t)now - s_last_tap_ms < 400U;
                 s_last_tap_ms = (uint32_t)now;
                 if (double_tap) {
-                    if (app_aquarium_is_active() && !jr_display_canvas_active()) {
-                        app_aquarium_set_active(false);
-                        jr_display_caption_set("SWIPE LEFT FOR REEF");
-                        ui_cue(JR_CUE_DISMISS, physical);
-                        ESP_LOGI(TAG, "aquarium: exited by double-tap");
-                        continue;
-                    }
                     jr_display_gist_dismiss();
                     jr_display_nav_home();
                     jr_mood_poke_awake(&s_mood, (uint32_t)now);
@@ -5981,14 +6051,11 @@ static void voice_task(void *arg)
             if (app_aquarium_is_active() &&
                 !jr_display_surface_is_active() &&
                 !jr_display_choices_active() &&
-                jr_display_nav_overlay() != JR_DISPLAY_OVERLAY_SHADE &&
+                jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE &&
                 !jr_display_canvas_active() &&
                 !jr_timer_any_ringing(&s_timers)) {
                 if (iev.kind == JR_INPUT_TAP) {
-                    if (app_aquarium_feed(iev.x, iev.y, true) >= 0) {
-                        ESP_LOGI(TAG, "aquarium: fed at (%u,%u)",
-                                 (unsigned)iev.x, (unsigned)iev.y);
-                    }
+                    shell_reef_tap(&iev, physical, (uint32_t)now);
                     continue;
                 }
                 if (iev.kind == JR_INPUT_SWIPE) {

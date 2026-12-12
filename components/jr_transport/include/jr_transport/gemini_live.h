@@ -248,7 +248,8 @@ char *jr_gemini_build_ask_user_response(const char *call_id, const char *answer)
 
 /* Encode a PCM16 mono frame as a realtimeInput audio blob. `samples` is the
  * count of int16 samples; `rate` is the mimeType rate (JR_GEMINI_TX_RATE).
- * Returns malloc'd JSON, or NULL on OOM. */
+ * Caller frees the returned JSON. Returns NULL on OOM, size overflow, or
+ * a NULL sample buffer with nonzero count. */
 char *jr_gemini_build_audio_chunk(const jr_pcm_t *pcm, size_t samples, uint32_t rate);
 
 /* ======================================================================== *

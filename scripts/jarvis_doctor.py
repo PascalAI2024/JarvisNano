@@ -9,6 +9,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+OTA_MIN_BATTERY = 30
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -56,7 +58,8 @@ def _fields(source, numbers="", flags=""):
 def _display(cockpit):
     raw = cockpit["display"]
     data = _fields(raw, "actual_fps render_fps_x10 render_frame_us render_frames flush_completions "
-                   "flush_errors te_waits te_timeouts", "expressions expression_active aquarium_visible te_sync")
+                   "flush_errors te_waits te_timeouts motion_intervals motion_slow",
+                   "expressions expression_active aquarium_visible te_sync")
     data["init"] = _enum(raw.get("init"), "starting ready failed stopped")
     data["space"] = _enum(raw.get("space"), "jarvis watch weather status desk activity")
     data["view"] = _enum(raw.get("view", data["space"]),
@@ -138,6 +141,11 @@ def _watch(read, first, seconds, started):
     # Do not mix engine calls with frame starts, even across a reboot.
     measured = all(s["render_fps_x10"] is not None for s in samples)
     fps = [s["fps" if measured else "actual_fps"] for s in samples]
+    intervals = delta([s["motion_intervals"] for s in samples])
+    slow = delta([s["motion_slow"] for s in samples])
+    # The two device counters can be sampled on opposite sides of a frame.
+    if intervals is None or slow is None or slow > intervals:
+        intervals = slow = None
     return {
         "samples": len(samples), "elapsed_ms": elapsed, "uptime_reset": reset,
         "fps_source": "render" if measured else "engine",
@@ -150,6 +158,7 @@ def _watch(read, first, seconds, started):
         "flush_errors": delta([s["flush_errors"] for s in samples]),
         "te_waits": delta([s["te_waits"] for s in samples]),
         "te_timeouts": delta([s["te_timeouts"] for s in samples]),
+        "motion_intervals": intervals, "motion_slow": slow,
         "expression_calls_delta": delta(calls),
         "expression_seen": any(s["expression_active"] for s in samples)
         if any(s["expression_active"] is not None for s in samples) else None,
@@ -193,8 +202,8 @@ def _assess(report):
         add("ota", "Check the failed update and firmware image before retrying.")
     if power["thermal_pause"] or power["thermal_throttle"]:
         add("thermal", "Let the device cool before charging or running a demanding demo.")
-    if power["percent"] is not None and power["percent"] <= 10 and not power["usb"]:
-        add("battery", "Connect USB power before a prolonged test or update.", "info")
+    if power["percent"] is not None and 0 <= power["percent"] < OTA_MIN_BATTERY and power["usb"] is False:
+        add("battery", f"Connect USB power or charge to {OTA_MIN_BATTERY}% before updating.", "info")
     if (health == "display-fault" or display["init"] == "failed"
             or display["flush_errors"] or watch.get("flush_errors")):
         add("display", "Check panel flush errors and repeat the watch on an awake, moving screen.")
@@ -235,6 +244,8 @@ def _print(report):
              "{frames} frames ({render_fps} fps)  {render_us_max_sampled} us max sampled average  "
              "{flushes} flushes  {flush_errors} new errors  expression seen {expression_seen}  "
              "new voice expression calls {expression_calls_delta}")
+        if report["watch"]["motion_intervals"] and report["watch"]["motion_slow"] is not None:
+            line("Pacing", "watch", "{motion_slow} of {motion_intervals} active frame intervals took 200 ms or more")
         if report["watch"]["te_waits"] is not None:
             line("Sync", "watch", "{te_waits} panel waits  {te_timeouts} timeouts during watch")
     for item in report["findings"]:

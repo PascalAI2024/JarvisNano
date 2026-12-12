@@ -202,6 +202,10 @@ typedef struct {
     volatile uint32_t flush_errors;
     volatile uint32_t actual_fps;
     volatile uint32_t render_fps_x10;
+    volatile uint32_t motion_intervals;
+    volatile uint32_t motion_slow;
+    uint32_t last_motion_ms;   /* gfx_render only */
+    uint8_t last_motion;
     volatile uint32_t current_asset_bytes;
     volatile uint32_t free_psram_bytes;
     volatile uint32_t task_stack_hwm;
@@ -248,6 +252,10 @@ static uint32_t s_consent_token, s_visible_epoch, s_visible_since;
 static _Atomic bool s_canvas_visible;
 static bool s_surface_active;
 static _Atomic uint8_t s_surface_hold_pct;
+
+/* Selected by the first strip that actually draws the moving scene. */
+enum { MOTION_NONE, MOTION_EXPRESSION, MOTION_WAVE, MOTION_TANK };
+static uint8_t s_frame_motion;
 
 static inline void diag_inc(volatile uint32_t *value)
 {
@@ -1831,6 +1839,7 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         /* One pose per scan, outside the lock. Even a repeat of the same
          * title has its own serial and starts its gesture at zero. */
         if (active && surface.kind == JR_DISPLAY_SURFACE_EXPRESSION) {
+            s_frame_motion = MOTION_EXPRESSION;
             pose = ex_pose(surface.title, surface.body[0] != 0, s_fade_prev_ms - started_ms);
         }
     }
@@ -2385,17 +2394,19 @@ static _Atomic uint32_t  s_gist_slot;       /* bit 0: buf idx, bit 1: active */
 static _Atomic uint32_t  s_gist_expires_ms; /* esp_timer ms deadline         */
 static _Atomic uint32_t  s_gist_total_ms;   /* clamped TTL ms                */
 
-/* Glass 3.7+: Nano Reef Virtual Aquarium (lock-free double-buffered snapshot). */
-static jr_display_aq_state_t s_aq_snap[2];
-/* Easing belongs to gfx_render. Publish one bit for the mirror instead of
- * sampling the renderer's private animation state from the HTTP task. */
-static bool s_aq_composed;
-static _Atomic bool s_aq_visible;
-static _Atomic uint32_t      s_aq_slot;         /* bit 0: buf idx, bit 1: active */
+/* The tank lock serializes publishers. The third slot lets one publish
+ * twice while the compositor is reading an older snapshot. The high bits
+ * identify one opening, so a late scan cannot make a reopened tank tappable. */
+enum { AQ_INDEX = 3u, AQ_OPEN = 4u, AQ_NEXT = 8u };
+static jr_display_aq_state_t s_aq_snap[3];
+static _Atomic uint32_t s_aq_reader = AQ_INDEX;  /* 3 = none */
+static _Atomic uint32_t s_aq_slot;
+static _Atomic uint32_t s_aq_visible;
+static uint32_t s_aq_composed;
+static bool s_aq_frame;  /* gfx_render owns all strips until the next scan */
 static _Atomic uint32_t      s_aq_tap_ring[4];  /* bit 31: set, 0..11: x, 12..23: y */
 static _Atomic uint32_t      s_aq_tap_wr;
-static _Atomic uint32_t      s_aq_shake_seq;
-static uint32_t              s_aq_shake_seen;   /* render task only */
+static _Atomic bool          s_aq_shake_pending;
 
 static void gist_expire_check(uint32_t now_ms)
 {
@@ -5698,7 +5709,7 @@ static void apply_caption_overlay(jr_display_ctx_t *ctx, int y1, int y2,
      * BREATHE), keep lease & pinned OTA banners only so ambient muted captions
      * never slice across the beacon ring or sprint pips. */
     if ((s_canvas_ease > 0 || jr_display_desk_mode_active() ||
-         jr_display_aquarium_active()) && !s_capd_lease &&
+         s_aq_frame) && !s_capd_lease &&
         !atomic_load_explicit(&s_caption_pinned, memory_order_relaxed)) {
         return;
     }
@@ -11397,20 +11408,26 @@ static void apply_g3_desk_mode_overlay(const jr_display_ctx_t *ctx, int y1, int 
     }
 }
 
-/* Glass 3.7+: Nano Reef Virtual Aquarium Overlay.
- * Fast-paths out in 1 atomic load when inactive. Strictly clipped inside
- * r <= JR_DISPLAY_SHELL_R_MAX (214) so outer privacy ring & battery rim
- * remain 100% untouched. Steps physics once at y1 == 0, then renders strips
- * + subtle frosted HH:MM pill (y=68..92) & brief 2.2s biome toast pill. */
-static void apply_g3_aquarium_overlay(const jr_display_ctx_t *ctx, int x1, int y1,
-                                      int x2, int y2, uint16_t *pixels,
-                                      uint32_t frame_ms)
+/* Pin a complete publication while stepping at row zero. If a writer wins
+ * twice, defer the scene to the next frame. Neither side waits. */
+static uint32_t aquarium_claim(void)
 {
-    const uint32_t sw = atomic_load_explicit(&s_aq_slot, memory_order_acquire);
-    if ((sw & 2u) == 0u || pixels == NULL || x1 != 0 || x2 != HUD_W || y2 <= y1) {
-        return;
+    for (int retry = 0; retry < 2; ++retry) {
+        uint32_t word = atomic_load(&s_aq_slot);
+        if (!(word & AQ_OPEN)) break;
+        atomic_store(&s_aq_reader, word & AQ_INDEX);
+        if (atomic_load(&s_aq_slot) == word) return word;
+        atomic_store(&s_aq_reader, AQ_INDEX);
     }
+    return 0;
+}
 
+/* The HUD has checked the full strip width. Water stays inside the
+ * privacy ring. Advance physics once and release the snapshot immediately. */
+static void apply_g3_aquarium_overlay(const jr_display_ctx_t *ctx, int y1,
+                                      int y2, uint16_t *pixels,
+                                      uint32_t frame_ms, uint32_t slot)
+{
     if (y1 == 0) {
         /* Drain pending tap events & shake pulses before stepping the frame. */
         for (int ti = 0; ti < 4; ++ti) {
@@ -11421,25 +11438,24 @@ static void apply_g3_aquarium_overlay(const jr_display_ctx_t *ctx, int x1, int y
                                 (uint16_t)((tw >> 12) & 0x0FFFu));
             }
         }
-        const uint32_t sh = atomic_load_explicit(&s_aq_shake_seq, memory_order_acquire);
-        if (sh != s_aq_shake_seen) {
-            s_aq_shake_seen = sh;
+        if (atomic_exchange(&s_aq_shake_pending, false)) {
             jr_aquarium_shake();
         }
-        const jr_display_aq_state_t snap = s_aq_snap[sw & 1u];
-        jr_aquarium_step(frame_ms, s_tilt.x, s_tilt.y, &snap);
+        jr_aquarium_step(frame_ms, s_tilt.x, s_tilt.y, &s_aq_snap[slot & AQ_INDEX]);
+        atomic_store(&s_aq_reader, AQ_INDEX);
     }
 
     const bool swap = ctx->board.swap_color_bytes;
     jr_aquarium_rows(pixels, y1, y2 - y1, swap);
 
     /* Subtle frosted HH:MM pill at y = 68..92 (pure living water >= 90%). */
-    uint32_t cw = __atomic_load_n(&s_clock_word, __ATOMIC_ACQUIRE);
+    static uint32_t cw;
+    if (y1 == 0) {
+        cw = __atomic_load_n(&s_clock_word, __ATOMIC_ACQUIRE);
 #ifdef ESP_PLATFORM
-    if ((cw & (1u << 16)) == 0u) {
-        cw = s_home_wall_hhmm;
-    }
+        if ((cw & (1u << 16)) == 0u) cw = s_home_wall_hhmm;
 #endif
+    }
     const bool show_time = (cw & (1u << 16)) != 0u && y1 <= 93 && y2 > 67;
     char tbuf[6];
     int thw = 0;
@@ -11616,7 +11632,7 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         apply_g3_boot_ignition_overlay(ctx, y1, y2, pixels, frame_ms, true);
         return;
     }
-    if (dream_eligible(ctx)) {
+    if (!s_aq_frame && dream_eligible(ctx)) {
         apply_dream_overlay(ctx, y1, y2, pixels);
         return;
     }
@@ -11692,15 +11708,21 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     const bool canvas_on = s_canvas_ease > 0;
     const bool under_sheet_now = s_detail_ease > 0 || s_shade_ease > 0;
     const int cn_now = __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE);
-    const bool dmode_show = jr_display_desk_mode_active() &&
-                            !canvas_on && !under_sheet_now &&
-                            cn_now == 0 && s_ask_ease == 0;
-    const bool aq_show = jr_display_aquarium_active() &&
-                         !dmode_show && !canvas_on && !under_sheet_now &&
-                         cn_now == 0 && s_ask_ease == 0 &&
-                         !jr_display_surface_is_active() &&
-                         !jr_display_gist_active() &&
-                         jr_aquarium_ready(y1 == 0, now_ms);
+    /* A tap or a remote command can arrive halfway down the glass. Only
+     * change the water/desk backdrop at row zero. Privacy stays live. */
+    static bool dmode_show;
+    uint32_t aq_slot = 0;
+    if (y1 == 0) {
+        const bool clear = !canvas_on && !under_sheet_now && cn_now == 0 && s_ask_ease == 0;
+        dmode_show = clear && jr_display_desk_mode_active();
+        if (clear && !dmode_show && jr_display_aquarium_active() &&
+            !jr_display_surface_is_active() && !jr_display_gist_active() &&
+            jr_aquarium_ready(true, now_ms)) {
+            aq_slot = aquarium_claim();
+        }
+        s_aq_frame = aq_slot != 0;
+    }
+    const bool aq_show = s_aq_frame;
     const jr_display_space_t nav_space =
         (jr_display_space_t)(__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) & NAV_SPACE_MASK);
     const bool cut_hold_old = tr_is_cut_swap() && !tr_cut_swapped();
@@ -11738,19 +11760,20 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         apply_g3_desk_mode_overlay(ctx, y1, y2, pixels, frame_ms);
     } else if (aq_show) {
         if (y1 == 0) {
-            s_aq_composed = !s_cine_active && s_boot_ign_ease == 0;
+            s_aq_composed = !s_cine_active && s_boot_ign_ease == 0 ? aq_slot & ~AQ_INDEX : 0;
+            if (s_aq_composed) s_frame_motion = MOTION_TANK;
         }
         const uint32_t frame_ms = s_fade_prev_ms != 0u ? s_fade_prev_ms : now_ms;
-        if (env.privacy_muted || env.rim == HUD_RIM_RING) {
+        if (env.privacy_muted || env.rim != HUD_RIM_NONE) {
             hud_env_t aq_rim = env;
             aq_rim.face = HUD_FACE_IDLE;
             if (env.privacy_muted) {
                 aq_rim.rim = HUD_RIM_RING;
             }
-            hud_overlay_frame(pixels, y1, nrows, now_ms,
+            hud_overlay_frame(pixels, y1, nrows, frame_ms,
                               ctx->board.swap_color_bytes, &aq_rim);
         }
-        apply_g3_aquarium_overlay(ctx, x1, y1, x2, y2, pixels, frame_ms);
+        apply_g3_aquarium_overlay(ctx, y1, y2, pixels, frame_ms, aq_slot);
     } else if (canvas_on) {
         /* Remote canvas owns the entire 466x466 glass cleanly: suppress voice
          * halos and battery rim so pushed artwork is 100% unobstructed. */
@@ -11811,6 +11834,7 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                           jr_display_render_fps() <= 6U;
         const uint32_t frame_ms = rest ? 0u : (s_fade_prev_ms ? s_fade_prev_ms : now_ms);
         if (y1 == 0) {
+            if (!silent && voice_live) s_frame_motion = MOTION_WAVE;
             wave_voice_tick(&voice, frame_ms, silent ? JR_FACE_MUTED : af, env.amp, spec);
         }
         const uint8_t energy = silent ? 0 : voice.amp;
@@ -12985,11 +13009,27 @@ static uint32_t render_rate_x10(uint32_t frames, uint32_t previous, uint64_t ela
     return elapsed_ms ? (uint32_t)((delta * 10000ULL + elapsed_ms / 2U) / elapsed_ms) : 0U;
 }
 
+/* Count start-to-start delays, including time spent waiting for DMA or
+ * scheduling. A scene change or a deliberately slow frame breaks the run. */
+static void motion_account(jr_display_ctx_t *ctx, uint8_t scene, uint32_t now_ms)
+{
+    if (scene != MOTION_NONE && scene == ctx->last_motion) {
+        diag_inc(&ctx->motion_intervals);
+        if (now_ms - ctx->last_motion_ms >= 200u) diag_inc(&ctx->motion_slow);
+    }
+    ctx->last_motion_ms = now_ms;
+    ctx->last_motion = scene;
+}
+
 static void render_account(jr_display_ctx_t *ctx, bool frame_start,
                            uint32_t us, uint32_t now_ms)
 {
     if (frame_start) {
         diag_inc(&ctx->render_frames);
+        const bool animated = s_frame_motion && !s_cine_active && s_boot_ign_ease == 0 &&
+            !(diag_load(&s_panel_off) & 3U) &&
+            (jr_display_render_fps() > 6U || atomic_load(&s_presenter_boost));
+        motion_account(ctx, animated ? s_frame_motion : MOTION_NONE, now_ms);
         if (s_render_win_ms == 0u) {
             s_render_win_ms = now_ms;
         }
@@ -13145,7 +13185,9 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     const bool frame_start = x1 == 0 && y1 == 0;
     if (frame_start) {
         if (x2 == HUD_W) latch_rotation();
-        s_aq_composed = false;
+        s_aq_composed = 0;
+        s_aq_frame = false;
+        s_frame_motion = MOTION_NONE;
         s_watch_still = watch_should_rest_still(ctx);
         overlay_fade_tick();
     }
@@ -13157,7 +13199,8 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     const int64_t t0 = esp_timer_get_time();
     const bool foreground = x1 == 0 && x2 == HUD_W && y2 > y1 &&
         apply_foreground_screen(ctx, y1, y2, outbound);
-    const jr_display_rest_mode_t rest = foreground ? JR_DISPLAY_REST_NONE : rest_eligible(ctx);
+    const jr_display_rest_mode_t rest = (foreground || s_aq_frame)
+        ? JR_DISPLAY_REST_NONE : rest_eligible(ctx);
     const bool rest_strip = rest != JR_DISPLAY_REST_NONE &&
                             x1 == 0 && x2 == HUD_W && y2 > y1;
     bool glance_time = false;
@@ -13187,7 +13230,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
                    (size_t)(y2 - y1) * HUD_W * sizeof(uint16_t));
             layer_mark(ctx, 2, &mark);
         } else {
-            const bool aq_skip_dial = jr_display_aquarium_active() &&
+            const bool aq_skip_dial = !frame_start ? s_aq_frame : jr_display_aquarium_active() &&
                 !jr_display_surface_is_active() && !jr_display_desk_mode_active() &&
                 !jr_display_boot_ignition_active() && !jr_display_gist_active() &&
                 s_shade_ease == 0 && s_detail_ease == 0 && s_canvas_ease == 0 &&
@@ -14811,6 +14854,8 @@ esp_err_t jr_display_get_diag(jr_display_diag_t *out_diag)
     out_diag->flush_errors = diag_load(&s_display.flush_errors);
     out_diag->actual_fps = diag_load(&s_display.actual_fps);
     out_diag->render_fps_x10 = diag_load(&s_display.render_fps_x10);
+    out_diag->motion_intervals = diag_load(&s_display.motion_intervals);
+    out_diag->motion_slow = diag_load(&s_display.motion_slow);
     out_diag->current_asset_bytes = diag_load(&s_display.current_asset_bytes);
     out_diag->free_psram_bytes = diag_load(&s_display.free_psram_bytes);
     out_diag->task_stack_hwm = diag_load(&s_display.task_stack_hwm);
@@ -16157,16 +16202,18 @@ bool jr_display_gist_active(void)
 void jr_display_aquarium_set(const jr_display_aq_state_t *st)
 {
     if (st == NULL) {
-        atomic_store(&s_aq_visible, false);
-        const uint32_t prev = atomic_fetch_and_explicit(&s_aq_slot, ~2u, memory_order_acq_rel);
-        if ((prev & 2u) != 0u) {
+        const uint32_t prev = atomic_fetch_and(&s_aq_slot, ~AQ_OPEN);
+        if ((prev & AQ_OPEN) != 0u) {
             data_rev_bump();
             nav_wake();
         }
         return;
     }
-    const uint32_t cur = atomic_load_explicit(&s_aq_slot, memory_order_acquire) & 1u;
-    jr_display_aq_state_t *dst = &s_aq_snap[cur ^ 1u];
+    uint32_t prev = atomic_load(&s_aq_slot);
+    const uint32_t cur = prev & AQ_INDEX;
+    uint32_t next = (cur + 1u) % 3u;
+    if (next == atomic_load(&s_aq_reader)) next = (next + 1u) % 3u;
+    jr_display_aq_state_t *dst = &s_aq_snap[next];
     memset(dst, 0, sizeof *dst);
     dst->active = st->active;
     dst->biome = st->biome <= 2u ? st->biome : 0u;
@@ -16182,15 +16229,25 @@ void jr_display_aquarium_set(const jr_display_aq_state_t *st)
         dst->fish[i].hunger = st->fish[i].hunger <= 100u ? st->fish[i].hunger : 100u;
         dst->fish[i].seed = st->fish[i].seed;
     }
-    const uint32_t next_word = (cur ^ 1u) | (st->active ? 2u : 0u);
-    atomic_store_explicit(&s_aq_slot, next_word, memory_order_release);
+    uint32_t epoch = prev & ~(AQ_OPEN | AQ_INDEX);
+    if (st->active && !(prev & AQ_OPEN)) {
+        epoch += AQ_NEXT;
+        /* A feed may have landed just before closing the previous visit. */
+        for (int i = 0; i < 4; ++i) atomic_store(&s_aq_tap_ring[i], 0u);
+        atomic_store(&s_aq_shake_pending, false);
+    }
+    /* Closing is allowed without the tank lock. Never overwrite a close
+     * that raced the copy. The input loop reconciles the requested state. */
+    if (!atomic_compare_exchange_strong(&s_aq_slot, &prev,
+                                        epoch | (st->active ? AQ_OPEN : 0u) | next)) return;
     data_rev_bump();
     nav_wake();
 }
 
 bool jr_display_aquarium_visible(void)
 {
-    return jr_display_aquarium_active() && atomic_load(&s_aq_visible) &&
+    const uint32_t session = atomic_load(&s_aq_slot) & ~AQ_INDEX;
+    return (session & AQ_OPEN) && session == atomic_load(&s_aq_visible) &&
            jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE && !sp_shade_open() &&
            !jr_display_choices_active() && !jr_display_surface_is_active() &&
            !jr_display_desk_mode_active() && !jr_display_canvas_active() &&
@@ -16200,7 +16257,7 @@ bool jr_display_aquarium_visible(void)
 
 bool jr_display_aquarium_active(void)
 {
-    return (atomic_load_explicit(&s_aq_slot, memory_order_acquire) & 2u) != 0u;
+    return (atomic_load_explicit(&s_aq_slot, memory_order_acquire) & AQ_OPEN) != 0u;
 }
 
 void jr_display_aquarium_tap(uint16_t x, uint16_t y)
@@ -16219,6 +16276,6 @@ void jr_display_aquarium_tap(uint16_t x, uint16_t y)
 
 void jr_display_aquarium_shake(void)
 {
-    atomic_fetch_add_explicit(&s_aq_shake_seq, 1u, memory_order_acq_rel);
+    atomic_store(&s_aq_shake_pending, true);
     nav_wake();
 }
