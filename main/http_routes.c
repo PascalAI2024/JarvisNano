@@ -17,6 +17,7 @@
 #include "esp_core_dump.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include <stddef.h>
 
 /* THE FPS FLOOR FOLLOWS THE CADENCE. Health and probation both ask for a
  * live frame rate, but since 2026-09-02 the ladder deliberately renders at
@@ -1072,13 +1073,24 @@ void crash_note_boot(void)
  * The summary struct (~300 B) and the JSON both live on the heap: httpd has
  * about 1500 B of stack free. Read-only; nothing here erases the dump.
  *
- * N16.11 fix: esp_core_dump_get_summary() can return ESP_OK with empty
- * task="" / exc_pc=0 (e.g. when mmap/segment matching misses exc_tcb). When
- * that happens, fall back to direct esp_partition_read() ELF note + segment
- * parsing (PSRAM-backed, zero internal RAM) plus esp_core_dump_get_panic_reason(). */
+ * Both IDF summary helpers mmap the dump. Use direct partition reads when
+ * the cache cannot map that range or IDF misses the crashed task or PC. */
 #define CRASH_JSON_CAP 1792U
 #define CRASH_BT_MAX   16U
 #define CRASH_REASON_CAP 160U
+
+static bool crash_can_map(size_t addr, size_t size)
+{
+    /* Match IDF spi_flash/flash_mmap.c. The 1.75C has 32 MiB of flash,
+     * but its default cache window ends where the dump partition starts. */
+#if CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH || CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_OCTAL_FLASH
+    (void)addr;
+    return size != 0;
+#else
+    const size_t limit = 1U << 24;
+    return size != 0 && addr < limit && size <= limit - addr;
+#endif
+}
 
 typedef struct __attribute__((packed)) {
     uint8_t  e_ident[16];
@@ -1140,7 +1152,8 @@ static bool crash_parse_elf_fallback(size_t dump_size,
         }
     }
     if (eh.e_phnum == 0U || eh.e_phnum > 256U ||
-        eh.e_phentsize < sizeof(jr_elf32_phdr_t)) {
+        eh.e_phentsize < sizeof(jr_elf32_phdr_t) ||
+        (uint64_t)elf_base + eh.e_phoff + (uint32_t)eh.e_phnum * eh.e_phentsize > dump_size) {
         return false;
     }
 
@@ -1168,7 +1181,7 @@ static bool crash_parse_elf_fallback(size_t dump_size,
             break;
         }
         if (ph.p_type != 4U || ph.p_filesz < sizeof(jr_elf32_note_t) ||
-            elf_base + ph.p_offset + ph.p_filesz > dump_size) {
+            (uint64_t)elf_base + ph.p_offset + ph.p_filesz > dump_size) {
             continue;
         }
         uint32_t pos = 0U;
@@ -1234,9 +1247,9 @@ static bool crash_parse_elf_fallback(size_t dump_size,
                     got_any = true;
                 }
             } else if (nh.n_type == 1U && pr_tcb == 0U && nh.n_descsz >= 76U) {
-                /* First NT_PRSTATUS note is always the crashed task:
+                /* First NT_PRSTATUS normally belongs to the crashed task:
                  * pr_pid (TCB addr) at offset 24, regs.pc at offset 72. */
-                if (esp_partition_read(part, desc_off, scratch, 80U) == ESP_OK) {
+                if (esp_partition_read(part, desc_off, scratch, 76U) == ESP_OK) {
                     memcpy(&pr_tcb, scratch + 24U, 4U);
                     memcpy(&pr_pc, scratch + 72U, 4U);
                     got_any = true;
@@ -1249,7 +1262,8 @@ static bool crash_parse_elf_fallback(size_t dump_size,
     if (sum->exc_tcb == 0U && pr_tcb != 0U) {
         sum->exc_tcb = pr_tcb;
     }
-    if (sum->exc_pc == 0U && pr_pc != 0U) {
+    /* A missing crashed-task snapshot can leave another task first. */
+    if (sum->exc_pc == 0U && pr_pc != 0U && sum->exc_tcb == pr_tcb) {
         sum->exc_pc = pr_pc;
     }
 
@@ -1265,7 +1279,7 @@ static bool crash_parse_elf_fallback(size_t dump_size,
             esp_partition_read(part, ph_off, &ph, sizeof ph) != ESP_OK) {
             break;
         }
-        if (ph.p_type != 1U || elf_base + ph.p_offset + ph.p_filesz > dump_size) {
+        if (ph.p_type != 1U || (uint64_t)elf_base + ph.p_offset + ph.p_filesz > dump_size) {
             continue;
         }
         if (matched_tcb) {
@@ -1294,13 +1308,12 @@ static bool crash_parse_elf_fallback(size_t dump_size,
         saw_first_load = true;
         if (is_match) {
             if (sum->exc_task[0] == '\0' && ph.p_filesz >= sizeof(StaticTask_t)) {
-                const uint32_t rlen = sizeof(StaticTask_t) < 512U
-                    ? (uint32_t)sizeof(StaticTask_t) : 512U;
-                if (esp_partition_read(part, elf_base + ph.p_offset,
-                                       scratch, rlen) == ESP_OK) {
-                    const StaticTask_t *tcb = (const StaticTask_t *)scratch;
-                    strlcpy(sum->exc_task, (const char *)tcb->ucDummy7,
-                            sizeof sum->exc_task);
+                const size_t name_off = elf_base + ph.p_offset + offsetof(StaticTask_t, ucDummy7);
+                const size_t field_size = sizeof(((StaticTask_t *)0)->ucDummy7);
+                const size_t len = field_size < sizeof sum->exc_task
+                    ? field_size : sizeof sum->exc_task - 1U;
+                if (esp_partition_read(part, name_off, sum->exc_task, len) == ESP_OK) {
+                    sum->exc_task[len] = '\0';
                     got_any = true;
                 }
             }
@@ -1348,14 +1361,13 @@ static esp_err_t crash_get_handler(httpd_req_t *req)
     size_t addr = 0, size = 0;
     const bool present = esp_core_dump_image_get(&addr, &size) == ESP_OK;
     const bool valid = present && esp_core_dump_image_check() == ESP_OK;
-    bool have_sum = valid && esp_core_dump_get_summary(sum) == ESP_OK;
-    if (valid) {
+    bool have_sum = false;
+    if (valid && crash_can_map(addr, size)) {
+        have_sum = esp_core_dump_get_summary(sum) == ESP_OK;
         (void)esp_core_dump_get_panic_reason(reason, CRASH_REASON_CAP);
-        if (!have_sum || sum->exc_task[0] == '\0' || sum->exc_pc == 0U) {
-            if (crash_parse_elf_fallback(size, sum, reason, CRASH_REASON_CAP)) {
-                have_sum = true;
-            }
-        }
+    }
+    if (valid && (!have_sum || sum->exc_task[0] == '\0' || sum->exc_pc == 0U)) {
+        have_sum = crash_parse_elf_fallback(size, sum, reason, CRASH_REASON_CAP) || have_sum;
     }
 
     uint8_t pmic_on = 0, pmic_off = 0;

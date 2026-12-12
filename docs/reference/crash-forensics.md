@@ -37,6 +37,19 @@ If the short report ends at `panic_abort`, run `python scripts/jarvisctl.py cras
 
 ## Findings & gotchas
 
+**[2026-12-12] Reading a dump above 16 MiB**
+
+On the 1.75C, the dump starts at `0x1000000`, just outside the default
+24-bit cache window. Both IDF summary helpers try to map that memory.
+The Nano checks the image checksum first, then reads the ELF notes and
+task name directly from the partition when the image falls outside the
+window. This leaves the dump in place. The short backtrace can contain
+only the fault PC. Use `crash decode --full` for the call stack.
+
+See `main/http_routes.c` (`crash_can_map`, `crash_parse_elf_fallback`) and
+the pinned IDF 5.5.6 sources in `components/spi_flash/flash_mmap.c:268`
+and `components/espcoredump/src/core_dump_elf.c:918`.
+
 **[2026-11-11] Heap, not stack**
 `esp_core_dump_summary_t` (about 300 bytes with the Xtensa extra info) and the JSON buffer are PSRAM allocations: the httpd task has about 1500 bytes of free stack.
 
