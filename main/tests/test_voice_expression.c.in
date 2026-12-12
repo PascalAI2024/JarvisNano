@@ -31,6 +31,7 @@ static struct { bool active; } s_tool_consent;
 static bool s_brain_lock = true, contended, held, reject;
 static int blocked;
 static unsigned calls, pokes;
+static uint32_t test_now = UINT32_MAX - 1000U;
 #define pdTRUE true
 static bool xSemaphoreTake(bool lock, unsigned wait)
 {
@@ -46,7 +47,7 @@ static void xSemaphoreGive(bool lock) { CHECK(lock && held); held = false; }
 #define jr_display_get_test_pattern() (blocked == 5)
 #define jr_display_nav_overlay() (blocked == 6)
 #define jr_display_choices_active() (blocked == 7)
-#define jr_display_surface_is_active() (blocked == 8)
+#define jr_display_surface_is_active() (blocked == 8 || s_brain_surface.active)
 #define jr_display_canvas_active() (blocked == 9)
 #define jr_display_gist_active() (blocked == 10)
 #define jr_display_desk_mode_active() (blocked == 11)
@@ -64,6 +65,44 @@ esp_err_t jr_display_surface_present(const jr_display_surface_t *view)
 }
 
 __PRODUCTION__
+
+static bool enum_has(const cJSON *values, const char *expected)
+{
+    const cJSON *value;
+    cJSON_ArrayForEach(value, values) {
+        if (cJSON_IsString(value) && !strcmp(value->valuestring, expected)) return true;
+    }
+    return false;
+}
+
+/* Validate what the model receives, independently of enum order. Aliases
+ * are tolerated only by the input parser, never advertised as artwork. */
+static void check_face_schema(const cJSON *props)
+{
+    const cJSON *mood = cJSON_GetObjectItemCaseSensitive(props, "mood");
+    const cJSON *style = cJSON_GetObjectItemCaseSensitive(props, "style");
+    CHECK(cJSON_IsObject(props) && cJSON_GetArraySize(props) == 2);
+    const char *mood_type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(mood, "type"));
+    const char *style_type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(style, "type"));
+    CHECK(mood_type && !strcmp(mood_type, "string"));
+    CHECK(style_type && !strcmp(style_type, "string"));
+    const cJSON *moods = cJSON_GetObjectItemCaseSensitive(mood, "enum");
+    const cJSON *styles = cJSON_GetObjectItemCaseSensitive(style, "enum");
+    CHECK(cJSON_IsArray(moods) && cJSON_GetArraySize(moods) == JR_EX_MOODS);
+    CHECK(cJSON_IsArray(styles) && cJSON_GetArraySize(styles) == JR_EX_STYLES);
+    for (int i = 0; i < JR_EX_MOODS; ++i)
+        CHECK(enum_has(moods, jr_expression_mood((ex_mood_t)i)));
+    CHECK(enum_has(styles, "cyber"));
+    for (int i = 1; i < JR_EX_STYLES; ++i) {
+        const char *prefix = jr_expression_prefix((ex_style_t)i);
+        char name[24];
+        size_t len = strlen(prefix);
+        CHECK(len > 1 && len <= sizeof name && prefix[len - 1] == '.');
+        memcpy(name, prefix, len - 1);
+        name[len - 1] = '\0';
+        CHECK(enum_has(styles, name));
+    }
+}
 
 static void setup(bool automatic)
 {
@@ -98,7 +137,7 @@ static void setup(bool automatic)
     CHECK(cJSON_GetArraySize(required) == 1);
     CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(required, 0)), "mood"));
     const cJSON *props = cJSON_GetObjectItem(params, "properties");
-    CHECK(cJSON_HasObjectItem(props, "mood") && cJSON_HasObjectItem(props, "style"));
+    check_face_schema(props);
     cJSON_Delete(root);
     free(wire);
 }
@@ -108,8 +147,12 @@ static void request(const char *json, jr_tool_status_t status, const char *expec
     const jr_command_t cmd = {.tool_args = json, .session_gen = 17};
     local_tool_result_t result = {0};
     const unsigned was = calls, awake = pokes;
+    unsigned char before[sizeof s_brain_surface];
+    memcpy(before, &s_brain_surface, sizeof before);
     s_glass_poke_req = false;
-    device_show_expression(&cmd, &result, UINT32_MAX - 1000U);
+    device_show_expression(&cmd, &result, test_now);
+    if (result.status != status)
+        fprintf(stderr, "Unexpected status %d for fixture %s\n", result.status, json ? json : "(null)");
     CHECK(!held && result.status == status);
     cJSON *reply = cJSON_ParseWithOpts(result.response_json, NULL, true);
     CHECK(cJSON_IsObject(reply));
@@ -119,7 +162,7 @@ static void request(const char *json, jr_tool_status_t status, const char *expec
         CHECK(!strcmp(received.title, expected) && !strcmp(s_brain_surface.view.title, expected));
         CHECK(s_brain_surface.active && s_brain_surface.voice_expression && !s_brain_surface.local_owned);
         CHECK(!s_brain_surface.session[0] && !s_brain_surface.id[0]);
-        CHECK(s_brain_surface.expires_ms == 3999U);
+        CHECK(s_brain_surface.expires_ms == test_now + 5000U);
         CHECK(cJSON_GetObjectItem(reply, "ttl_ms")->valueint == 5000);
         const char *style = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "style"));
         const char *mood = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "mood"));
@@ -128,11 +171,115 @@ static void request(const char *json, jr_tool_status_t status, const char *expec
         CHECK(dot ? strlen(style) == (size_t)(dot - expected) && !strncmp(style, expected, strlen(style))
                   : !strcmp(style, "cyber"));
     } else {
+        CHECK(!memcmp(before, &s_brain_surface, sizeof before));
         CHECK(calls == was + reject && awake == pokes && !s_glass_poke_req);
         CHECK(!cJSON_HasObjectItem(reply, "accepted"));
-        CHECK(cJSON_IsObject(cJSON_GetObjectItem(reply, "error")));
+        const cJSON *error = cJSON_GetObjectItem(reply, "error");
+        CHECK(cJSON_IsObject(error));
+        const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(error, "code"));
+        const char *wanted = status == JR_TOOL_STATUS_INVALID_ARGS ? "invalid_expression" :
+                             status == JR_TOOL_STATUS_STALE ? "stale_session" :
+                             reject ? "display_unavailable" : "screen_busy";
+        CHECK(code && !strcmp(code, wanted));
     }
     cJSON_Delete(reply);
+}
+
+static void check_voice_aliases(void)
+{
+    /* The model can borrow a watch dial name for a face. The receipt
+     * and the actual presenter must agree on the selected Cyber artwork. */
+    static const char *const cyber_styles[] = {
+        "reactor", "orrery", "jarvis", "diver", "dress", "pilot", "minimal",
+        "future", "skeleton", "celestial", "cyber-hud", "cyberpunk",
+    };
+    for (size_t i = 0; i < sizeof cyber_styles / sizeof *cyber_styles; ++i) {
+        char json[96];
+        snprintf(json, sizeof json, "{\"mood\":\"wink\",\"style\":\"%s\"}", cyber_styles[i]);
+        request(json, JR_TOOL_STATUS_OK, "wink");
+        s_brain_surface = (brain_surface_state_t){0};
+    }
+    static const struct { const char *json, *art; } aliases[] = {
+        {"{\"mood\":\"smile\"}", "happy"},
+        {"{\"mood\":\"sad\"}", "oops"},
+        {"{\"mood\":\"excited\"}", "party"},
+        {"{\"mood\":\"surprised\"}", "alert"},
+        {"{\"mood\":\"laugh\"}", "laughing"},
+        {"{\"style\":\"REACTOR\",\"mood\":\"sMiLe\"}", "happy"},
+        {"{\"mood\":\"WiNk\",\"style\":\"Cyber-HUD\"}", "wink"},
+        {"{\"mood\":\"SAD\",\"style\":\"Iris\"}", "iris.oops"},
+        {"{\"style\":\"Clay\",\"mood\":\"LaUgHiNg\"}", "clay.laughing"},
+    };
+    for (size_t i = 0; i < sizeof aliases / sizeof *aliases; ++i) {
+        request(aliases[i].json, JR_TOOL_STATUS_OK, aliases[i].art);
+        s_brain_surface = (brain_surface_state_t){0};
+    }
+}
+
+static void check_voice_replacement(void)
+{
+    const char *next = "{\"mood\":\"smile\",\"style\":\"reactor\"}";
+    const uint32_t start = test_now;
+    request("{\"mood\":\"Wink\"}", JR_TOOL_STATUS_OK, "wink");
+    test_now += 2000U; /* Still active, across tick rollover. */
+    s_tool_consent.active = true;
+    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    s_tool_consent.active = false;
+    s_voice_privacy_paused = true;
+    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    s_voice_privacy_paused = false;
+    blocked = 9; /* canvas */
+    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    blocked = 0;
+    reject = true;
+    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    reject = false;
+    request(next, JR_TOOL_STATUS_OK, "happy");
+    /* A leftover voice tag alone cannot authorise replacing an active
+     * display after the voice surface has been released. */
+    s_brain_surface.active = false;
+    blocked = 8;
+    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    blocked = 0;
+    s_brain_surface.active = true;
+    /* A paired face may have identical artwork, but a different owner. */
+    s_brain_surface.voice_expression = false;
+    strcpy(s_brain_surface.session, "paired");
+    strcpy(s_brain_surface.id, "face");
+    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    s_brain_surface = (brain_surface_state_t){0};
+    test_now = start;
+}
+
+/* Replay a Live functionCall that mistakenly echoes the current watch
+ * dial. Exercise the real frame parser and receipt serializer at both ends. */
+static void check_reactor_round_trip(void)
+{
+    jr_gemini_parse_t packet;
+    CHECK(jr_gemini_parse("{\"toolCall\":{\"functionCalls\":[{\"name\":\"show_expression\","
+                          "\"id\":\"face-7\",\"args\":{\"mood\":\"wink\",\"style\":\"REACTOR\"}}]}}",
+                          &packet));
+    CHECK(packet.count == 1 && packet.events[0].kind == JR_GEV_TOOL_CALL);
+    const jr_gemini_event_t *call = &packet.events[0];
+    CHECK(!strcmp(call->tool_name, "show_expression"));
+    jr_command_t cmd = {.tool_args = call->tool_args, .session_gen = 17};
+    local_tool_result_t result = {0};
+    device_show_expression(&cmd, &result, test_now);
+    CHECK(result.status == JR_TOOL_STATUS_OK && !strcmp(received.title, "wink"));
+    char *wire = jr_gemini_build_tool_response(call->call_id_text, call->tool_name, result.response_json);
+    jr_gemini_parse_free(&packet);
+    CHECK(wire);
+    cJSON *root = cJSON_Parse(wire);
+    free(wire);
+    const cJSON *tr = cJSON_GetObjectItem(root, "toolResponse");
+    const cJSON *fr = cJSON_GetArrayItem(cJSON_GetObjectItem(tr, "functionResponses"), 0);
+    const cJSON *reply = cJSON_GetObjectItem(fr, "response");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(reply, "accepted")));
+    CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(fr, "id")), "face-7"));
+    CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(reply, "style")), "cyber"));
+    CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(reply, "mood")), "wink"));
+    cJSON_Delete(root);
+    s_brain_surface = (brain_surface_state_t){0};
 }
 
 int main(void)
@@ -151,18 +298,25 @@ int main(void)
                      s ? (int)strlen(prefix) - 1 : 5, s ? prefix : "cyber", mood);
             snprintf(expected, sizeof expected, "%s%s", prefix, mood);
             request(json, JR_TOOL_STATUS_OK, expected);
-            s_brain_surface.active = false;
+            s_brain_surface = (brain_surface_state_t){0};
         }
     }
+    check_reactor_round_trip();
+    check_voice_aliases();
+    check_voice_replacement();
     const char *valid = "{\"mood\":\"Wink\"}";
-    request(valid, JR_TOOL_STATUS_OK, "wink");
-    request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
-    s_brain_surface = (brain_surface_state_t){0};
     const char *invalid[] = {
         NULL, "{}", "[]", "{", "{\"mood\":\"wink\"}{}", "{\"mood\":null}", "{\"style\":\"iris\"}",
         "{\"mood\":\"nope\"}", "{\"mood\":\"iris.wink\"}", "{\"mood\":\"wink\\u0000BAD\"}",
         "{\"mood\":\"wink\",\"style\":\"fake\"}", "{\"mood\":\"wink\",\"style\":\"\"}",
         "{\"mood\":\"wink\",\"mood\":\"love\"}", "{\"mood\":\"wink\",\"caption\":\"no\"}",
+        "{\"mood\":\"smile\",\"style\":\"reactor\",\"style\":\"iris\"}",
+        "{\"mood\":\"smile\",\"style\":\"reactor.extra\"}",
+        "{\"mood\":\"smile\",\"style\":\"reactor\\u0000bad\"}",
+        "{\"mood\":\"smile\",\"style\":\"cyberpunkish\"}",
+        "{\"mood\":\"smiley-extra\",\"style\":\"reactor\"}",
+        "{\"mood\":\"smile\",\"style\":true}",
+        "{\"mood\":\"smile\",\"style\":\"reactor\",\"ttl\":5}",
     };
     for (size_t n = 0; n < sizeof invalid / sizeof *invalid; ++n)
         request(invalid[n], JR_TOOL_STATUS_INVALID_ARGS, NULL);

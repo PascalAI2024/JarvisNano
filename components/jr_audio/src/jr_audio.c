@@ -34,6 +34,7 @@
 #include "jr_dsp/dsp.h"
 #include "jr_dsp/audio_power.h"
 #include "jr_dsp/spectrum.h"
+#include "playback_gate.h"
 
 #include "esp_aec.h"                  /* esp-sr direct low-level AEC             */
 
@@ -280,12 +281,7 @@ static _Atomic uint32_t       s_pb_dac_failures;
 static _Atomic uint32_t       s_pb_gaps_ended_by_silence;
 static jr_jitter_t            s_jitter;                 /* feeder task only */
 
-/* EARCON SAMPLES OUTSTANDING. Every sample a tone enqueues is counted here
- * and counted back out as the feeder writes it, so the feeder can tell the
- * stepper "this is UI feedback, not a reply". Without it a mute sweep booked
- * four holes and stepped the pre-roll 600 -> 900 (2026-09-05). Zeroed by
- * every ring flush, since the samples go with the ring. */
-static _Atomic uint32_t       s_pb_earcon_samples;
+static jr_pb_gate_t           s_pb_gate;                /* s_pb_lock */
 
 /* START-OF-REPLY PRE-ROLL. The feeder used to play the first sample the
  * moment it landed, so the speaker was only ever as far ahead of the network
@@ -294,26 +290,19 @@ static _Atomic uint32_t       s_pb_earcon_samples;
  * to 1.2 s, the parser never more than 91 ms behind, and the ring down to
  * 8 ms). Each hole came straight out of the speaker as a stutter.
  *
- * A reply now starts only once PB_PREROLL_SAMPLES are buffered, or after
- * PB_PREROLL_MAX_WAIT_MS with whatever has arrived, so the first burst's
- * lead absorbs the holes that follow. It costs up to 300 ms before the first
- * word of a reply that already took seconds to think; it does not apply to
- * diagnostic tones, which are UI feedback and must be immediate. The ring is
- * 512 KiB (~11 s), so holding never drops anything. Priming re-arms once the
- * ring has been empty for JR_JITTER_REPLY_GAP_MS: the next reply, not a hole. */
+ * The gate holds for the selected lead, end of generation, or the hard
+ * deadline. Tones bypass it only for their own samples. A brief dry spell
+ * inside the DAC tail resumes immediately. A longer gap rebuilds the lead
+ * before playing again. See playback_gate.h for the exact thresholds. */
 /* Measured 2026-09-01. Nine spoken turns: server stalls inside a reply ran
  * 0.8-1.34 s; at 300/700 one hole of 81-407 ms per turn survived, at 600/1000
  * none. Then a 30-minute soak (18 turns): clean for eleven turns, then seven
  * holes to 955 ms, every one at a reply START where only the pre-roll
- * applied (a 1313 ms stall minus 600 ms = the 713 ms hole measured). So the
- * pre-roll now matches the stalls actually seen, and the refill exceeds
- * them, for +0.4 s before a first word that already waits 2-4 s on
- * thinking. Tune live: /api/debug/gain?preroll=&refill=. */
+ * applied (a 1313 ms stall minus 600 ms = the 713 ms hole measured).
+ * Tune live: /api/debug/gain?preroll=&refill=. */
 #define PB_PREROLL_MS_DEFAULT    JR_JITTER_PREROLL_FLOOR_MS /* 600: first word */
-#define PB_REFILL_MS_DEFAULT     900u   /* lead rebuilt after a hole         */
-#define PB_PRIME_MAX_WAIT_MS     2000u  /* never hold longer than this       */
 static _Atomic uint32_t       s_pb_preroll_ms = PB_PREROLL_MS_DEFAULT;
-static _Atomic uint32_t       s_pb_refill_ms  = PB_REFILL_MS_DEFAULT;
+static _Atomic int32_t        s_pb_refill_ms  = -1;         /* automatic */
 /* ADAPTIVE PRE-ROLL. The walk (600 floor, 1500 ceiling, +300 per holey
  * reply, -200 per three clean) lives in jr_jitter, owned by the feeder.
  * s_pb_preroll_ms is its published value for the prime target and the gain
@@ -321,10 +310,6 @@ static _Atomic uint32_t       s_pb_refill_ms  = PB_REFILL_MS_DEFAULT;
  * feeder (-1 = nothing pending, 0 = reset the walk, >0 = pin), applied on
  * the feeder's next pass so the stepper stays single-owner. */
 static _Atomic int32_t        s_pb_preroll_req = -1;
-static bool                   s_pb_primed;              /* feeder task only */
-static uint32_t               s_pb_prime_target;        /* samples; feeder  */
-static uint32_t               s_pb_prime_start_ms;      /* feeder task only */
-static _Atomic bool           s_pb_skip_prime;          /* diagnostic queued */
 static _Atomic uint32_t       s_pb_prerolls;
 static _Atomic uint32_t       s_pb_preroll_timeouts;
 /* Who left the ring dry (see jr_audio_playback_stats_t). The feeder is the
@@ -334,7 +319,6 @@ static _Atomic uint32_t       s_pb_feeder_stall_max_ms;
 static _Atomic uint32_t       s_pb_refill_holds;
 static _Atomic uint32_t       s_pb_refill_hold_max_ms;
 static _Atomic uint32_t       s_pb_refill_hold_total_ms;
-static bool                   s_pb_refill_hold_open;   /* feeder task only */
 static uint32_t               s_pb_prev_pass_ms;       /* feeder task only */
 static bool                   s_pb_prev_wrote;         /* feeder task only */
 
@@ -348,17 +332,17 @@ void jr_audio_set_jitter_ms(int preroll_ms, int refill_ms)
         if (s_feeder != NULL) xTaskNotifyGive(s_feeder);
     }
     if (refill_ms >= 0) {
-        atomic_store(&s_pb_refill_ms, refill_ms > 3000 ? 3000u : (uint32_t)refill_ms);
+        atomic_store(&s_pb_refill_ms, refill_ms > 3000 ? 3000 : refill_ms);
     }
 }
 
 int jr_audio_preroll_ms(void) { return (int)atomic_load(&s_pb_preroll_ms); }
-int jr_audio_refill_ms(void)  { return (int)atomic_load(&s_pb_refill_ms); }
+int jr_audio_refill_ms(void)  { return (int)jr_pb_refill_target(0, atomic_load(&s_pb_refill_ms)); }
 
 static bool pb_tail_active(uint32_t now_ms)
 {
     const uint32_t tail = atomic_load(&s_playback_tail_until_ms);
-    return (int32_t)(tail - now_ms) > 0;
+    return tail != 0u && tail != now_ms && tail - now_ms <= JR_JITTER_TAIL_MS;
 }
 
 typedef struct {
@@ -1077,9 +1061,6 @@ static size_t pb_enqueue(const int16_t *frame, size_t samples,
     portENTER_CRITICAL(&s_pb_lock);
     /* Recheck under the ring lock so a normal writer that raced the chirp flag
      * cannot interleave with its all-or-nothing enqueue. */
-    if (diagnostic) {
-        atomic_store(&s_pb_skip_prime, true);
-    }
     if (!atomic_load(&s_sleeping) &&
         (diagnostic || !atomic_load(&s_diag_chirp_enqueuing))) {
         const size_t level = pb_count_locked();
@@ -1100,34 +1081,26 @@ static size_t pb_enqueue(const int16_t *frame, size_t samples,
         }
         s_pb_tail = (s_pb_tail + take) % PB_RING_SAMPLES;
         accepted = take;
-        if (diagnostic) {
-            atomic_fetch_add(&s_pb_earcon_samples, (uint32_t)take);
-        }
+        jr_pb_queued(&s_pb_gate, take, diagnostic);
     }
     portEXIT_CRITICAL(&s_pb_lock);
     if (accepted > 0 && s_feeder != NULL) xTaskNotifyGive(s_feeder);
     return accepted;
 }
 
-/* The feeder wrote `samples` from the ring: that many fewer earcon samples
- * are outstanding. Clamped at zero because a chunk can straddle the end of a
- * tone and the start of a reply queued behind it. */
-static void pb_earcon_drained(size_t samples)
+void jr_audio_playback_complete(void)
 {
-    uint32_t cur = atomic_load(&s_pb_earcon_samples);
-    while (cur != 0u) {
-        const uint32_t next = cur > samples ? cur - (uint32_t)samples : 0u;
-        if (atomic_compare_exchange_weak(&s_pb_earcon_samples, &cur, next)) {
-            break;
-        }
-    }
+    portENTER_CRITICAL(&s_pb_lock);
+    const bool wake = jr_pb_complete(&s_pb_gate, pb_count_locked());
+    portEXIT_CRITICAL(&s_pb_lock);
+    if (wake && s_feeder != NULL) xTaskNotifyGive(s_feeder);
 }
 
 /* Empty the ring. Any earcon samples in it go with it. */
 static void pb_flush_locked(void)
 {
     s_pb_head = s_pb_tail = 0;
-    atomic_store(&s_pb_earcon_samples, 0u);
+    s_pb_gate = (jr_pb_gate_t){0};
 }
 
 /* Runtime playback make-up gain in Q8 (256 == 1.0x). Tunable live so the
@@ -1225,7 +1198,6 @@ static void feeder_task(void *arg)
     int16_t *const chunk = s_feed_chunk;
     jr_jitter_init(&s_jitter, atomic_load(&s_pb_preroll_ms));
     jr_spectrum_init(&s_pb_spec);
-    s_pb_prime_target = atomic_load(&s_pb_preroll_ms) * 24u;
     for (;;) {
         (void)audio_reconcile(pdMS_TO_TICKS(100));
         if (atomic_load(&s_muted) || !atomic_load(&s_dac_open) ||
@@ -1241,61 +1213,39 @@ static void feeder_task(void *arg)
             jr_jitter_pin(&s_jitter, (uint32_t)req);
             atomic_store(&s_pb_preroll_ms, s_jitter.preroll_ms);
         }
-        size_t got = 0;
-        const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-        bool hold = false;
-        /* Read BEFORE this pass's write decrements it, so the chunk about to
-         * be written still counts as the tone's. */
-        const bool earcon = atomic_load(&s_pb_earcon_samples) > 0u;
         portENTER_CRITICAL(&s_pb_lock);
-        size_t avail = pb_count_locked();
-        if (avail > 0 && !s_pb_primed) {
-            if (atomic_exchange(&s_pb_skip_prime, false)) {
-                s_pb_primed = true;                 /* a tone: play it now */
-            } else if (avail >= s_pb_prime_target) {
-                s_pb_primed = true;
-                atomic_fetch_add(&s_pb_prerolls, 1u);
-            } else if (s_pb_prime_start_ms == 0u) {
-                s_pb_prime_start_ms = now_ms;
-                hold = true;
-            } else if (now_ms - s_pb_prime_start_ms >= PB_PRIME_MAX_WAIT_MS) {
-                s_pb_primed = true;                 /* short reply: go */
-                atomic_fetch_add(&s_pb_preroll_timeouts, 1u);
-            } else {
-                hold = true;
-            }
-            /* A hold that follows a hole is silence the hold itself adds on
-             * top of the network's: book how long it lasted. */
-            if (s_pb_refill_hold_open && s_pb_prime_start_ms != 0u) {
-                if (s_pb_primed) {
-                    const uint32_t held = now_ms - s_pb_prime_start_ms;
-                    atomic_fetch_add(&s_pb_refill_holds, 1u);
-                    atomic_fetch_add(&s_pb_refill_hold_total_ms, held);
-                    if (held > atomic_load(&s_pb_refill_hold_max_ms)) {
-                        atomic_store(&s_pb_refill_hold_max_ms, held);
-                    }
-                    s_pb_refill_hold_open = false;
-                }
+        const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        const bool tail_active = pb_tail_active(now_ms);
+        const size_t avail = pb_count_locked();
+        const jr_pb_pass_t pass = jr_pb_step(&s_pb_gate, now_ms, avail, PB_FEED_CHUNK,
+                                             tail_active, atomic_load(&s_pb_preroll_ms),
+                                             atomic_load(&s_pb_refill_ms));
+        const size_t got = pass.take;
+        if (got > 0) {
+            /* Publish ownership before dequeue even on the last chunk. */
+            atomic_store(&s_feeder_writing, true);
+            s_pb_head = jr_pb_read(chunk, s_pb, PB_RING_SAMPLES, s_pb_head, got);
+        }
+        portEXIT_CRITICAL(&s_pb_lock);
+
+        /* Only the feeder books counters. No need to hold off the writer. */
+        const bool earcon = pass.earcon;
+        if (pass.full) atomic_fetch_add(&s_pb_prerolls, 1u);
+        if (pass.timed_out) atomic_fetch_add(&s_pb_preroll_timeouts, 1u);
+        if (pass.refill_held_ms) {
+            atomic_fetch_add(&s_pb_refill_holds, 1u);
+            atomic_fetch_add(&s_pb_refill_hold_total_ms, pass.refill_held_ms);
+            if (pass.refill_held_ms > atomic_load(&s_pb_refill_hold_max_ms)) {
+                atomic_store(&s_pb_refill_hold_max_ms, pass.refill_held_ms);
             }
         }
-        /* The feeder's own stall: this pass has audio waiting and the last one
-         * wrote some, so the gap between them should be one chunk (~32 ms). */
-        if (avail > 0 && s_pb_prev_wrote && !hold) {
+        /* With audio on both passes the expected gap is one write (~32 ms). */
+        if (got > 0 && s_pb_prev_wrote) {
             const uint32_t gap = now_ms - s_pb_prev_pass_ms;
             if (gap > atomic_load(&s_pb_feeder_stall_max_ms)) {
                 atomic_store(&s_pb_feeder_stall_max_ms, gap);
             }
         }
-        size_t take = hold ? 0 : (avail < PB_FEED_CHUNK) ? avail : PB_FEED_CHUNK;
-        /* Publish before dequeue: the ring can become empty while this chunk
-         * still owns the DAC. Lifecycle readers use the same ring lock. */
-        if (take > 0) atomic_store(&s_feeder_writing, true);
-        for (size_t i = 0; i < take; ++i) {
-            chunk[i] = s_pb[s_pb_head];
-            s_pb_head = (s_pb_head + 1) % PB_RING_SAMPLES;
-        }
-        got = take;
-        portEXIT_CRITICAL(&s_pb_lock);
         s_pb_prev_pass_ms = now_ms;
         s_pb_prev_wrote = got > 0;
 
@@ -1304,7 +1254,7 @@ static void feeder_task(void *arg)
          * host tests pin exactly which passes count. */
         jr_jitter_out_t jo;
         jr_jitter_feed(&s_jitter, now_ms, (uint32_t)avail,
-                       pb_tail_active(now_ms), earcon, &jo);
+                       tail_active, earcon, &jo);
         if (jo.hole_booked) {
             atomic_fetch_add(&s_pb_underruns, 1u);
             if (jo.hole_ms > atomic_load(&s_pb_max_gap_ms)) {
@@ -1330,21 +1280,12 @@ static void feeder_task(void *arg)
                          (unsigned)jo.preroll_prev_ms, (unsigned)jo.preroll_ms);
             }
         }
-        if (hold) {
+        if (pass.wait_ms) {
             atomic_store(&s_pb_live_rms, 0u);
             pb_spec_clear_if_active();
-            /* Event-driven pre-roll wait: pb_enqueue wakes us immediately as
-             * chunks arrive; bounded timeout guarantees PB_PRIME_MAX_WAIT_MS
-             * fires on time even for a short reply. */
-            uint32_t wait_ms = 100u;
-            if (s_pb_prime_start_ms != 0u) {
-                const uint32_t elapsed = now_ms - s_pb_prime_start_ms;
-                const uint32_t rem = elapsed < PB_PRIME_MAX_WAIT_MS
-                                         ? PB_PRIME_MAX_WAIT_MS - elapsed : 10u;
-                if (rem < wait_ms) {
-                    wait_ms = rem < 10u ? 10u : rem;
-                }
-            }
+            /* Arrival or end of generation wakes us immediately. Keep a
+             * bounded backstop for a stalled stream without a terminal. */
+            const uint32_t wait_ms = pass.wait_ms < 100u ? pass.wait_ms : 100u;
             const TickType_t wait_ticks = pdMS_TO_TICKS(wait_ms);
             (void)ulTaskNotifyTake(pdTRUE, wait_ticks > 0 ? wait_ticks : 1);
             continue;
@@ -1352,23 +1293,6 @@ static void feeder_task(void *arg)
         if (got == 0) {
             atomic_store(&s_pb_live_rms, 0u);
             pb_spec_clear_if_active();
-            if (jo.gap_opened) {
-                /* The ring ran dry while the tail of the last write was still
-                 * audible: a hole. Whatever arrives next must rebuild a
-                 * bigger lead before playing, so the NEXT hole is absorbed. */
-                s_pb_primed = false;
-                s_pb_prime_start_ms = 0u;
-                s_pb_prime_target = atomic_load(&s_pb_refill_ms) * 24u;
-                s_pb_refill_hold_open = true;
-            }
-            /* Once the ring has been empty long enough that whatever comes
-             * next is a new reply, re-arm the smaller start-of-reply lead. */
-            if (jo.idle) {
-                s_pb_refill_hold_open = false;   /* a new reply, not a hole */
-                s_pb_primed = false;
-                s_pb_prime_start_ms = 0u;
-                s_pb_prime_target = atomic_load(&s_pb_preroll_ms) * 24u;
-            }
             cue_settle_mute();
             /* Event-driven idle sleep: woken immediately by pb_enqueue, earcon
              * commit, or mute/unmute; bounded to 100 ms (or sooner when an
@@ -1422,14 +1346,9 @@ static void feeder_task(void *arg)
         /* Publish the tail BEFORE dropping in-flight ownership. */
         atomic_store(&s_playback_tail_until_ms,
                      atomic_load(&s_muted) || wr != ESP_CODEC_DEV_OK
-                         ? 0u : (uint32_t)(esp_timer_get_time() / 1000) + 80u);
+                         ? 0u : (uint32_t)(esp_timer_get_time() / 1000) + JR_JITTER_TAIL_MS);
         atomic_store(&s_feeder_writing, false);
         xSemaphoreGive(s_dac_guard);
-        /* After the write, so the earcon's tail in the stepper starts where
-         * the DAC's does: the first pass with no outstanding samples. */
-        if (earcon) {
-            pb_earcon_drained(got);
-        }
         if (wr == ESP_CODEC_DEV_OK) {
             /* codec-dev may apply software volume in place, so capture after
              * the successful write to reflect the submitted PCM exactly. */
@@ -1657,16 +1576,13 @@ void jr_audio_playback_stats_reset(void)
 
 bool jr_audio_playback_pending(void)
 {
-    bool buffered = false;
-    if (s_pb != NULL) {
-        portENTER_CRITICAL(&s_pb_lock);
-        buffered = pb_count_locked() > 0;
-        portEXIT_CRITICAL(&s_pb_lock);
-    }
-    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-    uint32_t tail = atomic_load(&s_playback_tail_until_ms);
-    bool tail_active = (int32_t)(tail - now) > 0;
-    return buffered || atomic_load(&s_feeder_writing) || tail_active;
+    if (s_pb == NULL) return false;
+    /* Observe ownership before the tail. Otherwise the DAC can publish a
+     * fresh tail and drop ownership between reads, hiding the final write. */
+    portENTER_CRITICAL(&s_pb_lock);
+    const bool busy = pb_count_locked() > 0 || atomic_load(&s_feeder_writing);
+    portEXIT_CRITICAL(&s_pb_lock);
+    return busy || pb_tail_active((uint32_t)(esp_timer_get_time() / 1000));
 }
 
 /* Open the DAC. Shared by the real unmute and by a tone, which differ only in

@@ -93,6 +93,7 @@ typedef struct {
     jr_gemini_param_type_t type;        /* default (0) == STRING                */
     const char            *description; /* NULL => ""                           */
     bool                   required;    /* listed in the schema "required" array*/
+    const char *const     *choices;     /* optional NULL-terminated string enum */
 } jr_gemini_fn_param_t;
 
 /* A single declared function tool.

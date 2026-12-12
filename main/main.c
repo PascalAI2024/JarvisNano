@@ -582,21 +582,26 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
     {
         .name = "show_expression",
         .description =
-            "Animate your face on Nano's screen for 5 seconds, silently. "
-            "Use for requests like 'give me a wink' or a fitting spontaneous "
-            "reaction. Pick the nearest mood. A busy screen takes priority.",
-        .arg_name = "mood",
-        .arg_desc =
-            "One of hello, curious, thinking, happy, proud, oops, sleepy, love, "
-            "listening, scanning, wink, laughing, alert, working, success, party.",
+            "Immediately animate a face for five seconds. For 'show me an "
+            "expression' call with mood wink. All dials support every face. "
+            "No watch change. Speak briefly after success.",
         .params = {{
+            .name = "mood",
+            .type = JR_GEMINI_PT_STRING,
+            .description = "Nearest expression. Default wink.",
+            .required = true,
+            .choices = (const char *const[]){
+                "hello", "curious", "thinking", "happy", "proud", "oops", "sleepy", "love",
+                "listening", "scanning", "wink", "laughing", "alert", "working", "success", "party", NULL
+            },
+        }, {
             .name = "style",
             .type = JR_GEMINI_PT_STRING,
-            .description =
-                "One of cyber (default), vintage, clay, nova, ruby, vega, iris.",
+            .description = "Omit unless explicitly requested. Face art only. Default cyber. Never a watch dial.",
             .required = false,
+            .choices = (const char *const[]){"cyber", "vintage", "clay", "nova", "ruby", "vega", "iris", NULL},
         }},
-        .param_count = JR_GEMINI_PARAM_COUNT(1),
+        .param_count = JR_GEMINI_PARAM_COUNT(2),
     },
     /* Keep last. Fast only drops this declaration at session setup. */
     {
@@ -1300,9 +1305,10 @@ static int logring_vprintf(const char *fmt, va_list ap)
             size_t w = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
             portENTER_CRITICAL(&s_logring_mux);
             size_t head = s_logring_head;
-            for (size_t i = 0; i < w; ++i) {
-                s_logring[(head + i) % LOGRING_CAP] = line[i];
-            }
+            size_t first = LOGRING_CAP - head;
+            if (first > w) first = w;
+            memcpy(s_logring + head, line, first);
+            if (first < w) memcpy(s_logring, line + first, w - first);
             s_logring_head = (head + w) % LOGRING_CAP;
             s_logring_len = s_logring_len + w > LOGRING_CAP
                                 ? LOGRING_CAP : s_logring_len + w;
@@ -2709,7 +2715,7 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
     a->rx_frames++;
     if (ge->kind == JR_GEV_AUDIO_CHUNK) {
         ESP_LOGD(TAG, "rx: audio samples=%u", (unsigned)ge->pcm_len);
-    } else if (ge->kind == JR_GEV_RESUMPTION_UPDATE ||
+    } else if (ge->kind == JR_GEV_TEXT || ge->kind == JR_GEV_RESUMPTION_UPDATE ||
                ge->kind == JR_GEV_UNKNOWN) {
         ESP_LOGD(TAG, "rx: server event kind=%d", (int)ge->kind);
     } else {
@@ -2798,6 +2804,7 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
         s_caption_acc[0] = '\0';   /* next turn starts a fresh caption; the
                                     * finished one stays readable until the
                                     * phase leaves Speaking */
+        jr_audio_playback_complete();
         if (jr_audio_playback_pending()) {
             a->terminal_pending = true;
             e = jr_event(JR_EV_HEARTBEAT);
@@ -2809,6 +2816,7 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
         jr_reply_cut_boundary(&s_reply_cut);
         a->rx_generation_complete++;
         s_caption_acc[0] = '\0';
+        jr_audio_playback_complete();
         if (jr_audio_playback_pending()) {
             a->terminal_pending = true;
             e = jr_event(JR_EV_HEARTBEAT);
@@ -2914,11 +2922,9 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
         break;
     case JR_GEV_TEXT:
         a->rx_text_parts++;
-        /* Output-audio transcript: what JARVIS actually said. Log it (proof of
-         * English), retain the tail for /api/gemini/live diag, and stream it
-         * onto the glass as the live caption (STATE-04). */
+        /* Keep captions and the paired diagnostic tail. Logging every token
+         * here also blocked the audio receive path on the serial console. */
         if (ge->text && ge->text[0]) {
-            ESP_LOGI(TAG, "jarvis says: %.*s", 160, ge->text);
             strlcpy(s_last_said, ge->text, sizeof s_last_said);
             caption_append(ge->text);
             activity_note_said(ge->text);
@@ -3936,7 +3942,7 @@ void handle_say(const char *text)
      * the first-boot crash trigger. */
     jr_state_t p = jr_orch_phase(&s_app.orch);
     uint64_t now = jr_clock_now_ms(&s_app.clock);
-    ESP_LOGI(TAG, "arm: say received (phase=%s) text=\"%.32s\"", jr_state_name(p), text);
+    ESP_LOGI(TAG, "arm: text turn received (phase=%s)", jr_state_name(p));
     if (p == JR_ST_IDLE || p == JR_ST_BACKOFF || p == JR_ST_FATAL) {
         jr_orch_inject(&s_app.orch, jr_event(JR_EV_USER_START), now);
         jr_orch_step(&s_app.orch, now);   /* drive Connect (async ws.connect) */
@@ -6977,13 +6983,12 @@ static void compose_system_instruction(void)
         "television, music, other people talking to each other. When in "
         "doubt, answer briefly.\n"
         "- Never narrate that you are listening or thinking.\n\n"
-        "Your round screen is your animated face: 16 expressions in 7 styles "
-        "(112 combinations). Call show_expression for a requested look. If "
-        "asked whether you have expressions, say yes and demonstrate an Iris "
-        "wink unless asked to just explain. Occasionally react naturally, e.g. "
-        "a proud smile for good news. Use at most once per reply. Skip routine "
-        "tasks, serious moments and replies needing another card. Speak "
-        "normally. If the screen is busy, don't retry or claim it showed.\n\n";
+        "Your face has 16 expressions in 7 art styles (112 combinations). "
+        "When asked to show a face, emotion or example, call show_expression "
+        "immediately. Default to mood wink. Omit style unless requested. "
+        "Watch dials like Reactor never limit expressions. A question about "
+        "your expressions invites a wink unless asked to explain only. "
+        "One face per reply. If busy, say so briefly. Never pretend it showed.\n\n";
     char when[160] = "";
     time_t tt = time(NULL);
     struct tm tmv;

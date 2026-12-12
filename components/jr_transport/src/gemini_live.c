@@ -75,16 +75,13 @@ static int b64_val(int c)
     return -1;
 }
 
-/* Decode into a fresh byte buffer; *outlen set to byte count. Whitespace and
- * padding are skipped. Returns NULL on OOM. */
-static uint8_t *b64_decode(const char *s, size_t *outlen)
+/* Decode into the event's owned PCM storage. Eight base64 characters carry
+ * three PCM16 samples. Reserve one extra group for a partial tail, including
+ * the empty case. Padding and whitespace never contribute bits. */
+static jr_pcm_t *b64_decode_pcm(const char *s, size_t *samples)
 {
-    size_t n = 0;
-    for (const char *p = s; *p; p++) {
-        if (b64_val((unsigned char)*p) >= 0) { n++; }
-    }
-    size_t cap = (n / 4) * 3 + 3;
-    uint8_t *out = (uint8_t *)malloc(cap ? cap : 1);
+    const size_t cap = (strlen(s) / 8) * 3 + 3;
+    jr_pcm_t *out = (jr_pcm_t *)malloc(cap * sizeof(*out));
     if (!out) {
         return NULL;
     }
@@ -96,12 +93,15 @@ static uint8_t *b64_decode(const char *s, size_t *outlen)
         if (v < 0) { continue; }
         acc = (acc << 6) | (uint32_t)v;
         bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out[o++] = (uint8_t)((acc >> bits) & 0xff);
+        if (bits >= 16) {
+            bits -= 16;
+            /* The first wire byte is the low byte on every host. Only
+             * emit complete pairs, discarding any trailing odd byte. */
+            const uint16_t pair = (uint16_t)(acc >> bits);
+            out[o++] = (jr_pcm_t)(((pair & 0xffu) << 8) | (pair >> 8));
         }
     }
-    *outlen = o;
+    *samples = o;
     return out;
 }
 
@@ -283,6 +283,19 @@ char *jr_gemini_build_setup(const jr_gemini_config_t *cfg)
                 cJSON_AddStringToObject(p, "type", tname);
                 cJSON_AddStringToObject(p, "description",
                                         pp->description ? pp->description : "");
+                if (pp->type == JR_GEMINI_PT_STRING && pp->choices && *pp->choices) {
+                    cJSON *choices = cJSON_AddArrayToObject(p, "enum");
+                    for (const char *const *v = pp->choices; *v; ++v) {
+                        cJSON *choice = cJSON_CreateString(*v);
+                        if (!choices || !choice || !cJSON_AddItemToArray(choices, choice)) {
+                            cJSON_Delete(choice);
+                            cJSON_Delete(fn);
+                            cJSON_Delete(fdtool);
+                            cJSON_Delete(root);
+                            return NULL;
+                        }
+                    }
+                }
                 if (pp->type == JR_GEMINI_PT_STRING_ARRAY) {
                     /* An array property is INVALID to Gemini without "items";
                      * the whole reason ask_user could not be declared before. */
@@ -511,17 +524,9 @@ static void parse_audio_part(jr_gemini_parse_t *out, const cJSON *blob)
 {
     const cJSON *data = cJSON_GetObjectItemCaseSensitive(blob, "data");
     if (!cJSON_IsString(data) || !data->valuestring) { return; }
-    size_t nbytes = 0;
-    uint8_t *bytes = b64_decode(data->valuestring, &nbytes);
-    if (!bytes) { return; }
-    size_t nsamp = nbytes / 2;
-    jr_pcm_t *pcm = (jr_pcm_t *)malloc((nsamp ? nsamp : 1) * sizeof(jr_pcm_t));
-    if (!pcm) { free(bytes); return; }
-    for (size_t i = 0; i < nsamp; i++) {
-        uint16_t s = (uint16_t)bytes[2 * i] | ((uint16_t)bytes[2 * i + 1] << 8);
-        pcm[i] = (jr_pcm_t)s;
-    }
-    free(bytes);
+    size_t nsamp = 0;
+    jr_pcm_t *pcm = b64_decode_pcm(data->valuestring, &nsamp);
+    if (!pcm) { return; }
     uint32_t rate = JR_GEMINI_RX_RATE;
     const cJSON *mime = cJSON_GetObjectItemCaseSensitive(blob, "mimeType");
     if (cJSON_IsString(mime) && mime->valuestring) {

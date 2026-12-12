@@ -390,16 +390,23 @@ power save off), the device's receive counters (`/api/device/health` →
 | Parser lag (queue wait) | ≤ 142 ms |
 | Frames per 3–4 sentence reply | 55–121 |
 
-The output transcription events arrive on the same cadence as the audio, and
-a playback hole sat exactly inside a 1.75 s silence between two consecutive
-transcript words — so the stalls are the server's generation, not the radio
-or the device. Consequence for any client: the speaker must run **behind**
-the network. JarvisRobot v5 pre-rolls 600 ms before a reply's first word and
-rebuilds a 1500 ms lead after any hole; the pre-roll before a first word is 600 ms (`jr_audio.c`, `PB_PREROLL_MS_DEFAULT`
-/ `PB_REFILL_MS_DEFAULT`, tunable via `/api/debug/gain?preroll=&refill=`);
-below that, one hole of 81–407 ms per reply survived. A WebSocket receive
-queue of 24 frames overflowed on the post-stall burst and dropped speech
-before parsing; 96 does not.
+Output transcription paused for 1.75 s between consecutive words during one
+playback gap. The speaker needs a lead to absorb bursts. A receive queue of
+24 frames overflowed in that test. The current queue holds 96.
+
+| When | What the Nano does |
+| --- | --- |
+| First word | Buffer 600–1,500 ms, adapting to recent underruns. |
+| Next packet arrives within the active 80 ms DAC tail | Resume immediately. |
+| Audio runs dry mid-reply | Rebuild 900 ms minus the elapsed gap, with a 384 ms floor. |
+| Gemini finishes generating or closes the turn | Drain queued speech immediately, even for a short reply. |
+| No completion arrives | Stop waiting after 2 s of buffering. |
+
+See `components/jr_audio/src/playback_gate.h`. The bench route
+`/api/debug/gain?preroll=&refill=` can pin a lead. Compare `underruns` and
+`refill_hold_total_ms` across similar replies using `GET /api/device/health`.
+These counters measure different parts of a pause. Neither measures the
+listener's exact time in silence.
 
 ## Open questions from the July review
 

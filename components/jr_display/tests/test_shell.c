@@ -7354,6 +7354,70 @@ static void test_park_yields_to_blank_to_a_failed_lock_and_to_a_dial(void)
     pk_reset();
 }
 
+static void snapshot_submit_test_frame(void)
+{
+    static uint16_t strip[HUD_W * JR_DISPLAY_STRIP_ROWS];
+    memset(strip, 0x6c, sizeof strip);
+    for (int y = 0; y < HUD_H; y += JR_DISPLAY_STRIP_ROWS) {
+        const int end = y + JR_DISPLAY_STRIP_ROWS;
+        snapshot_record_flush(&s_display, 0, y, HUD_W, end < HUD_H ? end : HUD_H, strip, false);
+    }
+    assert(!s_display.snapshot_armed);  /* Host scheduler ticks are frozen. */
+}
+
+static void test_snapshot_scratch_reclaim(void)
+{
+    const jr_display_ctx_t saved = s_display;
+    const int64_t saved_us = s_fake_us;
+    memset(&s_display, 0, sizeof s_display);
+    s_display.init_state = JR_DISPLAY_INIT_READY;
+    s_display.board.width = HUD_W;
+    s_display.board.height = HUD_H;
+    s_fake_us = ((int64_t)UINT32_MAX - 10000) * 1000;
+    s_stub_delay_hook = snapshot_submit_test_frame;
+    jr_display_snapshot_info_t info = {0};
+    CHECK(jr_display_snapshot_get_info(&info) == ESP_OK && info.frame_id == 1,
+          "lazy mirror publishes the first request");
+    uint16_t *published = s_display.snapshot_rgb565;
+    const uint32_t requested = s_display.snapshot_consumer_ms;
+    s_fake_us += (JR_DISPLAY_SNAPSHOT_IDLE_MS - 1000) * 1000LL;
+    snapshot_reclaim_idle(&s_display, requested - 1);  /* request newer than frame */
+    snapshot_reclaim_idle(&s_display, requested + JR_DISPLAY_SNAPSHOT_IDLE_MS - 1);
+    CHECK(s_display.snapshot_capture_rgb565, "fresh scratch survives a stale frame timestamp");
+    s_fake_us += 1000000;
+    snapshot_reclaim_idle(&s_display, requested + JR_DISPLAY_SNAPSHOT_IDLE_MS);
+    CHECK(!s_display.snapshot_capture_rgb565 && s_display.snapshot_valid &&
+          s_display.snapshot_rgb565 == published && s_display.snapshot_frame_id == 1 &&
+          published[(HUD_H / 2) * HUD_W + HUD_W / 2] == 0x6c6c,
+          "idle across clock wrap retires only scratch and preserves cinema");
+    s_stub_malloc_fail = 1;
+    CHECK(jr_display_snapshot_get_info(&info) == ESP_ERR_NO_MEM &&
+          !s_display.snapshot_armed && !s_display.snapshot_capture_rgb565 &&
+          s_display.snapshot_rgb565 == published && s_display.snapshot_valid,
+          "scratch allocation failure leaves the last published frame intact");
+    const size_t baseline = s_stub_heap_bytes;
+    CHECK(jr_display_snapshot_get_info(&info) == ESP_OK && info.frame_id == 2 &&
+          s_display.snapshot_capture_rgb565 == published && s_stub_heap_bytes == baseline + info.bytes,
+          "retry allocates exactly one frame and publishes a fresh generation");
+    CHECK(jr_display_snapshot_get_info(&info) == ESP_OK && info.frame_id == 3 &&
+          s_display.snapshot_rgb565 == published && s_stub_heap_bytes == baseline + info.bytes,
+          "subsequent requests rotate without allocating again");
+    s_display.snapshot_armed = 1U;  /* simulate an abandoned partial refresh */
+    s_display.snapshot_next_y = JR_DISPLAY_STRIP_ROWS;
+    s_fake_us += JR_DISPLAY_SNAPSHOT_IDLE_MS * 1000LL;
+    snapshot_reclaim_idle(&s_display, (uint32_t)(s_fake_us / 1000));
+    CHECK(!s_display.snapshot_armed && !s_display.snapshot_capture_rgb565 &&
+          !s_display.snapshot_next_y && s_display.snapshot_rgb565 == published &&
+          s_stub_heap_bytes == baseline, "expired partial capture also gives the frame back");
+    heap_caps_free(s_display.snapshot_capture_rgb565);
+    heap_caps_free(s_display.snapshot_rgb565);
+    vSemaphoreDelete(s_display.snapshot_lock);
+    s_display = saved;
+    s_fake_us = saved_us;
+    s_stub_delay_hook = NULL;
+    s_stub_malloc_fail = 0;
+}
+
 static void test_snapshot_mirror_blacks_out_the_corners(void)
 {
     enum { W = 466, H = 466, STRIP = 12 };
@@ -8196,6 +8260,23 @@ static void test_voice_motion(void)
     pk_tick();
     CHECK(s_parked && !s_stub_anim_visible && presenter_ticks_the_glass(),
           "voice presenter drives full-screen Home without decoding a hidden face");
+    jr_display_surface_t card = {.kind = JR_DISPLAY_SURFACE_EXPRESSION, .title = "iris.wink"};
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "voice reaction presents");
+    pk_tick();
+    CHECK(s_parked && !s_stub_anim_visible && presenter_ticks_the_glass(),
+          "reaction keeps the speaking clip parked and keeps drawing");
+    pk_request(JR_FACE_LISTENING);
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "same reaction presents again");
+    pk_tick();
+    CHECK(s_parked && !s_stub_anim_visible && presenter_ticks_the_glass(),
+          "repeat across a voice change never restarts the hidden clip");
+    card.kind = JR_DISPLAY_SURFACE_NOTICE;
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "ordinary notice presents");
+    pk_tick();
+    CHECK(!s_parked && s_stub_anim_visible, "other cards retain their normal backdrop policy");
+    jr_display_surface_dismiss();
+    pk_request(JR_FACE_SPEAKING);
+    pk_tick();
     jr_display_holo_set(false);
     presenter_backdrop_tick(&s_display);
     CHECK(!s_parked && s_stub_anim_visible, "turning off the wave reveals the playing face");
@@ -8212,6 +8293,14 @@ static void test_voice_motion(void)
     pk_request(JR_FACE_MUTED);
     presenter_backdrop_tick(&s_display);
     CHECK(!s_parked, "mute releases the backdrop before the next scan");
+    CHECK(!presenter_ticks_the_glass(), "muted Home uses the clip timer");
+    card.kind = JR_DISPLAY_SURFACE_EXPRESSION;
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "Studio reaction presents over mute");
+    pk_tick();
+    CHECK(!s_parked && presenter_ticks_the_glass(), "Studio keeps drawing over a slow clip");
+    jr_display_surface_dismiss();
+    pk_tick();
+    CHECK(!presenter_ticks_the_glass(), "closing Studio restores the muted cadence");
     jr_display_set_render_fps(fps);
     jr_display_holo_set(false);
     jr_display_glass3_set(mode);
@@ -8706,6 +8795,7 @@ int main(void)
     test_other_owners_of_the_backdrop_withdraw_the_park();
     test_a_face_requested_while_parked_is_the_face_that_comes_back();
     test_park_yields_to_blank_to_a_failed_lock_and_to_a_dial();
+    test_snapshot_scratch_reclaim();
     test_snapshot_mirror_blacks_out_the_corners();
     test_timer_overlay();
     test_rim_level_arc();

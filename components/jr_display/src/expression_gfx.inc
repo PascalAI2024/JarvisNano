@@ -228,20 +228,19 @@ static void ex_star(const ex_row_t *r, int x, int y, int size, uint16_t color)
 #include "expression_iris.inc"
 
 static void draw_expression(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels,
-                            const char *name, const char *caption, uint32_t elapsed_ms)
+                            const ex_pose_t *pose, const char *caption)
 {
-    const bool text = caption && caption[0];
-    const ex_pose_t p = ex_pose(name, text, elapsed_ms);
     surface_text_t label = {0};
-    if (text && y2 > 325 && y1 < 401)
+    if (pose->caption && y2 > 325 && y1 < 401)
         surface_layout(&label, caption, HUD_W / 2, 357, 302, 2, GLASS_FONT_VALUE);
     void (*const render)(const ex_row_t *, const ex_pose_t *) =
-        p.style == EX_IRIS ? ex_iris : p.style >= EX_NOVA ? ex_crew :
-        p.style == EX_VINTAGE ? ex_vintage : p.style == EX_CLAY ? ex_clay : ex_cyber;
+        pose->style == EX_IRIS ? ex_iris : pose->style >= EX_NOVA ? ex_crew :
+        pose->style == EX_VINTAGE ? ex_vintage : pose->style == EX_CLAY ? ex_clay : ex_cyber;
     ex_row_t r = {.px = pixels, .swap = ctx->board.swap_color_bytes};
     for (r.y = y1; r.y < y2; ++r.y, r.px += HUD_W) {
         if (!surface_clip_x(r.y, &r.lo, &r.hi)) continue;
-        render(&r, &p);
-        if (label.n) surface_lines_row(r.px, r.y, r.lo, r.hi, r.swap, &label, p.style == EX_VINTAGE ? 0xff56 : p.pearl);
+        render(&r, pose);
+        if (label.n) surface_lines_row(r.px, r.y, r.lo, r.hi, r.swap, &label,
+                                       pose->style == EX_VINTAGE ? 0xff56 : pose->pearl);
     }
 }

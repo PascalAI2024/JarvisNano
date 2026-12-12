@@ -1364,7 +1364,17 @@ static bool voice_expression_name(const char *json, char *name, size_t cap)
         else { valid = false; break; }
     }
     if (valid && mood) {
-        const bool cyber = !style || strcasecmp(style, "cyber") == 0;
+        if (!strcasecmp(mood, "smile")) mood = "happy";
+        else if (!strcasecmp(mood, "sad")) mood = "oops";
+        else if (!strcasecmp(mood, "excited")) mood = "party";
+        else if (!strcasecmp(mood, "surprised")) mood = "alert";
+        else if (!strcasecmp(mood, "laugh")) mood = "laughing";
+        /* A dial echoed from device_status is not a face style. Leave the
+         * selected dial untouched and use the default expression art. */
+        jr_watch_style_t dial;
+        const bool cyber = !style || !strcasecmp(style, "cyber") ||
+            !strcasecmp(style, "cyber-hud") || !strcasecmp(style, "cyberpunk") ||
+            device_parse_watch_style(style, &dial);
         int n = snprintf(name, cap, "%s%s%s", cyber ? "" : style, cyber ? "" : ".", mood);
         valid = n > 0 && (size_t)n < cap;
         for (int i = 0; valid && i < n; ++i) name[i] = (char)tolower((unsigned char)name[i]);
@@ -1381,16 +1391,17 @@ static bool voice_expression_name(const char *json, char *name, size_t cap)
 static bool voice_expression_available(uint32_t now_ms)
 {
     const uint32_t until = atomic_load(&s_pairing_claim_until_ms);
+    const bool own = s_brain_surface.active && s_brain_surface.voice_expression;
     return !atomic_load(&s_voice_privacy_paused) && !atomic_load(&s_flip_muted) &&
         !atomic_load(&s_ota_active) && !operator_mode_active(now_ms) &&
         s_demo_start_ms == 0U &&
         !(atomic_load(&s_pairing_claim_code) && (int32_t)(until - now_ms) > 0) &&
         !atomic_load(&s_touch_challenge_active) && !atomic_load(&s_touch_challenge_start_requested) &&
-        !s_tool_consent.active && !s_brain_surface.active && !s_brain_surface.local_owned &&
+        !s_tool_consent.active && (!s_brain_surface.active || own) && !s_brain_surface.local_owned &&
         jr_display_is_ready() && !jr_display_update_visible() &&
         !jr_display_boot_ignition_active() && jr_display_get_test_pattern() == JR_DISPLAY_TEST_OFF &&
         jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE && !jr_display_choices_active() &&
-        !jr_display_surface_is_active() && !jr_display_canvas_active() && !jr_display_gist_active() &&
+        (own || !jr_display_surface_is_active()) && !jr_display_canvas_active() && !jr_display_gist_active() &&
         !jr_display_desk_mode_active() && !jr_display_aquarium_active() &&
         !jr_timer_any_ringing(&s_timers);
 }
@@ -1404,7 +1415,7 @@ static void device_show_expression(const jr_command_t *cmd, local_tool_result_t 
     if (!voice_expression_name(cmd->tool_args, face.view.title, sizeof face.view.title)) {
         slot->status = JR_TOOL_STATUS_INVALID_ARGS;
         snprintf(out, cap, "{\"error\":{\"code\":\"invalid_expression\","
-                 "\"message\":\"Choose one listed mood and an optional listed style.\"}}");
+                 "\"message\":\"Use a listed mood such as wink. Omit style. Every dial supports every expression.\"}}");
         return;
     }
     if (jr_session_gen_is_stale(s_app.orch.session.session_gen, cmd->session_gen)) {
@@ -1442,6 +1453,15 @@ static void device_show_expression(const jr_command_t *cmd, local_tool_result_t 
     else mood = face.view.title;
     snprintf(out, cap, "{\"ok\":true,\"accepted\":true,\"mood\":\"%s\","
              "\"style\":\"%s\",\"ttl_ms\":%u}", mood, style, (unsigned)ttl_ms);
+}
+
+/* A later status query must not hide why the last face failed. Keep the
+ * verdict only, never tool arguments or a transcript. */
+static void record_voice_expression(const char *result)
+{
+    atomic_store(&s_tool_diag.last_expression, result);
+    atomic_fetch_add(&s_tool_diag.expression_calls, 1U);
+    ESP_LOGI(TAG, "voice show_expression result=%s", result);
 }
 
 bool device_try_local_tool(const jr_command_t *cmd)
@@ -1484,6 +1504,7 @@ bool device_try_local_tool(const jr_command_t *cmd)
         cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
         JR_TOOL_STATUS_OK);
     if (slot == NULL) {
+        if (expression) record_voice_expression("busy");
         return true;                      /* counted as a failure; handled */
     }
     char *out = slot->response_json;
@@ -2160,6 +2181,10 @@ bool device_try_local_tool(const jr_command_t *cmd)
         cJSON_Delete(args);
     } else if (expression) {
         device_show_expression(cmd, slot, now_ms);
+        record_voice_expression(slot->status == JR_TOOL_STATUS_OK ? "accepted" :
+                                slot->status == JR_TOOL_STATUS_INVALID_ARGS ? "invalid" :
+                                slot->status == JR_TOOL_STATUS_STALE ? "stale" :
+                                strstr(slot->response_json, "screen_busy") ? "busy" : "unavailable");
     } else if (show_gist) {
         cJSON *args = cJSON_Parse(cmd->tool_args ? cmd->tool_args : "{}");
         const cJSON *kind_item = cJSON_GetObjectItemCaseSensitive(args, "kind");

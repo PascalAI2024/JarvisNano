@@ -28,6 +28,7 @@ def run(root: Path, out: Path) -> None:
         "static brain_surface_state_t s_brain_surface;",
         function(main, "const jr_gemini_fn_decl_t s_device_tool_fns[] =") + ";",
         main[main.index("#define SYS_INSTR_CAP"):main.index("static void *cjson_psram_malloc(")],
+        function(tools, "bool device_parse_watch_style("),
         function(tools, "static bool voice_expression_name("),
         function(tools, "static bool voice_expression_available("),
         function(tools, "static void device_show_expression("),

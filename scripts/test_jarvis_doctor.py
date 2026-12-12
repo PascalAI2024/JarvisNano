@@ -100,10 +100,14 @@ class DoctorTests(unittest.TestCase):
         h, c = health(), cockpit()
         h["ota"]["boot"] = "private-data"
         c.update(network={"ip": "private-data"}, brain={"surface_title": "private-data"})
-        c["tools"].update(last_target="private-data", declared="private-data")
+        c["tools"].update(last_target="private-data", declared="private-data",
+                          last_expression="private-data", expression_calls=True)
         c["voice"].update(phase="private-data", mic_rms="private-data")
         c["display"].update(expression_active="private-data")
-        self.assertEqual(self.invoke(h, c)[1]["voice"]["phase"], "unknown")
+        report = self.invoke(h, c)[1]
+        self.assertEqual(report["voice"]["phase"], "unknown")
+        self.assertEqual(report["tools"]["last_expression"], "unknown")
+        self.assertIsNone(report["tools"]["expression_calls"])
         status, text = self.invoke(h, c, args=())
         self.assertEqual(status, 0)
         self.assertIn("show_expression yes", text)
@@ -115,8 +119,49 @@ class DoctorTests(unittest.TestCase):
         status, report = self.invoke(health(), c, c, args=("--watch", "1", "--json"))
         self.assertEqual(status, 0)
         self.assertIsNone(report["tools"]["show_expression"])
+        self.assertIsNone(report["tools"]["last_expression"])
+        self.assertIsNone(report["tools"]["expression_calls"])
+        self.assertIsNone(report["watch"]["expression_calls_delta"])
         self.assertIsNone(report["watch"]["frames"])
         self.assertIsNone(report["watch"]["expression_seen"])
+
+    def test_audio_diagnostics_are_numeric_and_do_not_guess_on_old_firmware(self):
+        h = health()
+        self.assertIsNone(self.invoke(h, cockpit())[1]["playback"]["underruns"])
+        h["playback"] = {"underruns": 8, "refill_hold_total_ms": 9754,
+                         "dac_failures": "private-data", "max_gap_ms": -1}
+        h["rx"] = {"drops": 0, "queue_wait_max_ms": 179, "payload": "private-data"}
+        status, report = self.invoke(h, cockpit())
+        self.assertEqual(status, 0)
+        self.assertIsNone(report["playback"]["max_gap_ms"])
+        self.assertEqual(report["rx"], {"drops": 0, "queue_wait_max_ms": 179})
+        text = self.invoke(h, cockpit(), args=())[1]
+        self.assertIn("8 underruns", text)
+        self.assertIn("9754 ms total", text)
+
+    def test_voice_result_is_independent_of_current_expression(self):
+        for result in ("none", "accepted", "invalid", "busy", "unavailable", "stale"):
+            with self.subTest(result=result):
+                c = cockpit()
+                c["tools"].update(last_expression=result, expression_calls=0 if result == "none" else 4)
+                c["display"]["expression_active"] = result != "accepted"
+                status, report = self.invoke(health(), c)
+                self.assertEqual(status, 0)
+                self.assertEqual(report["tools"]["last_expression"], result)
+                self.assertEqual(report["tools"]["expression_calls"], c["tools"]["expression_calls"])
+                self.assertEqual(report["display"]["expression_active"], result != "accepted")
+                self.assertIn("last voice request " + result, self.invoke(health(), c, args=())[1])
+
+    def test_watch_reports_latest_voice_request_even_if_animation_was_missed(self):
+        first, last = cockpit(), cockpit(2)
+        first["tools"].update(last_expression="busy", expression_calls=3)
+        last["tools"].update(last_expression="accepted", expression_calls=4)
+        status, report = self.invoke(health(), first, last, args=("--json", "--watch", "1"))
+        self.assertEqual(status, 0)
+        self.assertEqual(report["tools"]["last_expression"], "accepted")
+        self.assertEqual(report["tools"]["expression_calls"], 4)
+        self.assertEqual(report["watch"]["expression_calls_delta"], 1)
+        self.assertFalse(report["watch"]["expression_seen"])
 
     def test_motion_uses_counter_deltas_and_monotonic_cadence(self):
         with patch.object(doctor.time, "monotonic", side_effect=[0, .25, 1, 1.5, 2]):
@@ -133,10 +178,14 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(motion["render_us_max_sampled"], 8002)
 
     def test_no_invented_progress_after_reboot(self):
-        status, report = self.invoke(health(), cockpit(2), cockpit(), args=("--json", "--watch", "1"))
+        first, last = cockpit(2), cockpit()
+        first["tools"].update(last_expression="accepted", expression_calls=1)
+        last["tools"].update(last_expression="none", expression_calls=0)
+        status, report = self.invoke(health(), first, last, args=("--json", "--watch", "1"))
         self.assertEqual(status, 1)
         self.assertTrue(report["watch"]["uptime_reset"])
         self.assertIsNone(report["watch"]["frames"])
+        self.assertIsNone(report["watch"]["expression_calls_delta"])
 
     def test_new_panel_errors_change_exit_code(self):
         second = cockpit(1)

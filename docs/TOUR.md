@@ -40,4 +40,12 @@ Dismiss a ringing timer, finish any active session or wait for the current card 
 
 On a paired computer, run `python scripts/jarvisctl.py doctor --watch 5`. Look for **show_expression yes** and **tour steps 9**. The report also checks frames drawn, panel errors and free memory. It leaves the microphone alone.
 
+For a longer test, run `python scripts/jarvisctl.py doctor --watch 15` and say **“Show me a Cyber wink.”**
+
+- **New voice expression calls** counts requests the Nano recorded during the watch. If it reads zero, **last voice request** may refer to an earlier attempt. A result of `accepted` confirms the Nano accepted the request.
+- **Playback** shows underruns and refill waits since boot or the last counter reset. **Receive** separates packet drops from time waiting in the queue. Compare two runs before and after a reply. These totals are sampled at the start of each run.
+- **Expression active** describes the first display sample. **Expression seen** covers all samples, including local and Studio animations. A brief cue can fall between samples.
+
+Add `--json` for the total `tools.expression_calls`, the latest voice result `tools.last_expression` and the change `watch.expression_calls_delta`. Missing counters on older firmware show as `?` or JSON `null`.
+
 [See the tool contract](PROTOCOL.md#built-in-voice-tools) · [Connect a computer](CODEX.md)

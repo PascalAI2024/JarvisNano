@@ -66,6 +66,15 @@ def _display(cockpit):
     return data
 
 
+def _tools(cockpit):
+    raw = cockpit["tools"]
+    tools = _fields(raw, "declared failed tour_steps expression_calls", "worker_ready configured show_expression")
+    result = raw.get("last_expression")
+    tools["last_expression"] = (None if result is None else
+                                _enum(result, "none accepted invalid busy unavailable stale"))
+    return tools
+
+
 def _snapshot(health, cockpit):
     ota = _fields(health["ota"], "received total", "active")
     ota["state"] = _enum(health["ota"].get("state"), "new pending-verify valid invalid aborted undefined")
@@ -87,7 +96,11 @@ def _snapshot(health, cockpit):
         "health": _enum(health["verdict"], "ok privacy-muted operator-active session-dead "
                         "uplink-dropping memory-critical display-fault audio-fault tool-fault"),
         "ota": ota, "display": _display(cockpit), "memory": memory, "voice": voice,
-        "tools": _fields(cockpit["tools"], "declared failed tour_steps", "worker_ready configured show_expression"),
+        "tools": _tools(cockpit),
+        "playback": _fields(health.get("playback", {}),
+                            "replies underruns max_gap_ms refill_holds refill_hold_total_ms "
+                            "refill_hold_max_ms feeder_stall_max_ms dac_failures"),
+        "rx": _fields(health.get("rx", {}), "drops queue_wait_max_ms"),
         "power": power,
     }
 
@@ -96,25 +109,29 @@ def _watch(read, first, seconds, started):
     # Space request starts at least one second apart, even after a slow response.
     last = started
     samples = [first["display"]]
+    calls = [first["tools"]["expression_calls"]]
     times = [first["uptime_ms"]]
     for _ in range(seconds):
         time.sleep(max(0, 1 - (time.monotonic() - last)))
         last = time.monotonic()
         cockpit = read("/api/cockpit")
         samples.append(_display(cockpit))
+        # The most recent voice result outlives the visible animation. Include
+        # calls made while the operator was watching, even between samples.
+        first["tools"] = _tools(cockpit)
+        calls.append(first["tools"]["expression_calls"])
         times.append(_number(cockpit.get("uptime_ms")))
         if last - started >= seconds:
             break
 
-    def delta(key):
-        values = [s[key] for s in samples]
+    def delta(values):
         if reset or None in values or any(b < a for a, b in zip(values, values[1:])):
             return None
         return values[-1] - values[0]
 
     reset = None not in times and any(b < a for a, b in zip(times, times[1:]))
     elapsed = (times[-1] - times[0]) if None not in times and not reset else None
-    frames = delta("render_frames")
+    frames = delta([s["render_frames"] for s in samples])
     fps = [s["actual_fps"] for s in samples]
     return {
         "samples": len(samples), "elapsed_ms": elapsed, "uptime_reset": reset,
@@ -123,7 +140,9 @@ def _watch(read, first, seconds, started):
                                       if s["render_frame_us"] is not None), default=None),
         "frames": frames, "render_fps": round(1000 * frames / elapsed, 2)
         if frames is not None and elapsed else None,
-        "flushes": delta("flush_completions"), "flush_errors": delta("flush_errors"),
+        "flushes": delta([s["flush_completions"] for s in samples]),
+        "flush_errors": delta([s["flush_errors"] for s in samples]),
+        "expression_calls_delta": delta(calls),
         "expression_seen": any(s["expression_active"] for s in samples)
         if any(s["expression_active"] is not None for s in samples) else None,
     }
@@ -193,13 +212,18 @@ def _print(report):
          "{flush_completions} flushes  {flush_errors} errors  expression active {expression_active}")
     line("Memory", "memory", "{largest_internal} B largest internal block  {free_psram} B PSRAM free")
     line("Voice", "voice", "{phase}  armed {voice_armed}  privacy {privacy_paused}  connected {ws_connected}")
+    line("Playback", "playback", "{underruns} underruns  {max_gap_ms} ms max gap  "
+         "{refill_holds} refill waits ({refill_hold_total_ms} ms total)  {dac_failures} DAC errors")
+    line("Receive", "rx", "{drops} drops  {queue_wait_max_ms} ms max queue wait")
     line("Tools", "tools", "{declared} declared  worker {worker_ready}  gateway {configured}  "
          "show_expression {show_expression}  tour steps {tour_steps}")
+    line("Voice FX", "tools", "{expression_calls} expression calls  last voice request {last_expression}")
     line("Power", "power", "{percent}%  USB {usb}  charging {charging}  {cpu_mhz} MHz  {mood}")
     if "watch" in report:
         line("Motion", "watch", "{samples} samples  {fps_min}-{fps_max} fps (mean {fps_mean})  "
              "{frames} frames ({render_fps} fps)  {render_us_max_sampled} us max sampled average  "
-             "{flushes} flushes  {flush_errors} new errors  expression seen {expression_seen}")
+             "{flushes} flushes  {flush_errors} new errors  expression seen {expression_seen}  "
+             "new voice expression calls {expression_calls_delta}")
     for item in report["findings"]:
         print(f"  {item['level'].upper()}  {item['action']}")
 

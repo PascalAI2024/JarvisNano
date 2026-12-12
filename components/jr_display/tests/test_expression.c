@@ -26,7 +26,8 @@ static bool check_clock(void)
         ++s_frame_no;
         s_fade_prev_ms = start + (frame == 3 ? 4000 : ages[frame]);
         memset(reference, 0, sizeof reference);
-        draw_expression(&s_display, 0, HUD_H, reference, surface.title, surface.body, ages[frame]);
+        const ex_pose_t expected = ex_pose(surface.title, true, ages[frame]);
+        draw_expression(&s_display, 0, HUD_H, reference, &expected, surface.body);
         for (int y = 0; y < HUD_H; y += 12) {
             const int end = y + 12 > HUD_H ? HUD_H : y + 12;
             memset(strip, 0, sizeof strip);
@@ -48,7 +49,8 @@ static bool check_pose(const char *mood, const char *caption, uint32_t ms, bool 
         const int n = (end - start) * HUD_W;
         memset(strip + 1, 0, n * sizeof(uint16_t));
         strip[0] = strip[n + 1] = guard;
-        draw_expression(&s_display, start, end, strip + 1, mood, caption, ms);
+        const ex_pose_t pose = ex_pose(mood, caption && caption[0], ms);
+        draw_expression(&s_display, start, end, strip + 1, &pose, caption);
         if (strip[0] != guard || strip[n + 1] != guard) return false;
         for (int i = 0; i < n; ++i) {
             const uint16_t px = strip[i + 1];
@@ -88,7 +90,8 @@ int main(void)
                 const uint32_t ms = times[j];
                 memset(reference, 0, sizeof reference);
                 s_display.board.swap_color_bytes = false;
-                draw_expression(&s_display, 0, HUD_H, reference, name, caption, ms);
+                const ex_pose_t pose = ex_pose(name, caption && caption[0], ms);
+                draw_expression(&s_display, 0, HUD_H, reference, &pose, caption);
                 int eyes[2] = {0}, text = 0;
                 for (int y = 0; y < HUD_H; ++y) {
                     for (int x = 0; x < HUD_W; ++x) {

@@ -4753,6 +4753,8 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
     /* Hardware support and Gemini's local tool catalogue are separate.
      * Report what the next setup offers even while privacy is engaged. */
     bool voice_expression = false, navigation = false;
+    const unsigned expression_calls = (unsigned)atomic_load(&s_tool_diag.expression_calls);
+    const char *last_expression = atomic_load(&s_tool_diag.last_expression);
     for (unsigned i = 0; i < DEVICE_TOOL_DECL_COUNT; ++i) {
         if (strcmp(s_device_tool_fns[i].name, "show_expression") == 0) {
             voice_expression = !jr_tool_needs_gateway(s_device_tool_fns[i].name);
@@ -4793,7 +4795,8 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"response_send_failed\":%u,\"consent_active\":%s,"
         "\"consent_prompted\":%u,\"consent_approved\":%u,"
         "\"consent_denied\":%u,\"consent_timed_out\":%u,"
-        "\"consent_cancelled\":%u,\"show_expression\":%s,\"tour_steps\":%u},"
+        "\"consent_cancelled\":%u,\"show_expression\":%s,\"tour_steps\":%u,"
+        "\"expression_calls\":%u,\"last_expression\":\"%s\"},"
         "\"display\":{\"init\":\"%s\",\"view\":\"%s\","
         "\"expression_active\":%s,\"render_frames\":%u,"
         "\"actual_fps\":%u,\"render_frame_us\":%u,"
@@ -4874,6 +4877,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         (unsigned)atomic_load(&s_tool_diag.consent_timed_out),
         (unsigned)atomic_load(&s_tool_diag.consent_cancelled),
         voice_expression ? "true" : "false", navigation ? voice_tour_steps() : 0U,
+        expression_calls, last_expression ? last_expression : "none",
         display.init_state == JR_DISPLAY_INIT_READY ? "ready" :
         display.init_state == JR_DISPLAY_INIT_STARTING ? "starting" :
         display.init_state == JR_DISPLAY_INIT_FAILED ? "failed" : "stopped",
@@ -5659,10 +5663,12 @@ static esp_err_t logs_handler(httpd_req_t *req)
     size_t sent = 0;
     while (sent < tail) {
         size_t n = tail - sent < sizeof chunk ? tail - sent : sizeof chunk;
+        size_t pos = (start + sent) % LOGRING_CAP;
+        size_t first = LOGRING_CAP - pos;
+        if (first > n) first = n;
         portENTER_CRITICAL(&s_logring_mux);
-        for (size_t i = 0; i < n; ++i) {
-            chunk[i] = s_logring[(start + sent + i) % LOGRING_CAP];
-        }
+        memcpy(chunk, s_logring + pos, first);
+        if (first < n) memcpy(chunk + first, s_logring, n - first);
         portEXIT_CRITICAL(&s_logring_mux);
         if (httpd_resp_send_chunk(req, chunk, (ssize_t)n) != ESP_OK) {
             return ESP_OK;

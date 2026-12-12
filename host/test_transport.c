@@ -922,6 +922,36 @@ static void test_parse_audio_and_turnComplete(void)
     jr_gemini_parse_free(&p);
 }
 
+static void test_parse_pcm_little_endian_and_partial_groups(void)
+{
+    /* Independent wire fixtures: 34 12, 00 80 ff 7f, then a nine-byte
+     * stream with a dangling dd byte after four complete samples. */
+    const char *frame =
+        "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"mediaChunks\":["
+        "{\"data\":\"N BI=\"},{\"data\":\"AID/\\nfw==\"},"
+        "{\"data\":\"NBLNqwCA/3/d\"},{\"data\":\"/w==\"},"
+        "{\"data\":\"\"}]}]}}}";
+    jr_gemini_parse_t p;
+    TEST_ASSERT_TRUE(jr_gemini_parse(frame, &p));
+    TEST_ASSERT_EQUAL_size_t(5, p.count);
+    const size_t lengths[] = {1, 2, 4, 0, 0};
+    for (size_t i = 0; i < p.count; ++i) {
+        TEST_ASSERT_EQUAL_INT(JR_GEV_AUDIO_CHUNK, p.events[i].kind);
+        TEST_ASSERT_EQUAL_size_t(lengths[i], p.events[i].pcm_len);
+        TEST_ASSERT_NOT_NULL(p.events[i].pcm);
+    }
+    TEST_ASSERT_EQUAL_INT16(0x1234, p.events[0].pcm[0]);
+    TEST_ASSERT_EQUAL_INT16(INT16_MIN, p.events[1].pcm[0]);
+    TEST_ASSERT_EQUAL_INT16(INT16_MAX, p.events[1].pcm[1]);
+    TEST_ASSERT_EQUAL_INT16(0x1234, p.events[2].pcm[0]);
+    TEST_ASSERT_EQUAL_INT16(-21555, p.events[2].pcm[1]);  /* 0xabcd */
+    TEST_ASSERT_EQUAL_INT16(INT16_MIN, p.events[2].pcm[2]);
+    TEST_ASSERT_EQUAL_INT16(INT16_MAX, p.events[2].pcm[3]);
+    jr_gemini_parse_free(&p);
+    TEST_ASSERT_NULL(p.events[0].pcm);
+    TEST_ASSERT_NULL(p.events[4].pcm);
+}
+
 static void test_parse_mediaChunks_array_and_object(void)
 {
     const char *array_frame =
@@ -1173,6 +1203,7 @@ void transport_tests_run(void)
     /* parser */
     RUN_TEST(test_parse_setupComplete);
     RUN_TEST(test_parse_audio_and_turnComplete);
+    RUN_TEST(test_parse_pcm_little_endian_and_partial_groups);
     RUN_TEST(test_parse_mediaChunks_array_and_object);
     RUN_TEST(test_parse_interrupted_without_generationComplete);
     RUN_TEST(test_parse_goAway_duration);

@@ -84,6 +84,7 @@ static const char *TAG = "jr_display";
 #define JR_DISPLAY_ASSET_MAX         (2U * 1024U * 1024U)
 #define JR_DISPLAY_SNAPSHOT_ACTIVE_MS 1500U
 #define JR_DISPLAY_SNAPSHOT_WAIT_MS  1150U
+#define JR_DISPLAY_SNAPSHOT_IDLE_MS  15000U
 
 #define JR_DISPLAY_CMD_BLANK         0x00010000U
 #define JR_DISPLAY_CMD_FACE_SHIFT    8U
@@ -139,6 +140,7 @@ typedef struct {
     volatile uint32_t snapshot_armed;
     volatile uint32_t snapshot_refresh_requested;
     volatile uint32_t snapshot_frame_dropped;
+    _Atomic bool snapshot_reclaim_pending;
     uint16_t snapshot_next_y;
     uint64_t snapshot_frame_id;
     uint64_t snapshot_last_flush_ms;
@@ -1810,7 +1812,8 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     static uint32_t frame;
     static bool active;
     static uint8_t held;
-    static uint32_t serial, started_ms, elapsed_ms;
+    static uint32_t serial, started_ms;
+    static ex_pose_t pose;
     const bool new_scan = y1 == 0 || frame != s_frame_no;
     if (new_scan) {
         frame = s_frame_no;
@@ -1821,15 +1824,19 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
             serial = s_surface_serial;
             started_ms = s_fade_prev_ms;
         }
-        elapsed_ms = s_fade_prev_ms - started_ms;
         held = atomic_load_explicit(&s_surface_hold_pct, memory_order_acquire);
         taskEXIT_CRITICAL(&s_surface_mux);
+        /* One pose per scan, outside the lock. Even a repeat of the same
+         * title has its own serial and starts its gesture at zero. */
+        if (active && surface.kind == JR_DISPLAY_SURFACE_EXPRESSION) {
+            pose = ex_pose(surface.title, surface.body[0] != 0, s_fade_prev_ms - started_ms);
+        }
     }
     if (!active) return;
 
     const bool swap = ctx->board.swap_color_bytes;
     if (surface.kind == JR_DISPLAY_SURFACE_EXPRESSION) {
-        draw_expression(ctx, y1, y2, pixels, surface.title, surface.body, elapsed_ms);
+        draw_expression(ctx, y1, y2, pixels, &pose, surface.body);
         return;
     }
     const bool failed = surface.kind == JR_DISPLAY_SURFACE_RESULT &&
@@ -4884,6 +4891,18 @@ static bool voice_backdrop_hidden(uint32_t cmd)
            __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) == 0;
 }
 
+/* A reaction over the full-screen voice wave also covers the entire clip.
+ * Keep the same presenter clock as Home instead of restarting that hidden
+ * clip with each change in speech level. Other cards retain their policy. */
+static bool surface_blocks_park(int park)
+{
+    taskENTER_CRITICAL(&s_surface_mux);
+    const bool blocks = s_surface_active &&
+        !(park == PARK_VOICE && s_surface.kind == JR_DISPLAY_SURFACE_EXPRESSION);
+    taskEXIT_CRITICAL(&s_surface_mux);
+    return blocks;
+}
+
 /* Advance every shell ease. Called once per frame from overlay_fade_tick, on
  * the render task, with the same cstep the rest of the presenter fades on so
  * the shell and the existing overlays stay visually in step. */
@@ -5300,7 +5319,7 @@ static void sp_fade_tick(uint32_t now_ms, uint32_t dt_ms, int cstep)
         park = PARK_VOICE;
     }
     if (park && (s_canvas_ease || s_ask_ease || jr_display_canvas_active() ||
-                 jr_display_surface_is_active() ||
+                 surface_blocks_park(park) ||
                  diag_load(&s_display.test_pattern) != JR_DISPLAY_TEST_OFF)) {
         park = PARK_NONE;
     }
@@ -12582,17 +12601,43 @@ static bool pairing_panel_strip(bool swap, int y1, int y2, uint16_t *pixels)
     return true;
 }
 
+/* Render task only, between frames. Keep the published generation (and the
+ * mutex protecting its readers) for cinema. Don't wake a sleeping panel just
+ * to free scratch. A timed-out partial capture is long past its write window. */
+static void snapshot_reclaim_idle(jr_display_ctx_t *ctx, uint32_t frame_ms)
+{
+    if (!atomic_load_explicit(&ctx->snapshot_reclaim_pending, memory_order_acquire) ||
+        (uint32_t)(frame_ms - diag_load(&ctx->snapshot_consumer_ms)) < JR_DISPLAY_SNAPSHOT_IDLE_MS ||
+        xSemaphoreTake(ctx->snapshot_lock, 0) != pdTRUE) {
+        return;
+    }
+    /* A new request may have arrived after frame start. Compare with a fresh
+     * clock under the lock so a newer timestamp cannot look a wrap old. */
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    uint16_t *scratch = NULL;
+    if ((uint32_t)(now_ms - diag_load(&ctx->snapshot_consumer_ms)) >= JR_DISPLAY_SNAPSHOT_IDLE_MS) {
+        diag_store(&ctx->snapshot_armed, 0U);
+        ctx->snapshot_next_y = 0U;
+        scratch = ctx->snapshot_capture_rgb565;
+        ctx->snapshot_capture_rgb565 = NULL;
+        atomic_store_explicit(&ctx->snapshot_reclaim_pending, false, memory_order_release);
+    }
+    xSemaphoreGive(ctx->snapshot_lock);
+    if (scratch) heap_caps_free(scratch);
+}
+
 static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
                                   int x2, int y2, const uint16_t *pixels,
                                   bool private_strip)
 {
-    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    uint32_t consumer_ms = diag_load(&ctx->snapshot_consumer_ms);
-    if (__atomic_load_n(&ctx->snapshot_initialized, __ATOMIC_ACQUIRE) == 0U ||
-        diag_load(&ctx->snapshot_armed) == 0U || pixels == NULL ||
-        (uint32_t)(now_ms - consumer_ms) > JR_DISPLAY_SNAPSHOT_ACTIVE_MS ||
+    if (diag_load(&ctx->snapshot_armed) == 0U || pixels == NULL ||
+        __atomic_load_n(&ctx->snapshot_initialized, __ATOMIC_ACQUIRE) == 0U ||
         x1 < 0 || y1 < 0 || x2 > (int)ctx->board.width ||
         y2 > (int)ctx->board.height || x2 <= x1 || y2 <= y1) {
+        return;
+    }
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    if ((uint32_t)(now_ms - diag_load(&ctx->snapshot_consumer_ms)) > JR_DISPLAY_SNAPSHOT_ACTIVE_MS) {
         return;
     }
     if (xSemaphoreTake(ctx->snapshot_lock, 0) != pdTRUE) {
@@ -12609,7 +12654,7 @@ static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
     }
     int width = x2 - x1;
     int height = y2 - y1;
-    bool coherent = diag_load(&ctx->snapshot_frame_dropped) == 0U &&
+    bool coherent = mirror != NULL && diag_load(&ctx->snapshot_frame_dropped) == 0U &&
         x1 == 0 && x2 == (int)ctx->board.width &&
         y1 == (int)ctx->snapshot_next_y;
     if (!coherent) {
@@ -13160,6 +13205,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     if (x2 == HUD_W && y2 >= HUD_H) {
         dip_frame_done();      /* the last strip of a frame is submitted: the panel dip may end its dark */
         cine_frame_done();     /* advance IRIS/GLIDE capture -> animate at exact frame boundary */
+        snapshot_reclaim_idle(ctx, s_fade_prev_ms);
         if (atomic_load_explicit(&s_boot_ign_hold_dark, memory_order_relaxed) != 0u) {
             atomic_store_explicit(&s_boot_ign_hold_dark, 0u, memory_order_release);
         }
@@ -13240,7 +13286,10 @@ static bool presenter_ticks_the_glass(void)
         s_still_key = UINT32_MAX;
         return true;
     }
-    if (!(s_dial_blit || s_parked || __atomic_load_n(&s_watch_tick, __ATOMIC_RELAXED) != 0u)) {
+    /* Studio reactions may sit on a quiet or muted clip whose own timer is
+     * slower than the presenter. Keep them at the current display cadence. */
+    if (!(s_dial_blit || s_parked || __atomic_load_n(&s_watch_tick, __ATOMIC_RELAXED) != 0u ||
+          jr_display_expression_active())) {
         return false;
     }
     if (!s_rest_day && !s_parked_still) {
@@ -14726,15 +14775,26 @@ esp_err_t jr_display_snapshot_get_info(jr_display_snapshot_info_t *out_info)
     }
     ESP_RETURN_ON_ERROR(snapshot_ensure_buffer(&s_display), TAG,
                         "display mirror allocation failed");
-    uint32_t requested_ms = (uint32_t)(esp_timer_get_time() / 1000);
     if (xSemaphoreTake(s_display.snapshot_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
+    if (s_display.snapshot_capture_rgb565 == NULL) {
+        /* The complete top-to-bottom write is mandatory before each swap.
+         * No need to zero a 434 KB frame while holding the reader mutex. */
+        s_display.snapshot_capture_rgb565 = heap_caps_malloc(
+            s_display.snapshot_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_display.snapshot_capture_rgb565 == NULL) {
+            xSemaphoreGive(s_display.snapshot_lock);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    const uint32_t requested_ms = (uint32_t)(esp_timer_get_time() / 1000);
     uint64_t baseline_frame = s_display.snapshot_frame_id;
     /* Discard any in-flight tail. A request buys exactly one complete frame
      * beginning at row zero, even when the presenter is already animating. */
     diag_store(&s_display.snapshot_frame_dropped, 1U);
     diag_store(&s_display.snapshot_consumer_ms, requested_ms);
+    atomic_store_explicit(&s_display.snapshot_reclaim_pending, true, memory_order_release);
     diag_store(&s_display.snapshot_armed, 1U);
     xSemaphoreGive(s_display.snapshot_lock);
 

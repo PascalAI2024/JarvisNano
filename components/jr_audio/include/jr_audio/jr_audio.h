@@ -115,6 +115,10 @@ int jr_audio_aec_bench(int frames, uint32_t *max_us);
  * drained, preventing the speaker tail from reopening a phantom user turn. */
 bool jr_audio_playback_pending(void);
 
+/* Generation/turn boundary. Drain queued speech without waiting for PCM
+ * that cannot arrive. Idempotent and independent of DAC tail ownership. */
+void jr_audio_playback_complete(void);
+
 /* Playback telemetry (N6.2): holes the speaker actually heard. See the
  * definitions above the feeder in jr_audio.c for exactly what each counts. */
 typedef struct {
@@ -173,10 +177,9 @@ void jr_audio_set_speak_mic_db(int speak_db);
 /* Readbacks for the values above. /api/debug/gain used to echo its own
  * request arguments (-1 = "unchanged") as if they were device state, so a
  * plain read of the tuning returned three impossible numbers. */
-/* Jitter buffer: lead built before a reply's first word (preroll) and the
- * larger lead rebuilt after a hole (refill), both in ms; -1 leaves a value
- * unchanged. Measured need: Gemini paces audio near real time with stalls
- * over a second, so the speaker must run behind the network to be smooth. */
+/* Jitter buffer: lead before the first word (preroll) and after a hole
+ * (refill), both in ms. -1 leaves a value unchanged. Automatic refill reads
+ * back its maximum. Setting refill pins it to an exact lead until reboot. */
 void jr_audio_set_jitter_ms(int preroll_ms, int refill_ms);
 int  jr_audio_preroll_ms(void);
 int  jr_audio_refill_ms(void);

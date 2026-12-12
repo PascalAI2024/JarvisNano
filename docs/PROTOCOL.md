@@ -194,14 +194,16 @@ During a tour, `next` advances one lesson, `previous` or `back` goes back one, `
 
 #### Voice expressions
 
-“Give me an Iris wink” maps to `show_expression` with `{"mood":"wink","style":"iris"}`. The assistant can choose a fitting reaction occasionally, at most once per reply. Tap the face to dismiss it.
+“Give me an Iris wink” maps to `show_expression` with `{"mood":"wink","style":"iris"}`. For “show me an expression”, the default is a Cyber wink. Each new voice reaction can replace the previous voice reaction and restart its five seconds. Tap the face to dismiss it.
 
 - `mood` accepts `hello`, `curious`, `thinking`, `happy`, `proud`, `oops`, `sleepy`, `love`, `listening`, `scanning`, `wink`, `laughing`, `alert`, `working`, `success` or `party`.
-- `style` accepts `cyber` (default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. Send the two fields separately. Captions and custom durations belong to the [paired surface API](CODEX.md#send-an-expression-or-a-picture).
+- `style` accepts `cyber` (default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. Omit it unless the user names an art style. All ten watch dials support every expression. A dial accidentally supplied as `style` maps to Cyber and leaves the watch unchanged. Captions and custom durations belong to the [paired surface API](CODEX.md#send-an-expression-or-a-picture).
 
 `{"ok":true,"accepted":true,"mood":"wink","style":"iris","ttl_ms":5000}` confirms compositor acceptance. Privacy, pairing, consent, updates, demos, ringing timers and existing screen owners take priority. On `invalid_expression`, `screen_busy`, `display_unavailable` or `stale_session`, skip the reaction for this turn.
 
 #### Voice diagnostics
+
+The paired `GET /api/cockpit` exposes `tools.expression_calls` and `tools.last_expression`. The latter records `none`, `accepted`, `invalid`, `busy`, `unavailable` or `stale`. Other tool calls leave it untouched. The result records the request outcome without retaining its arguments.
 
 `device_status` reads counters without capturing a frame. `screen` identifies the current view (`jarvis` for Home) and `muted` covers manual and face-down privacy. `tools` counts declarations. Here `show_expression` means the screen can accept a reaction **right now**. `fps`, `render_ms` (mean render time per frame) and `flush_errors` describe display activity. `heap` and `largest_block` give free internal RAM and its largest contiguous block in bytes.
 

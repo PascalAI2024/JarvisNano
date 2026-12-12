@@ -130,6 +130,8 @@ typedef struct {
 typedef struct {
     _Atomic bool worker_ready;
     _Atomic uint32_t last_tool_slot;
+    _Atomic uint32_t expression_calls;
+    _Atomic(const char *) last_expression; /* static result labels only */
     _Atomic bool last_status_valid;
     _Atomic int last_status;
     _Atomic int last_http_status;

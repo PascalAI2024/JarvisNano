@@ -12,6 +12,7 @@
  */
 #include "unity.h"
 #include "jr_dsp/dsp.h"
+#include "../components/jr_audio/src/playback_gate.h"
 #include <string.h>
 
 #define TICK_MS 10u
@@ -297,9 +298,142 @@ static void test_jitter_the_logged_session_replayed(void)
     TEST_ASSERT_EQUAL_UINT32(800u, s.j.preroll_ms);
 }
 
+/* Exercise the production feeder's admission decisions as well as the
+ * telemetry above. Ignoring a short hole is only useful if PCM keeps moving. */
+static jr_pb_pass_t feed(jr_pb_gate_t *g, uint32_t now, size_t avail, bool tail)
+{
+    return jr_pb_step(g, now, avail, 768u, tail, 600u, -1);
+}
+
+static void test_playback_bridges_only_a_live_dac_tail(void)
+{
+    jr_pb_gate_t g = {0};
+    TEST_ASSERT_TRUE(feed(&g, 100, 600*24, false).full);
+    feed(&g, 700, 0, true);
+    jr_pb_pass_t p = feed(&g, 779, 128, true);
+    TEST_ASSERT_EQUAL_UINT(128, p.take);
+    TEST_ASSERT_FALSE(p.full || p.timed_out || p.refill_held_ms);
+    feed(&g, 800, 0, true);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 820, 128, false).take);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 825, 128, true).take);
+    p = feed(&g, 930, 880*24, false);
+    TEST_ASSERT_TRUE(p.full);
+    TEST_ASSERT_EQUAL_UINT32(110, p.refill_held_ms);
+    TEST_ASSERT_EQUAL_UINT32(0, feed(&g, 962, 768, true).refill_held_ms);
+    feed(&g, 1000, 0, true);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1080, 128, true).take);
+}
+
+static void test_playback_real_gap_rebuilds_lead_and_respects_pins(void)
+{
+    jr_pb_gate_t g = {.phase = PB_PLAYING};
+    feed(&g, 1000, 0, true);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1794, 384*24-1, false).take);
+    jr_pb_pass_t p = feed(&g, 1810, 384*24, false);
+    TEST_ASSERT_TRUE(p.full);
+    TEST_ASSERT_EQUAL_UINT32(16, p.refill_held_ms);
+    feed(&g, 2000, 0, true);
+    p = jr_pb_step(&g, 2794, 900*24-1, 768, false, 600, 900);
+    TEST_ASSERT_EQUAL_UINT(0, p.take);
+    p = jr_pb_step(&g, 2800, 900*24, 768, false, 600, 900);
+    TEST_ASSERT_TRUE(p.full);
+    feed(&g, 3000, 0, true);
+    p = jr_pb_step(&g, 3794, 40, 768, false, 600, 0);
+    TEST_ASSERT_EQUAL_UINT(40, p.take);
+    feed(&g, 3800, 0, true);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 6400, 599*24, false).take);
+    TEST_ASSERT_TRUE(feed(&g, 6420, 600*24, false).full);
+}
+
+static void test_playback_terminal_drains_once_and_never_primes_next_reply(void)
+{
+    jr_pb_gate_t g = {0};
+    jr_pb_queued(&g, 900, false);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 0, 900, false).take);
+    TEST_ASSERT_TRUE(jr_pb_complete(&g, 900));
+    TEST_ASSERT_TRUE(jr_pb_complete(&g, 900));
+    jr_pb_pass_t p = feed(&g, 30, 900, false);
+    TEST_ASSERT_EQUAL_UINT(768, p.take);
+    TEST_ASSERT_FALSE(p.full || p.timed_out);
+    TEST_ASSERT_EQUAL_UINT(132, feed(&g, 62, 132, true).take);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 63, 50, true).take);
+    TEST_ASSERT_TRUE(jr_pb_complete(&g, 50));
+    jr_pb_queued(&g, 30, false);  /* newer data supersedes the marker */
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 80, 80, false).take);
+    TEST_ASSERT_FALSE(jr_pb_complete(&g, 0));
+    TEST_ASSERT_TRUE(feed(&g, 100, 600*24, false).full);
+    feed(&g, 700, 0, true);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1100, 60, false).take);
+    TEST_ASSERT_TRUE(jr_pb_complete(&g, 60));
+    p = feed(&g, 1140, 60, false);
+    TEST_ASSERT_EQUAL_UINT(60, p.take);
+    TEST_ASSERT_EQUAL_UINT32(40, p.refill_held_ms);
+    TEST_ASSERT_FALSE(p.full || p.timed_out);
+}
+
+static void test_playback_earcon_cannot_drain_or_prime_speech_behind_it(void)
+{
+    jr_pb_gate_t g = {.phase = PB_PLAYING};
+    jr_pb_queued(&g, 800, true);
+    TEST_ASSERT_FALSE(jr_pb_complete(&g, 800));
+    jr_pb_queued(&g, 300, false);
+    jr_pb_pass_t p = feed(&g, 100, 1100, false);
+    TEST_ASSERT_TRUE(p.earcon);
+    TEST_ASSERT_EQUAL_UINT(768, p.take);
+    p = feed(&g, 132, 332, true);
+    TEST_ASSERT_TRUE(p.earcon);
+    TEST_ASSERT_EQUAL_UINT(32, p.take);
+    p = feed(&g, 134, 300, true);
+    TEST_ASSERT_FALSE(p.earcon);
+    TEST_ASSERT_EQUAL_UINT(0, p.take);
+    TEST_ASSERT_TRUE(feed(&g, 200, 600*24, false).full);
+    jr_pb_queued(&g, 55, true);
+    jr_pb_queued(&g, 66, false);
+    TEST_ASSERT_TRUE(jr_pb_complete(&g, 121));
+    TEST_ASSERT_EQUAL_UINT(55, feed(&g, 1200, 121, false).take);
+    TEST_ASSERT_EQUAL_UINT(66, feed(&g, 1203, 66, true).take);
+}
+
+static void test_playback_timeout_and_gap_survive_clock_wrap(void)
+{
+    jr_pb_gate_t g = {.phase = PB_PLAYING};
+    feed(&g, UINT32_MAX - 30, 0, true);
+    TEST_ASSERT_EQUAL_UINT(100, feed(&g, 10, 100, true).take);
+    feed(&g, UINT32_MAX - 600, 0, true);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, UINT32_MAX - 100, 100, false).take);
+    TEST_ASSERT_EQUAL_UINT32(1, feed(&g, 1898, 100, false).wait_ms);
+    jr_pb_pass_t p = feed(&g, 1899, 100, false);
+    TEST_ASSERT_EQUAL_UINT(100, p.take);
+    TEST_ASSERT_TRUE(p.timed_out);
+    TEST_ASSERT_EQUAL_UINT32(2000, p.refill_held_ms);
+    TEST_ASSERT_FALSE(feed(&g, 1900, 100, true).timed_out);
+}
+
+static void test_playback_ring_copy_preserves_order_across_every_split(void)
+{
+    const int16_t ring[] = {-2, 3, 5, -99, 0, 17, 120, INT16_MIN};
+    for (size_t head = 0; head < 8; ++head) {
+        for (size_t count = 1; count < 8; ++count) {
+            int16_t out[8] = {0};
+            const size_t next = jr_pb_read(out, ring, 8, head, count);
+            TEST_ASSERT_EQUAL_UINT((head + count) % 8, next);
+            for (size_t i = 0; i < count; ++i) {
+                TEST_ASSERT_EQUAL_INT16(ring[(head + i) % 8], out[i]);
+            }
+            TEST_ASSERT_EQUAL_INT16(0, out[count]);
+        }
+    }
+}
+
 /* ---- registration (called from test_core.c main, inside UNITY_BEGIN/END) ---- */
 void jitter_tests_run(void)
 {
+    RUN_TEST(test_playback_bridges_only_a_live_dac_tail);
+    RUN_TEST(test_playback_real_gap_rebuilds_lead_and_respects_pins);
+    RUN_TEST(test_playback_terminal_drains_once_and_never_primes_next_reply);
+    RUN_TEST(test_playback_earcon_cannot_drain_or_prime_speech_behind_it);
+    RUN_TEST(test_playback_timeout_and_gap_survive_clock_wrap);
+    RUN_TEST(test_playback_ring_copy_preserves_order_across_every_split);
     RUN_TEST(test_jitter_hole_the_tail_covers_is_not_booked);
     RUN_TEST(test_jitter_hole_you_can_hear_is_still_booked);
     RUN_TEST(test_jitter_the_logged_session_replayed);
