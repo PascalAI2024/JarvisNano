@@ -1758,6 +1758,74 @@ class CodexAndWorkbenchTests(unittest.TestCase):
             self.assertIn("SHA MATCH", out.getvalue())
             self.assertIn("draw_strip at hud.c:42", out.getvalue())
 
+    def test_crash_short_hash_and_docker_banner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            elf = Path(tmp) / "explicit.elf"
+            elf.write_bytes(b"archived build")
+            prefix = ctl._local_elf_sha16(str(elf))[:9].upper()
+            self.assertEqual(ctl._locate_elf_for_sha(prefix, str(elf)), (str(elf), True))
+            self.assertEqual(ctl._elf_relation(prefix, ctl._local_elf_sha16(str(elf))), "matching build prefix")
+            self.assertEqual(ctl._elf_relation(prefix, "deadbeef0"), "different build")
+            self.assertEqual(ctl._elf_relation("", prefix), "unknown build")
+            summary = {"elf_sha": prefix, "exc_pc": "0x42001234", "bt": ["0x42001234", "0x42005678"]}
+            lines = ("Checking python3 ...\nDone! You can now compile ESP-IDF projects.\n"
+                     "0x42001234: draw_strip at hud.c:42\n (inlined by) draw at hud.c:60\n"
+                     "0x42005678: flush at disp.c:10\n")
+            with patch.object(ctl, "get_json", return_value={"summary": summary}), \
+                 patch.object(ctl, "_run_addr2line", return_value=(0, lines, "")) as decoder, \
+                 patch.object(sys, "stdout", io.StringIO()) as out:
+                self.assertEqual(ctl.cmd_crash(["decode", "--elf", str(elf)]), 0)
+            decoder.assert_called_once_with(str(elf), ["0x42001234", "0x42005678"])
+            self.assertNotIn("Checking python", out.getvalue())
+            self.assertIn("PC  0x42001234", out.getvalue())
+            self.assertIn("(inlined by)", out.getvalue())
+            self.assertIn("#1  0x42005678", out.getvalue())
+
+    def test_crash_rejects_misnamed_or_mismatched_elf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ctl, "REPO_ROOT", tmp):
+            archive = Path(tmp) / ".build_logs" / "elfs"
+            archive.mkdir(parents=True)
+            path = archive / "0123456789abcdef-bad.elf"
+            path.write_bytes(b"other firmware")
+            for key in ("012345678", "", "*", "0", "../"):
+                self.assertEqual(ctl._locate_elf_for_sha(key), (None, False))
+            summary = {"elf_sha": "012345678", "exc_pc": "0x42001234"}
+            with patch.object(ctl, "get_json", return_value={"summary": summary}), \
+                 patch.object(ctl, "_run_addr2line") as decoder, \
+                 patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", io.StringIO()):
+                self.assertEqual(ctl.cmd_crash(["decode", "--elf", str(path)]), 1)
+            decoder.assert_not_called()
+
+    def test_full_decode_filters_private_data_and_other_tasks(self) -> None:
+        report = ("registers omitted\n#0  0x1234 in do_work (secret=0x123) at /private/proj/a.c:6\n"
+                  "#1  launch (arg=0) at /other/location/foo.c:7\n"
+                  "Local variables\n token = 123\n#0  unrelated_task () at other.c:6\n")
+        self.assertEqual(ctl._crashed_stack(report), ["  #0  do_work  a.c:6", "  #1  launch  foo.c:7"])
+        self.assertEqual(ctl._crashed_stack("header only"), [])
+        with patch.object(ctl.shutil, "which", return_value="docker"), \
+             patch.object(ctl, "api", return_value=b"private data") as api, \
+             patch.object(ctl.subprocess, "run", side_effect=[
+                 SimpleNamespace(stdout="unix:///var/run/docker.sock\n"),
+                 SimpleNamespace(stdout=report.encode())]) as run, \
+             patch.object(sys, "stdout", io.StringIO()) as out:
+            self.assertEqual(ctl._full_crash_stack("test.elf"), 0)
+            api.assert_called_once_with("/api/diag/coredump.bin", timeout=30)
+            call = run.call_args
+            self.assertEqual(call.kwargs["input"], b"private data")
+            self.assertEqual(call.kwargs["env"]["DOCKER_HOST"], "unix:///var/run/docker.sock")
+            self.assertIn("--network none --tmpfs /tmp", " ".join(call.args[0]))
+            self.assertIn("do_work", out.getvalue())
+            self.assertNotRegex(out.getvalue(), "token|secret|private|unrelated")
+
+    def test_full_decode_refuses_remote_daemon_before_download(self) -> None:
+        with patch.object(ctl.shutil, "which", return_value="docker"), \
+             patch.object(ctl, "api") as api, \
+             patch.object(ctl.subprocess, "run", return_value=SimpleNamespace(stdout="ssh://remote")) as run, \
+             patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(ctl._full_crash_stack("test.elf"), 1)
+            api.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+
     def test_ship_preflight_blocks_low_battery_without_usb(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp) / "build"

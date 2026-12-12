@@ -23,13 +23,15 @@ Host side: `scripts/jarvisctl.py crash` (summary), `crash dump [out.bin]` (raw i
 
 ## Turning a backtrace into lines
 
+Run `python scripts/jarvisctl.py crash decode` first. It checks the reported SHA prefix against the contents of archived ELF files and the local build. If the prefix is ambiguous, pass `--elf PATH` for the exact build. A **different build** label in a flight report means the dump belongs to another firmware image. It survives a successful update.
+
 Use the ELF from the exact build that crashed. Compare `elf_sha` with the prefix of the build's `esp_app_desc` ELF SHA. Another build can produce plausible but wrong line numbers. Run the command below in the matching IDF image, currently `espressif/idf:v5.5.6`.
 
 ```
 xtensa-esp32s3-elf-addr2line -pfiaC -e build/jarvisrobot_v5.elf <exc_pc> <bt...>
 ```
 
-The raw `coredump.bin` decodes with `esp-coredump info_corefile --core coredump.bin --core-format raw build/jarvisrobot_v5.elf` (ELF-format dump; flag set not fetch-verified).
+If the short report ends at `panic_abort`, run `python scripts/jarvisctl.py crash decode --full`. This requires a matching ELF and a local Docker engine. The CLI streams the paired dump into a temporary filesystem inside a container with networking disabled. Its stack listing shows only function names and source lines for the crashed task. Keep raw dumps private. They can contain application data.
 
 ---
 

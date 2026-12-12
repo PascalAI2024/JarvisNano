@@ -47,7 +47,7 @@ Dev Workbench 2.0:
     jarvisctl bench [--dials] [--split]
     jarvisctl power [--watch [sec]] [--care on|off] [--json]
     jarvisctl tail [--grep PAT] [--interval 0.8] [--lines N]
-    jarvisctl crash [dump [out.bin]|clear|decode [--elf PATH]]
+    jarvisctl crash [dump [out.bin]|clear|decode [--full] [--elf PATH]]
     jarvisctl tasks [--cpu] [--interval 2.0] [--json]
     jarvisctl board [--watch pwr|touch] [--gyro] [--json]
 
@@ -658,14 +658,16 @@ def _find_git_bash() -> str | None:
     return found
 
 
-def _local_elf_sha16(elf_path: str) -> str | None:
-    if not os.path.isfile(elf_path):
-        return None
+def _elf_digest(path: str) -> str:
     h = hashlib.sha256()
-    with open(elf_path, "rb") as fh:
+    with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()[:16]
+    return h.hexdigest()
+
+
+def _local_elf_sha16(elf_path: str) -> str | None:
+    return _elf_digest(elf_path)[:16] if os.path.isfile(elf_path) else None
 
 
 def _fmt_duration_min(minutes: Any) -> str:
@@ -835,38 +837,37 @@ def cmd_voiceperf(argv: list[str]) -> int:
     return 0
 
 
+def _elf_relation(recorded: str, running: str) -> str:
+    # ESP-IDF can expose just nine hex digits in a diagnostic summary.
+    if not all(re.fullmatch(r"[0-9a-fA-F]{8,64}", sha) for sha in (recorded, running)):
+        return "unknown build"
+    a, b = recorded.lower(), running.lower()
+    return "matching build prefix" if a.startswith(b) or b.startswith(a) else "different build"
+
+
 def _locate_elf_for_sha(elf_sha: str, explicit_elf: str | None = None) -> tuple[str | None, bool]:
-    """Return (elf_path, sha_matches)."""
-    sha16 = (elf_sha or "").lower()[:16]
+    """Match the complete reported prefix against file contents, never just a filename."""
+    prefix = (elf_sha or "").lower()
+    valid = re.fullmatch(r"[0-9a-f]{8,64}", prefix)
     if explicit_elf:
         if not os.path.isfile(explicit_elf):
             return None, False
-        actual = _local_elf_sha16(explicit_elf)
-        return explicit_elf, (not sha16 or actual == sha16)
+        return explicit_elf, bool(valid and _elf_digest(explicit_elf).startswith(prefix))
+    if not valid:
+        return None, False
 
-    archive_dir = os.path.join(REPO_ROOT, ".build_logs", "elfs")
-    if sha16 and os.path.isdir(archive_dir):
-        matches = sorted(glob.glob(os.path.join(archive_dir, f"{sha16}*.elf")))
-        if matches:
-            return matches[-1], True
-        idx_path = os.path.join(archive_dir, "index.json")
-        if os.path.isfile(idx_path):
-            try:
-                with open(idx_path, encoding="utf-8") as fh:
-                    idx = json.loads(fh.read())
-                entries = idx if isinstance(idx, list) else idx.get("elfs", [])
-                for entry in entries:
-                    if str(entry.get("sha16", "")).lower() == sha16:
-                        cand = os.path.join(archive_dir, str(entry.get("file", "")))
-                        if os.path.isfile(cand):
-                            return cand, True
-            except Exception:  # noqa: BLE001
-                pass
-
-    build_elf = os.path.join(REPO_ROOT, "build", "jarvisrobot_v5.elf")
-    if os.path.isfile(build_elf):
-        actual = _local_elf_sha16(build_elf)
-        return build_elf, (not sha16 or actual == sha16)
+    archive = os.path.join(REPO_ROOT, ".build_logs", "elfs")
+    candidates = sorted(glob.glob(os.path.join(archive, prefix[:16] + "*.elf")))
+    candidates.append(os.path.join(REPO_ROOT, "build", "jarvisrobot_v5.elf"))
+    matches = {}
+    for path in candidates:
+        if os.path.isfile(path):
+            digest = _elf_digest(path)
+            if digest.startswith(prefix):
+                matches.setdefault(digest, path)
+    # An ambiguous short prefix requires an explicit choice of ELF.
+    if len(matches) == 1:
+        return next(iter(matches.values())), True
     return None, False
 
 
@@ -921,10 +922,68 @@ def _run_addr2line(elf_path: str, addrs: list[str]) -> tuple[int, str, str]:
     return 127, "", "xtensa-esp32s3-elf-addr2line not found in PATH, ~/.espressif, or Docker"
 
 
+def _crashed_stack(report: str) -> list[str]:
+    """Keep only the first task's symbols and source lines. Omit locals, arguments and memory."""
+    frames = []
+    for line in report.splitlines():
+        match = re.match(r"^\s*#(\d+)\s+(?:0x[0-9a-fA-F]+\s+in\s+)?([A-Za-z0-9_<>:?~.]+)", line)
+        if not match:
+            continue
+        index, symbol = match.groups()
+        if index == "0" and frames:
+            break
+        source = re.search(r" at (?:[^\r\n]*/)?([-a-zA-Z0-9_.]+:\d+)\s*$", line)
+        location = f"  {source[1]}" if source else ""
+        frames.append(f"  #{index}  {symbol}{location}")
+    return frames
+
+
+def _full_crash_stack(elf_path: str) -> int:
+    """Stream a dump to a local, offline IDF container. Never print raw GDB output."""
+    docker = shutil.which("docker")
+    if not docker:
+        print("Full decoding needs local Docker with the IDF image.", file=sys.stderr)
+        return 1
+    env = dict(os.environ, MSYS_NO_PATHCONV="1")
+    try:
+        context = subprocess.run(
+            [docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+            text=True, capture_output=True, env=env, timeout=10, check=True,
+        )
+        endpoint = context.stdout.strip()
+        if not endpoint.startswith(("unix:///", "npipe:////./pipe/")):
+            print("Full decoding requires a local Docker socket.", file=sys.stderr)
+            return 1
+        # Pin this invocation to the inspected local daemon, even if the context changes.
+        env.pop("DOCKER_CONTEXT", None)
+        env["DOCKER_HOST"] = endpoint
+        dump = api("/api/diag/coredump.bin", timeout=30)
+        if not 0 < len(dump) <= 65536:
+            print("Invalid coredump length for the 64 KiB partition.", file=sys.stderr)
+            return 1
+        proc = subprocess.run(
+            [docker, "run", "--rm", "-i", "--network", "none", "--tmpfs", "/tmp",
+             "-v", f"{os.path.abspath(elf_path)}:/app.elf:ro",
+             os.environ.get("IDF_DOCKER_IMAGE", "espressif/idf:v5.5.6"),
+             "bash", "-c", "cat > /tmp/core.bin && esp-coredump info_corefile "
+             "--core /tmp/core.bin --core-format raw /app.elf"],
+            input=dump, capture_output=True, env=env, timeout=90, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("Full decode failed. Check the paired connection, local Docker and IDF image.", file=sys.stderr)
+        return 1
+    frames = _crashed_stack(proc.stdout.decode("utf-8", "replace"))
+    if not frames:
+        print("No crashed-task stack found in the dump.", file=sys.stderr)
+        return 1
+    print("\nCrashed task stack:", *frames, sep="\n")
+    return 0
+
+
 def cmd_crash(argv: list[str]) -> int:
     """Reset reason + stored coredump summary; dump, clear, or decode backtrace."""
     if argv and argv[0] in ("-h", "--help"):
-        print("usage: jarvisctl crash [dump [out.bin] | clear | decode [--elf PATH]]")
+        print("usage: jarvisctl crash [dump [out.bin] | clear | decode [--full] [--elf PATH]]")
         return 0
     sub = argv[0] if argv else ""
     if sub == "dump":
@@ -941,6 +1000,7 @@ def cmd_crash(argv: list[str]) -> int:
             prog="jarvisctl crash decode",
             description="Decode stored crash backtrace against matching firmware ELF.",
         )
+        ap.add_argument("--full", action="store_true", help="decode the crashed task from the raw dump with local Docker")
         ap.add_argument("--elf", default=None, help="explicit path to jarvisrobot_v5.elf")
         parsed = ap.parse_args(argv[1:])
         data = get_json("/api/diag/crash")
@@ -957,6 +1017,8 @@ def cmd_crash(argv: list[str]) -> int:
             a for a in raw_addrs
             if re.fullmatch(r"0x[0-9a-fA-F]+", a) and int(a, 16) != 0
         ]
+        if len(addrs) > 1 and addrs[0] == exc_pc and addrs[1] == exc_pc:
+            del addrs[1]  # IDF may include the exception PC as the first frame.
         print(f"Crash Summary (reset={data.get('reset')}):")
         print(f"  task:   {summary.get('task')}  cause={summary.get('exc_cause')}  "
               f"pc={exc_pc}  vaddr={summary.get('exc_vaddr')}")
@@ -964,7 +1026,7 @@ def cmd_crash(argv: list[str]) -> int:
             print(f"  reason: {summary.get('panic_reason')}")
         print(f"  elf_sha: {elf_sha or '(unknown)'}  bt_depth={summary.get('bt_depth')}  "
               f"corrupted={summary.get('bt_corrupted')}")
-        if not addrs:
+        if not addrs and not parsed.full:
             print("  no non-zero PC/backtrace addresses to decode.")
             return 0
         elf_path, matched = _locate_elf_for_sha(elf_sha, parsed.elf)
@@ -974,20 +1036,36 @@ def cmd_crash(argv: list[str]) -> int:
                   file=sys.stderr)
             print("  raw addresses: " + " ".join(addrs))
             return 1
-        match_note = "SHA MATCH" if matched else "WARNING: ELF SHA MISMATCH"
+        if not matched and (elf_sha or parsed.full):
+            print("Cannot verify the supplied ELF against the dump SHA. Skipping decode.", file=sys.stderr)
+            return 1
+        match_note = "SHA MATCH" if matched else "UNVERIFIED: dump has no SHA"
         print(f"  elf:    {elf_path} [{match_note}]")
+        if parsed.full:
+            return _full_crash_stack(elf_path)
         rc, out, err = _run_addr2line(elf_path, addrs)
         if rc != 0:
             print(f"addr2line failed (exit {rc}): {err.strip()}", file=sys.stderr)
             print("  raw addresses: " + " ".join(addrs))
             return 1
+        # The IDF Docker entrypoint writes its setup banner to stdout.
+        frames = [line for line in out.splitlines()
+                  if re.match(r"^0x[0-9a-fA-F]+:", line) or line.lstrip().startswith("(inlined by)")]
+        if not any(line.startswith("0x") for line in frames):
+            print("addr2line returned no address records.", file=sys.stderr)
+            return 1
         print("\nDecoded Backtrace:")
-        for idx, line in enumerate(out.strip().splitlines()):
-            tag = "PC " if idx == 0 and exc_pc in addrs else f"#{idx:<2}"
-            print(f"  {tag} {line}")
+        idx = 0
+        for line in frames:
+            if line.startswith("0x"):
+                tag = "PC " if idx == 0 and exc_pc in addrs else f"#{idx:<2}"
+                idx += 1
+                print(f"  {tag} {line}")
+            else:
+                print(f"      {line.strip()}")
         return 0
     if sub:
-        print("usage: jarvisctl crash [dump [out.bin] | clear | decode [--elf PATH]]",
+        print("usage: jarvisctl crash [dump [out.bin] | clear | decode [--full] [--elf PATH]]",
               file=sys.stderr)
         return 2
     print(json.dumps(get_json("/api/diag/crash"), indent=2))
@@ -1868,7 +1946,8 @@ def cmd_ship(argv: list[str]) -> int:
         crash_doc = get_json("/api/diag/crash", timeout=8)
         csum = crash_doc.get("summary")
         if isinstance(csum, dict):
-            print(f"  Crash:    reset={crash_doc.get('reset')} DUMP PRESENT "
+            relation = _elf_relation(str(csum.get("elf_sha") or ""), dev_sha)
+            print(f"  Crash:    reset={crash_doc.get('reset')} stored dump ({relation}) "
                   f"task={csum.get('task')} pc={csum.get('exc_pc')} reason={csum.get('panic_reason')}")
         else:
             print(f"  Crash:    reset={crash_doc.get('reset')} dump_present={crash_doc.get('dump_present')}")
