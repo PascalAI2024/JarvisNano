@@ -190,6 +190,17 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(motion["expression_seen"])
         self.assertEqual(motion["render_us_max_sampled"], 8002)
 
+    def test_sync_reports_new_misses_only_during_watch(self):
+        for waits, misses, warn in ((0, 0, False), (3, 3, True), (20, 1, False)):
+            first, last = cockpit(), cockpit(2)
+            first["display"].update(te_waits=8, te_timeouts=8, te_sync=True)
+            last["display"].update(te_waits=8 + waits, te_timeouts=8 + misses, te_sync=True)
+            status, report = self.invoke(health(), first, last, args=("--json", "--watch", "1"))
+            self.assertEqual(status, 0)
+            self.assertEqual(report["watch"]["te_waits"], waits)
+            self.assertEqual(report["watch"]["te_timeouts"], misses)
+            self.assertEqual(any(f["code"] == "sync" for f in report["findings"]), warn)
+
     def test_no_invented_progress_after_reboot(self):
         first, last = cockpit(2), cockpit()
         first["tools"].update(last_expression="accepted", expression_calls=1)

@@ -51,7 +51,7 @@ Source: [C schematic PDF](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED
 | 9 / 45 / 16 | I2S SCLK / LRCK / MCLK | yes |
 | 11 | TP_INT | yes (driver + ext1 wake, `main/power.c:243-250`) |
 | 12 | LCD_CS | yes |
-| **13** | **LCD_TE** | **no pin read** (panel TE is switched on by `0x35`, `jarvis_board.c:47`) |
+| **13** | **LCD_TE** | Rising-edge interrupt owned by the board driver for frame sync and diagnostics |
 | 14 / 15 | I2C SCL / SDA (touch, codecs, IMU, PMIC) | yes |
 | **17, 18, 39, 40, 41, 42** | "OUT" column: bare pads | **no** |
 | 19 / 20 | USB D- / D+ | yes (USB-Serial-JTAG) |
@@ -78,7 +78,7 @@ I2C devices on SDA15/SCL14: AXP2101 0x34, ES8311 0x30 (8-bit form), ES7210 0x80 
 | | Idle mode `0x38/0x39`: 16.7M, 4096 or 8 colours | yes | **no** (deliberately: 8-colour idle erases the dim palette, `docs/HARDWARE.md:101-103`) | datasheet features list; IDMON command |
 | | Partial display `0x12` with window `0x30/0x31` | yes | **no** | datasheet commands PARON/PTLAR/PTLAR_H |
 | | Sleep `0x10/0x11`, display on/off | yes | yes, `jarvis_board.c:61-70` | |
-| | TE output, V-blank mode via `0x35`, scan-line mode via `0x44` | **yes: LCD_TE to GPIO13** | panel TE enabled, **GPIO13 never read** | schematic table; datasheet section 5.3; `jarvis_board.c:47` |
+| | Tearing-effect (TE) output | **LCD_TE to GPIO13** | `0x35 0x00` enables vertical blanking pulses. Eligible frames wait for a rising edge before the first strip. | CO5300 §5.3, `jarvis_board.c` (`jarvis_board_te_init`), `jr_display.c` (`panel_flush`) |
 | | Native refresh | 60 Hz VFR in the datasheet timing table (454-line spec; the 466 panel is not separately specified) | measured fps is render-limited (`docs/reference/display-emote-gfx.md`) | datasheet timing table |
 | **Touch CST9217** | I2C 0x5A, INT GPIO11, RST GPIO2 | yes | yes | `board_devices.yaml:66-91` |
 | | Multi-point | hardware reports at least 2 (SensorLib) | **1 point read** | see doubt 4 |
@@ -109,7 +109,7 @@ I2C devices on SDA15/SCL14: AXP2101 0x34, ES8311 0x30 (8-bit form), ES7210 0x80 
 
 ## Unused hardware worth using (ranked by showpiece value against effort)
 
-1. **TE-synchronised flush (LCD_TE on GPIO13).** Value: high for a watch face, since tear-free sweeps and a measured vsync are the difference between "smooth" and "smooth-looking". Effort: low, one input interrupt feeding the `gfx_render` strip scheduler (the only task allowed to touch the panel, `CLAUDE.md`). Proof it is real: GPIO13 row reads `LCD_TE` in the schematic table, and `0x35` is already sent at init. Risk: the 12-row DMA strip pipeline already overlaps strips (N14.x), so a TE gate can cost throughput if placed per strip rather than per frame; the panel's 60 Hz refresh vs our 24 fps target needs a phase policy.
+1. **TE-synchronised flush (implemented since the original ranking).** The renderer waits once at the start of eligible lit frames. Repeated timeouts trigger backoff so rendering can continue.
 2. **Wrist raise with the gyro (plus the 16-bit temperature sensor).** Value: high. Accel-only "lift" is crude; gyro adds a true rotation signal for raise-to-speak, wrist-flick dismiss, and a spirit-level or compass-free tilt face, and the AttitudeEngine can give quaternion orientation. Effort: low-medium: write CTRL3, set CTRL7 bit1, widen the burst read at `jr_imu.c:294`. Proof: `QMI8658C.pdf` gyro full-scale table and `3.8` temperature section; our CTRL7 enables accel only. Risk: gyro on removes the low-power accel modes (SensorLib comment, `SensorQMI8658.hpp:73-76`) and costs sampling current; WoM is mutually exclusive with sampling already ([imu-interrupt-routing.md](./imu-interrupt-routing.md)). Z axis is mounted inverted on the C (negated at `imu_read_axes()`), and the gyro Z needs the same flip.
 3. **Second touch point (pinch / two-finger hold).** Value: medium-high: pinch-to-zoom on the Weather ring, two-finger hold as a privacy gesture that cannot happen by accident. Effort: low: one constant and a 15-byte read in the driver (SensorLib reads 2 fingers with the same layout), then `esp_lcd_touch_get_data(..., 2)`. Proof: `CST92XX_MAX_FINGER_NUM = 2` in SensorLib's `CST9xxConstants.h:61`. Risk: the true maximum and how the chip reports finger 2 on this panel are unverified; the driver ships single-point because Waveshare capped it, perhaps for a reason. Test on hardware before relying on it.
 4. **PWR key on GPIO3 as a deep-sleep wake source.** Value: high for dependability. Today the only wakes are lift, touch and a timer, and `docs/HARDWARE.md:20` says "the PWR key cannot wake the S3 from deep sleep". The schematic says it can. Effort: low: ext1 on GPIO3 (RTC-capable, GPIO0-21 are) beside the existing touch ext1 line, polarity high-when-pressed (derived below). Proof: KEYS block, `PWRON -> R12 1k -> T1 BSS138 gate`, `T1 drain = SYS_OUT` pulled to 3V3 by R9 10k, and `SYS_OUT = GPIO3` in the table. Risk: GPIO3 is an S3 strapping pin (JTAG source select); the MOSFET holds it low at rest, which must be checked against the reset strapping rules on a real unit. Polarity is my reading (PWRON idles high through the AXP's internal 100k pull-up, so T1 conducts and SYS_OUT sits low; pressing the key pulls the gate low and SYS_OUT rises). It is not yet seen on a scope.
@@ -131,8 +131,8 @@ KEYS block on schematic page 1: the PWRON net (to AXP2101 pin 30) also drives th
 **[2026-11-10] `"rtc": false` was never a measurement.**
 It is a compile-time branch (`main/main.c:4350-4357`). Read the schematic or the vendor spec table, not the status JSON, to decide what the board has.
 
-**[2026-11-10] LCD_TE reaches GPIO13, and the panel is already emitting TE.**
-Both the pin table and the net alias show it. The CO5300 init sequence (`jarvis_board.c:47`) sends `0x35 0x00`, V-blank-only TE mode. Nothing listens.
+**[2026-11-10] LCD_TE reaches GPIO13.**
+The original audit found the panel command enabled without a listener. The current board driver listens on GPIO13.
 
 **[2026-11-10] Our docs cite SensorLib engines that belong to a different IMU part.**
 `docs/reference/vendor/INDEX.md` and `power-modes.md` talk about tap / no-motion / any-motion engines "from the QMI8658". Those words appear 87, 73 and 55 times in the QMI8658A datasheet and essentially never in the QMI8658C one, and the board is a C (schematic table header). The one engine we use, Wake-on-Motion, is in both.
@@ -182,7 +182,7 @@ Both the pin table and the net alias show it. The CO5300 init sequence (`jarvis_
 
 ## Open questions
 
-- Does GPIO13 show TE pulses at 60 Hz on a live unit, and what is the phase against our strip scheduler?
+- During animation, do GPIO13 pulses coincide with successful frame waits? Check the moving glass for visible tearing.
 - Does the PWR key raise GPIO3 on press, and does the unit still boot with the key held?
 - Can the CST9217 deliver two fingers on this panel with the Waveshare driver's offset layout?
 - What does the AXP2101 default charge current read on a fresh C, and what cell capacity ships in SKU 33691?
@@ -195,7 +195,7 @@ Both the pin table and the net alias show it. The CO5300 init sequence (`jarvis_
 
 ```bash
 export JARVIS_DEVICE_HOST=<ip>
-scripts/board-probe.py                  # about 1 s: TE, GPIO3 level, IMU registers + temperature, PMIC
+scripts/board-probe.py                  # TE, GPIO3 level, IMU registers + temperature, PMIC
 scripts/board-probe.py --gyro           # adds a gyro pass, on for about 300 ms
 scripts/board-probe.py --watch pwr      # holds 3 s: press and release the PWR key meanwhile
 scripts/board-probe.py --watch touch    # holds 4 s: put two fingers on the glass meanwhile
@@ -206,7 +206,7 @@ Every probe is bounded and reports `ok:false` plus a reason rather than failing 
 
 | Key | What a reading settles |
 |---|---|
-| `te` | `hz` near 60 with `period_us_min`/`max` near 16 600: GPIO13 carries the panel's TE and the TE-synchronised flush is real; the spread says how steady it is. `edges: 0`: the panel was off at that moment (re-run with the screen lit), TE is not reaching the pin, or `0x35` did not take. A different steady rate tells us the panel's actual refresh. |
+| `te` | `edges`, `hz`, `period_us_min` and `period_us_max` describe the GPIO13 signal. With zero edges, retry with the panel lit. Check `GET /api/cockpit` before and after several swipes. `display.te_sync` means the interrupt is armed. Look for rising `display.te_waits` with little or no increase in `display.te_timeouts`. |
 | `pwr_key` | With `--watch pwr`, `changed:true` and `high_ms` roughly the press length means GPIO3 follows the key. `level_max:1` after a press with `level` 0 at rest confirms the polarity (high when pressed) and clears the wake-source idea in item 4 of the ranking. `changed:false` through a real press means the mirror does not reach the pin as drawn. A press shorter than the 10 ms poll can be missed: hold for half a second. |
 | `imu` | `who_am_i` 5 and `revision`: the revision byte tells A from C (see Unverified). `ctrl1/2/3/7` as found; `ctrl3` 0 and `ctrl7` 1 is the shipped accel-only state. `temp_c` is the die temperature (expect a few degrees above ambient). With `--gyro`: `mean_dps` near 0 on a still desk and the spread in `min`/`max` give the zero-rate offset and noise; `restored:true` shows CTRL3/CTRL7 were put back. `gyro.why` explains a refusal (Wake-on-Motion armed, or sampler stopped). Gyro Z is flipped on the C like accel Z. |
 | `touch` | With `--watch touch`: `max_fingers` 2 with `seen:true` and `ack` 171 (0xAB) proves the CST9217 reports a second finger on this panel with the SensorLib layout; the `raw` hex is the 15-byte report at that moment (bytes 0-4 finger 0, byte 5 low seven bits the count, byte 6 the 0xAB ack, bytes 7-11 finger 1). `max_fingers` stuck at 1 with two fingers down means the chip or its firmware reports one point and the pinch idea is dead. `reads: 0` means nobody touched the glass during the window. |
@@ -216,7 +216,7 @@ Every probe is bounded and reports `ok:false` plus a reason rather than failing 
 Choices and guesses worth knowing:
 
 - **ADC channels are switched back off.** The probe enables the TS, VBUS, VSYS and die-temperature channels for about 100 ms and writes `0x30` back to what it found, so the probe leaves the PMIC as it was. If the extra channels turn out to be worth keeping, that is a separate change.
-- **TE count** is an interrupt counter on rising edges over 500 ms, not a PCNT unit: smaller and nothing to free afterwards. The pin is left an input with its interrupt off and no pull set.
+- **TE count** uses the board driver's rising-edge interrupt (`jarvis_board_te_measure`). Earlier probes replaced the display handler and disabled it on exit. The current probe leaves frame sync armed.
 - **GPIO3** is read with the input buffer enabled and nothing else, so its strapping pull is untouched.
 - **Touch** is read by the touch worker itself, right after its own read, with the driver's own register sequence but 15 bytes instead of 10. The driver never writes the 0xAB ack back (SensorLib does), so whether the chip re-serves a report on a second read is a guess; if `reads` is high and `seen` is false, that is the first suspect.
 - **Die temperature** uses the XPowersLib formula, 22 + (7274 - raw) / 20 degrees C (not fetch-verified against the AXP2101 datasheet). VBUS, VSYS and TS counts follow the same 14-bit layout as VBAT, TS at 0.5 mV per count.

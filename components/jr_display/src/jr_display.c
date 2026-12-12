@@ -6191,7 +6191,7 @@ static void latch_rotation(void)
 {
     const uint8_t turn = atomic_load(&s_wanted_turn);
     if (turn == jr_display_rotation()) return;
-    if (turn && !s_turn_scratch) {
+    if ((turn & 1u) && !s_turn_scratch) {
         s_turn_scratch = heap_caps_malloc(HUD_W * JR_DISPLAY_STRIP_ROWS * sizeof(uint16_t),
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_turn_scratch) {
@@ -12613,7 +12613,7 @@ static void apply_cine_composite(const jr_display_ctx_t *ctx, int y1, int y2,
  * radius (doubled coordinates, so every term is an integer). Only the mirror
  * copy runs this, never the render path. */
 static void snapshot_copy_row(uint16_t *dst, const uint16_t *src, int y,
-                              int panel_w, int panel_h)
+                              int panel_w, int panel_h, bool reversed)
 {
     const int dy = 2 * y + 1 - panel_h;
     const int a = sp_isqrt(panel_w * panel_w - dy * dy);
@@ -12627,7 +12627,11 @@ static void snapshot_copy_row(uint16_t *dst, const uint16_t *src, int y,
         memset(dst, 0, edge * sizeof *dst);
         memset(dst + end, 0, edge * sizeof *dst);
     }
-    memcpy(dst + edge, src + edge, (end - edge) * sizeof *dst);
+    if (reversed) {
+        for (size_t x = edge; x < end; ++x) dst[x] = src[panel_w - 1u - x];
+    } else {
+        memcpy(dst + edge, src + edge, (end - edge) * sizeof *dst);
+    }
 }
 
 /* Pairing is a physical proof. Paint after every transition/capture pass
@@ -12685,7 +12689,7 @@ static void snapshot_reclaim_idle(jr_display_ctx_t *ctx, uint32_t frame_ms)
 
 static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
                                   int x2, int y2, const uint16_t *pixels,
-                                  bool private_strip)
+                                  bool private_strip, bool reversed)
 {
     if (diag_load(&ctx->snapshot_armed) == 0U || pixels == NULL ||
         __atomic_load_n(&ctx->snapshot_initialized, __ATOMIC_ACQUIRE) == 0U ||
@@ -12722,12 +12726,15 @@ static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
     for (int row = 0; row < height; ++row) {
         uint16_t *dst = mirror +
             (size_t)(y1 + row) * (size_t)ctx->board.width + (size_t)x1;
-        const uint16_t *src = pixels + (size_t)row * (size_t)width;
+        /* Undo the in-place half-turn only for a requested mirror. All
+         * clipping and privacy decisions stay in logical coordinates. */
+        const int src_row = reversed ? height - 1 - row : row;
+        const uint16_t *src = pixels + (size_t)src_row * (size_t)width;
         if (private_strip && y1 + row >= PAIR_TOP && y1 + row < PAIR_BOTTOM) {
             memset(dst, 0, (size_t)width * sizeof(uint16_t));
             continue;
         }
-        snapshot_copy_row(dst, src, y1 + row, width, (int)ctx->board.height);
+        snapshot_copy_row(dst, src, y1 + row, width, (int)ctx->board.height, reversed);
     }
     ctx->snapshot_next_y = (uint16_t)y2;
     if (y2 == (int)ctx->board.height) {
@@ -13220,19 +13227,21 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     /* Transform last, after all compositing. The original DMA buffer still
      * goes to the panel. No panel register changes or extra framebuffer. */
     jr_strip_rect_t rect = {x1, y1, x2, y2};
-    const uint16_t *logical = outbound;
+    const uint16_t *mirror_src = outbound;
     const uint8_t turn = jr_display_rotation();
     if (turn != 0) {
         const size_t count = (size_t)(x2 - x1) * (y2 - y1);
-        if (count > HUD_W * JR_DISPLAY_STRIP_ROWS || !s_turn_scratch) {
+        if (count > HUD_W * JR_DISPLAY_STRIP_ROWS || ((turn & 1u) && !s_turn_scratch)) {
             diag_store(&ctx->snapshot_frame_dropped, 1U);
             diag_inc(&ctx->flush_errors);
             (void)gfx_disp_flush_ready(disp, true);
             return;
         }
-        memcpy(s_turn_scratch, outbound, count * sizeof(uint16_t));
-        logical = s_turn_scratch;
-        rect = jr_upright_strip(turn, HUD_W, rect, logical, outbound);
+        if (turn & 1u) {
+            memcpy(s_turn_scratch, outbound, count * sizeof(uint16_t));
+            mirror_src = s_turn_scratch;
+        }
+        rect = jr_upright_strip(turn, HUD_W, rect, mirror_src, outbound);
     }
     render_account(ctx, frame_start, (uint32_t)(esp_timer_get_time() - t0),
                    (uint32_t)(t0 / 1000));
@@ -13284,7 +13293,9 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     }
     __atomic_fetch_or(&tag->flags, TRANSFER_OK, __ATOMIC_ACQ_REL);
     transfer_publish(ctx, tag);
-    snapshot_record_flush(ctx, x1, y1, x2, y2, logical, private_strip);
+    /* As at zero turns, gfx cannot reuse this buffer until we return.
+     * DMA may still be reading it, so never rotate it back in place. */
+    snapshot_record_flush(ctx, x1, y1, x2, y2, mirror_src, private_strip, turn == 2);
     if (x2 == HUD_W && y2 >= HUD_H) {
         dip_frame_done();      /* the last strip of a frame is submitted: the panel dip may end its dark */
         cine_frame_done();     /* advance IRIS/GLIDE capture -> animate at exact frame boundary */

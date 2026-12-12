@@ -7516,7 +7516,7 @@ static void snapshot_submit_test_frame(void)
     memset(strip, 0x6c, sizeof strip);
     for (int y = 0; y < HUD_H; y += JR_DISPLAY_STRIP_ROWS) {
         const int end = y + JR_DISPLAY_STRIP_ROWS;
-        snapshot_record_flush(&s_display, 0, y, HUD_W, end < HUD_H ? end : HUD_H, strip, false);
+        snapshot_record_flush(&s_display, 0, y, HUD_W, end < HUD_H ? end : HUD_H, strip, false, false);
     }
     assert(!s_display.snapshot_armed);  /* Host scheduler ticks are frozen. */
 }
@@ -7594,16 +7594,16 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
     s_display.snapshot_armed = 1U;
     s_display.snapshot_frame_dropped = 1U;
     s_display.snapshot_next_y = H - STRIP;
-    snapshot_record_flush(&s_display, 0, H - STRIP, W, H, strip, false);
+    snapshot_record_flush(&s_display, 0, H - STRIP, W, H, strip, false, false);
     CHECK(!s_display.snapshot_valid && mirror[(H - 1) * W] == 0x1234,
           "a partial frame cannot satisfy a new mirror request");
     for (int y = 0; y < H; y += STRIP) {
         const int y2 = y + STRIP < H ? y + STRIP : H;
-        snapshot_record_flush(&s_display, 0, y, W, y2, strip, false);
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, false, false);
     }
     CHECK(s_display.snapshot_valid && s_display.snapshot_rgb565 == mirror,
           "the full frame was published");
-    snapshot_record_flush(&s_display, 0, 0, W, STRIP, strip, false);
+    snapshot_record_flush(&s_display, 0, 0, W, STRIP, strip, false, false);
     CHECK(!s_display.snapshot_armed && other[W / 2] == 0x1234,
           "mirror stops copying immediately after a full frame");
     int wrong = 0, lit = 0;
@@ -7637,7 +7637,7 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
             for (int i = 0; i < W * (y2 - y); ++i) changed += strip[i] != 0;
             if (y2 >= PAIR_BOTTOM) jr_display_pairing_code_set(0U);
         }
-        snapshot_record_flush(&s_display, 0, y, W, y2, strip, secret);
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, secret, false);
     }
     for (int i = W * PAIR_TOP; i < W * PAIR_BOTTOM; ++i) {
         private_rows += s_display.snapshot_rgb565[i] != 0;
@@ -7646,6 +7646,35 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
           "only the physical panel gets the pairing plate");
     CHECK(shade_shortcuts() && !pairing_panel_strip(false, 360, 372, strip),
           "pairing expiry restores the shortcuts and clears the code");
+    /* Half-turn DMA is already reversed at capture time. Its mirror must
+     * be upright, including the two strips straddling the private rows. */
+    const size_t baseline = s_stub_heap_bytes;
+    atomic_store(&s_wanted_turn, 2);
+    latch_rotation();
+    CHECK(jr_display_rotation() == 2 && !s_turn_scratch && s_stub_heap_bytes == baseline,
+          "a half-turn needs no scratch allocation");
+    s_display.snapshot_armed = 1U;
+    wrong = 0;
+    for (int y = 0; y < H; y += STRIP) {
+        const int y2 = y + STRIP < H ? y + STRIP : H;
+        const int n = (y2 - y) * W;
+        for (int i = 0; i < n; ++i) strip[i] = (uint16_t)(y * W + i + 1);
+        jr_upright_strip(2, W, (jr_strip_rect_t){0, y, W, y2}, strip, strip);
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, y < PAIR_BOTTOM && y2 > PAIR_TOP, true);
+        for (int i = 0; i < n; ++i) wrong += strip[i] != (uint16_t)(y * W + n - i);
+    }
+    CHECK(!wrong && !s_display.snapshot_armed && s_display.snapshot_rgb565 == mirror,
+          "snapshot publishes without modifying the in-flight DMA buffer");
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const int dx = 2 * x + 1 - W, dy = 2 * y + 1 - H;
+            const bool visible = dx * dx + dy * dy <= W * W && (y < PAIR_TOP || y >= PAIR_BOTTOM);
+            wrong += mirror[y * W + x] != (visible ? (uint16_t)(y * W + x + 1) : 0);
+        }
+    }
+    CHECK(!wrong, "reversed DMA restores logical pixels, round clipping and private rows");
+    atomic_store(&s_wanted_turn, 0);
+    latch_rotation();
     jr_display_glass3_set(JR_GLASS3_CLASSIC);
     reset_nav();
     free(mirror); free(other); free(strip);

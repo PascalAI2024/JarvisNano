@@ -55,8 +55,8 @@ def _fields(source, numbers="", flags=""):
 
 def _display(cockpit):
     raw = cockpit["display"]
-    data = _fields(raw, "actual_fps render_fps_x10 render_frame_us render_frames flush_completions flush_errors",
-                   "expressions expression_active aquarium_visible")
+    data = _fields(raw, "actual_fps render_fps_x10 render_frame_us render_frames flush_completions "
+                   "flush_errors te_waits te_timeouts", "expressions expression_active aquarium_visible te_sync")
     data["init"] = _enum(raw.get("init"), "starting ready failed stopped")
     data["space"] = _enum(raw.get("space"), "jarvis watch weather status desk activity")
     data["view"] = _enum(raw.get("view", data["space"]),
@@ -148,6 +148,8 @@ def _watch(read, first, seconds, started):
         if frames is not None and elapsed else None,
         "flushes": delta([s["flush_completions"] for s in samples]),
         "flush_errors": delta([s["flush_errors"] for s in samples]),
+        "te_waits": delta([s["te_waits"] for s in samples]),
+        "te_timeouts": delta([s["te_timeouts"] for s in samples]),
         "expression_calls_delta": delta(calls),
         "expression_seen": any(s["expression_active"] for s in samples)
         if any(s["expression_active"] is not None for s in samples) else None,
@@ -196,6 +198,9 @@ def _assess(report):
     if (health == "display-fault" or display["init"] == "failed"
             or display["flush_errors"] or watch.get("flush_errors")):
         add("display", "Check panel flush errors and repeat the watch on an awake, moving screen.")
+    if ((watch.get("te_waits") or 0) >= 3 and watch["te_timeouts"] == watch["te_waits"]
+            and display["te_sync"]):
+        add("sync", "Every panel sync wait timed out. Repeat during motion with the screen lit.", "info")
     if watch.get("uptime_reset"):
         add("reset", "Uptime went backwards. Repeat after startup for clean motion counters.")
     elif watch.get("frames") == 0 or watch.get("flushes") == 0:
@@ -230,6 +235,8 @@ def _print(report):
              "{frames} frames ({render_fps} fps)  {render_us_max_sampled} us max sampled average  "
              "{flushes} flushes  {flush_errors} new errors  expression seen {expression_seen}  "
              "new voice expression calls {expression_calls_delta}")
+        if report["watch"]["te_waits"] is not None:
+            line("Sync", "watch", "{te_waits} panel waits  {te_timeouts} timeouts during watch")
     for item in report["findings"]:
         print(f"  {item['level'].upper()}  {item['action']}")
 

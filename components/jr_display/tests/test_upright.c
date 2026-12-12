@@ -102,6 +102,29 @@ static void check_pixels(void)
     }
 }
 
+static void check_in_place(void)
+{
+    enum { SIDE = 466, ROWS = 12 };
+    static _Alignas(4) uint16_t storage[SIDE * ROWS + 2];
+    uint16_t *pixels = storage + 1;  /* valid RGB565, deliberately off word alignment */
+    const jr_strip_rect_t cases[] = {
+        {0, 0, SIDE, ROWS}, {0, 456, SIDE, SIDE}, {3, 21, 10, 24}, {5, 11, 6, 12}
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        const jr_strip_rect_t r = cases[i];
+        const int n = (r.x2 - r.x1) * (r.y2 - r.y1);
+        storage[0] = 0x1234;
+        pixels[n] = 0xabcd;
+        for (int k = 0; k < n; ++k) pixels[k] = (uint16_t)(k + 1);
+        const jr_strip_rect_t out = jr_upright_strip(2, SIDE, r, pixels, pixels);
+        CHECK(out.x1 == SIDE - r.x2 && out.y1 == SIDE - r.y2 &&
+              out.x2 == SIDE - r.x1 && out.y2 == SIDE - r.y1);
+        bool match = true;
+        for (int k = 0; k < n; ++k) match &= pixels[k] == n - k;
+        CHECK(match && storage[0] == 0x1234 && pixels[n] == 0xabcd);
+    }
+}
+
 int main(void)
 {
     check_turns();
@@ -109,6 +132,7 @@ int main(void)
     check_motion();
     check_clock();
     check_pixels();
+    check_in_place();
     if (failures == 0U) printf("upright passed (%u checks)\n", checks);
     else printf("%u failure(s) of %u checks\n", failures, checks);
     return failures ? 1 : 0;

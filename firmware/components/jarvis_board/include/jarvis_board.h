@@ -28,6 +28,15 @@ esp_err_t jarvis_board_set_hbm(bool on);
 bool jarvis_board_te_enabled(void);
 bool jarvis_board_te_wait(uint32_t timeout_ms);
 
+/* Observe the display ISR for up to one second without reconfiguring GPIO13. */
+typedef struct {
+    uint32_t edges;
+    uint32_t span_us;
+    uint32_t period_us_min;
+    uint32_t period_us_max;
+} jarvis_board_te_sample_t;
+bool jarvis_board_te_measure(uint32_t window_ms, jarvis_board_te_sample_t *out);
+
 #ifdef __cplusplus
 }
 #endif

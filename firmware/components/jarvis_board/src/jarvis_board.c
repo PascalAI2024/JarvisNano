@@ -11,8 +11,10 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "jarvis_board";
@@ -119,6 +121,13 @@ static StaticSemaphore_t s_te_sem_buf;
 static SemaphoreHandle_t s_te_sem;
 static volatile bool     s_te_ready;
 
+/* The display always owns GPIO13. The probe never drains the display's
+ * semaphore, replaces its ISR or holds a caller's pointer in IRQ context. */
+static portMUX_TYPE s_te_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_te_sampling;
+static jarvis_board_te_sample_t s_te_sample;
+static uint32_t s_te_last_us;
+
 static void IRAM_ATTR lcd_te_isr(void *arg)
 {
     (void)arg;
@@ -126,9 +135,47 @@ static void IRAM_ATTR lcd_te_isr(void *arg)
     if (s_te_sem != NULL) {
         (void)xSemaphoreGiveFromISR(s_te_sem, &woken);
     }
+    portENTER_CRITICAL_ISR(&s_te_lock);
+    if (s_te_sampling) {
+        const uint32_t now = (uint32_t)esp_timer_get_time();
+        if (s_te_sample.edges != 0) {
+            const uint32_t period = now - s_te_last_us;
+            s_te_sample.span_us += period;
+            if (!s_te_sample.period_us_min || period < s_te_sample.period_us_min) {
+                s_te_sample.period_us_min = period;
+            }
+            if (period > s_te_sample.period_us_max) {
+                s_te_sample.period_us_max = period;
+            }
+        }
+        s_te_last_us = now;
+        ++s_te_sample.edges;
+    }
+    portEXIT_CRITICAL_ISR(&s_te_lock);
     if (woken == pdTRUE) {
         portYIELD_FROM_ISR();
     }
+}
+
+bool jarvis_board_te_measure(uint32_t window_ms, jarvis_board_te_sample_t *out)
+{
+    if (!s_te_ready || !out || !window_ms || window_ms > 1000U) {
+        return false;
+    }
+    portENTER_CRITICAL(&s_te_lock);
+    if (s_te_sampling) {
+        portEXIT_CRITICAL(&s_te_lock);
+        return false;
+    }
+    s_te_sample = (jarvis_board_te_sample_t){0};
+    s_te_sampling = true;
+    portEXIT_CRITICAL(&s_te_lock);
+    vTaskDelay((window_ms * configTICK_RATE_HZ + 999U) / 1000U);
+    portENTER_CRITICAL(&s_te_lock);
+    s_te_sampling = false;
+    *out = s_te_sample;
+    portEXIT_CRITICAL(&s_te_lock);
+    return true;
 }
 
 static void jarvis_board_te_init(void)
@@ -187,11 +234,12 @@ bool jarvis_board_te_wait(uint32_t timeout_ms)
     /* Drain any stale edge that arrived while compositing the previous frame,
      * then wait (bounded) for the next fresh rising V-blank edge. */
     (void)xSemaphoreTake(s_te_sem, 0);
-    TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
-    if (ticks == 0) {
-        ticks = 1;
-    }
-    return xSemaphoreTake(s_te_sem, ticks) == pdTRUE;
+    /* A tick can end immediately. At 100 Hz, truncating the 18 ms budget
+     * to one tick gives 0..10 ms to catch a 16.7 ms pulse. Round up and
+     * reserve the partial tick. A fresh edge still wakes us immediately. */
+    const uint64_t ticks = ((uint64_t)timeout_ms * configTICK_RATE_HZ + 999U) / 1000U + 1U;
+    const TickType_t bounded = ticks < portMAX_DELAY ? (TickType_t)ticks : portMAX_DELAY - 1U;
+    return xSemaphoreTake(s_te_sem, bounded) == pdTRUE;
 }
 
 esp_err_t jarvis_board_display_get(jarvis_board_display_t *out_display)

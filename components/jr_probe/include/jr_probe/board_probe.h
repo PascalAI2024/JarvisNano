@@ -25,7 +25,7 @@ typedef struct {
     bool ok; const char *why;
     uint32_t window_ms;
     uint32_t edges;                  /* rising edges seen in the window      */
-    uint32_t hz;                     /* edges * 1000 / window_ms             */
+    uint32_t hz;                     /* rounded over complete periods        */
     uint32_t period_us_min, period_us_max;
     int level_now;
 } jr_probe_te_t;

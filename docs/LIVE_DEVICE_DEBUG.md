@@ -114,6 +114,11 @@ expose the counters below.
 | `render_frame_us` | Time spent composing one frame, averaged across a short window. It excludes time waiting for the panel. |
 | `actual_fps` | Legacy engine rate over 100 handler calls. It can lag behind a screen change. Health and OTA checks still use it. |
 
+**Check panel sync during motion** with `jarvisctl doctor --watch 5`. On a lit
+aquarium, the Sync line should show new waits with few or no timeouts. These
+come from the cockpit counters. A quiet screen may skip waits. The board
+probe measures the panel's pulse rate separately through the same interrupt.
+
 A stalled frame count during visible motion, rising `flush_errors` or a steadily
 shrinking internal memory block warrants investigation. Use the physical panel
 to check tearing and brightness.

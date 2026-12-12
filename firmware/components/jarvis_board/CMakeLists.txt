@@ -8,5 +8,6 @@ idf_component_register(
         esp_driver_spi
     PRIV_REQUIRES
         freertos
+        esp_timer
         espressif__esp_lcd_co5300
 )

@@ -58,8 +58,8 @@ static inline uint8_t jr_upright_step(jr_upright_t *s, uint32_t now, bool valid,
 }
 
 /* Rotate both the address window and its RGB565 payload. The last strip
- * is shorter than the rest. Coordinates are half-open throughout. The
- * source remains in logical order for screenshots and privacy masking. */
+ * is shorter than the rest. Coordinates are half-open throughout. Quarter
+ * turns require disjoint buffers. A half-turn also works in place. */
 typedef struct { int x1, y1, x2, y2; } jr_strip_rect_t;
 
 static inline jr_strip_rect_t jr_upright_strip(uint8_t turn, int side, jr_strip_rect_t r,
@@ -74,7 +74,17 @@ static inline jr_strip_rect_t jr_upright_strip(uint8_t turn, int side, jr_strip_
         return (jr_strip_rect_t){side - r.y2, r.x1, side - r.y1, r.x2};
     }
     if (turn == 2) {
-        for (int i = w * h; i > 0; i--) dst[i - 1] = *src++;
+        if (src == dst) {
+            /* Swap whole pixels, even for a halfword-aligned window. No
+             * word aliasing or change to the panel's RGB565 byte order. */
+            for (int lo = 0, hi = w * h - 1; lo < hi; ++lo, --hi) {
+                const uint16_t first = dst[lo], last = dst[hi];
+                dst[lo] = last;
+                dst[hi] = first;
+            }
+        } else {
+            for (int i = w * h; i > 0; i--) dst[i - 1] = *src++;
+        }
         return (jr_strip_rect_t){side - r.x2, side - r.y2, side - r.x1, side - r.y1};
     }
     if (turn == 3) {

@@ -4,7 +4,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
-#include "esp_attr.h"
+#include "jarvis_board.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -14,65 +14,26 @@
 #define TE_WINDOW_MAX_MS   1000u
 #define PWR_WATCH_MAX_MS   5000u
 
-static volatile uint32_t s_te_edges;
-static volatile int64_t  s_te_last_us;
-static volatile uint32_t s_te_min_us, s_te_max_us;
-
-static void IRAM_ATTR te_isr(void *arg)
-{
-    (void)arg;
-    const int64_t now = esp_timer_get_time();
-    const int64_t last = s_te_last_us;
-    if (last != 0) {
-        const uint32_t d = (uint32_t)(now - last);
-        if (s_te_min_us == 0 || d < s_te_min_us) { s_te_min_us = d; }
-        if (d > s_te_max_us) { s_te_max_us = d; }
-    }
-    s_te_last_us = now;
-    s_te_edges++;
-}
-
 void jr_probe_te(uint32_t window_ms, jr_probe_te_t *out)
 {
     memset(out, 0, sizeof(*out));
     if (window_ms == 0 || window_ms > TE_WINDOW_MAX_MS) { window_ms = 500; }
     out->window_ms = window_ms;
 
-    /* Input, no pulls, rising-edge interrupt. Nothing else owns this pin. */
-    const gpio_config_t cfg = {
-        .pin_bit_mask = 1ULL << PIN_LCD_TE,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    if (gpio_config(&cfg) != ESP_OK) {
-        out->why = "gpio_config failed";
+    jarvis_board_te_sample_t sample;
+    if (!jarvis_board_te_measure(window_ms, &sample)) {
+        out->why = "display sync unavailable or busy";
         return;
     }
-    /* The touch factory normally installed the service already (that is the
-     * INVALID_STATE case); either result leaves it usable. */
-    const esp_err_t svc = gpio_install_isr_service(0);
-    if (svc != ESP_OK && svc != ESP_ERR_INVALID_STATE) {
-        out->why = "isr service unavailable";
-        return;
-    }
-    s_te_edges = 0; s_te_last_us = 0; s_te_min_us = 0; s_te_max_us = 0;
-    if (gpio_set_intr_type(PIN_LCD_TE, GPIO_INTR_POSEDGE) != ESP_OK ||
-        gpio_isr_handler_add(PIN_LCD_TE, te_isr, NULL) != ESP_OK) {
-        gpio_set_intr_type(PIN_LCD_TE, GPIO_INTR_DISABLE);
-        out->why = "isr add failed";
-        return;
-    }
-    vTaskDelay(pdMS_TO_TICKS(window_ms));
-    gpio_set_intr_type(PIN_LCD_TE, GPIO_INTR_DISABLE);
-    gpio_isr_handler_remove(PIN_LCD_TE);
-
     out->ok = true;
-    out->edges = s_te_edges;
-    out->hz = (uint32_t)(((uint64_t)out->edges * 1000u) / window_ms);
-    out->period_us_min = s_te_min_us;
-    out->period_us_max = s_te_max_us;
+    out->edges = sample.edges;
+    /* Use complete periods so an edge at either end of the sample window
+     * doesn't make a healthy panel alternate between 58 and 60 Hz. */
+    out->hz = sample.span_us
+        ? (uint32_t)(((uint64_t)(sample.edges - 1U) * 1000000U + sample.span_us / 2U) / sample.span_us)
+        : 0U;
+    out->period_us_min = sample.period_us_min;
+    out->period_us_max = sample.period_us_max;
     out->level_now = gpio_get_level(PIN_LCD_TE);
 }
 
