@@ -86,7 +86,7 @@
 /* The catalog lives in main.c; this literal is what the other files see.
  * main.c static-asserts it against the real array, so adding a tool
  * without bumping this is a compile error, not a blank petal. */
-#define DEVICE_TOOL_DECL_COUNT 30U
+#define DEVICE_TOOL_DECL_COUNT 31U
 
 /* Render cadence per rung of the rest ladder (frames per second). 24 is the
  * measured CO5300 ceiling; 12 keeps AMBIENT's dimmed ring fluid under a
@@ -344,7 +344,7 @@ extern uint32_t s_hold_start_ms;
 extern _Atomic uint32_t s_pairing_claim_until_ms;
 extern _Atomic uint32_t s_pairing_claim_code;
 extern _Atomic uint32_t s_pairing_claim_attempts;
-extern int s_out_vol;
+extern _Atomic int s_out_vol;
 /* Interface cues (jr_core/cue.h): the owner's switch, on by default. Set it
  * through ui_sounds_set() so it persists. */
 extern _Atomic bool s_ui_sounds;
@@ -387,11 +387,12 @@ extern jr_mood_state_t s_mood;
 extern _Atomic uint8_t s_mood_id;
 extern _Atomic uint8_t s_mood_brightness;
 extern bool s_mood_rest_disarmed;
-extern bool s_flip_muted;
+extern _Atomic bool s_flip_muted;
+extern _Atomic bool s_consult_enabled;
+bool app_auto_depth(void);
 extern _Atomic bool s_vad_use_clean;
 extern _Atomic bool s_audio_diag_requested;
 extern _Atomic uint32_t s_audio_diag_until_ms;
-extern _Atomic bool s_ui_shade_open;
 extern _Atomic uint32_t s_touch_events;
 extern _Atomic uint32_t s_touch_taps;
 extern _Atomic uint32_t s_touch_long_presses;
@@ -484,6 +485,7 @@ extern portMUX_TYPE s_timer_mux;
 extern timer_snap_t s_timer_snap;
 extern timer_debug_req_t s_debug_timer_req_data;
 extern _Atomic uint32_t s_debug_timer_req;
+bool app_voice_turn_busy(void);
 extern _Atomic bool s_glass_poke_req;
 
 extern jr_desk_state_t s_desk_mode;
@@ -539,12 +541,14 @@ void persist_watch_style(uint8_t style);
 void persist_holo_enabled(bool enabled);
 void device_confirm_cue(void);
 void app_play_soft_cue(jr_cue_kind_t kind);
+void app_play_expression(const char *name);
 esp_err_t app_set_battery_care(bool enable);
 void app_set_transition_mode(jr_display_transition_t mode);
 void app_aquarium_set_active(bool active);
 bool app_aquarium_is_active(void);
 void app_aquarium_step_biome(int dir);
-uint8_t app_aquarium_feed(uint16_t tap_x, uint16_t tap_y, bool from_tap);
+/* Number fed (including zero for an empty tank), or -1 if busy. */
+int app_aquarium_feed(uint16_t tap_x, uint16_t tap_y, bool from_tap);
 void app_aquarium_clean(void);
 void app_aquarium_shake(void);
 void app_aquarium_reward(uint16_t pearls, uint16_t coral_bonus);
@@ -575,7 +579,7 @@ void brain_surface_expire(uint32_t now);
 bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
                                      bool physical, uint32_t emitted_ms);
 bool brain_surface_is_consent_active(void);
-bool brain_surface_commit_consent_allow(uint32_t now, uint32_t emitted_ms);
+bool brain_surface_commit_consent_allow(uint32_t now, uint32_t emitted_ms, uint32_t token);
 void panic_home_clear_glass(void);
 bool operator_mode_release(uint32_t now, const char *reason,
                            bool physical_feedback, bool only_if_expired,
@@ -601,6 +605,11 @@ extern int s_boot_wake_cause;
 void cpu_gear_set(int mhz);
 const char *wake_cause_name(int cause);
 bool image_in_probation(void);
+bool phone_consume_boot(void);
+bool phone_request(void);
+bool phone_request_pending(void);
+void phone_check_request(void);
+void phone_run(void);
 void enter_deep_sleep(const char *why, uint32_t timer_s);
 unsigned power_restore_rtc_timers(uint32_t now_ms);
 
@@ -638,6 +647,7 @@ extern _Atomic int s_aec_bench_mean_us;      /* -1: no canceller or guard busy *
 extern _Atomic uint32_t s_aec_bench_max_us;
 extern _Atomic int s_aec_bench_cpu_mhz;
 extern _Atomic uint32_t s_srv_interrupts;
+extern _Atomic uint32_t s_gemini_setups;
 extern _Atomic uint32_t s_srv_phantom_interrupts;
 extern jr_display_weather_t s_weather;
 extern uint32_t s_glance_until_ms;

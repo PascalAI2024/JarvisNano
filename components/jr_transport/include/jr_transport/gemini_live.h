@@ -41,11 +41,13 @@ extern "C" {
 /* ======================================================================== *
  *  Model pin (docs/reference/gemini-live-api-v5.md §2, ADR 2026-07-07)      *
  * ======================================================================== */
-/* Primary: Gemini 3.8 Live (GA), which replaces gemini-3.1-flash-live-preview.
- * Its setup must omit thinkingConfig (see jr_gemini_build_setup). */
-#define JR_GEMINI_MODEL_PRIMARY  "models/gemini-3.8-live"
-/* Fallback: successor to the confirmed-dead -09-2025 string. */
-#define JR_GEMINI_MODEL_FALLBACK "models/gemini-2.5-flash-native-audio-preview-12-2025"
+/* Primary: Gemini 4 Live. It stays in fast mode only while thinkingLevel is
+ * absent (or MINIMAL), so its setup omits thinkingConfig (see
+ * jr_gemini_build_setup). */
+#define JR_GEMINI_MODEL_PRIMARY  "models/gemini-4-live"
+/* Fallback: Gemini 3.8 Live, the previous primary. Its setup omits
+ * thinkingConfig as well. */
+#define JR_GEMINI_MODEL_FALLBACK "models/gemini-3.8-live"
 
 /* Uplink is 16 kHz PCM16 mono; the model's downlink is a fixed 24 kHz. */
 #define JR_GEMINI_TX_RATE 16000u
@@ -188,7 +190,9 @@ typedef struct {
                                      * to ws.connect(). NULL => "" for host tests*/
     const char *model;              /* NULL => JR_GEMINI_MODEL_PRIMARY        */
     const char *system_instruction; /* NULL => omit systemInstruction         */
-    const char *thinking_level;     /* NULL => "low"; e.g. "minimal"/"low"    */
+    const char *thinking_level;     /* NULL => "low"; e.g. "minimal"/"low".
+                                     * Ignored (no thinkingConfig is sent) for
+                                     * gemini-4-live and gemini-3.8-live.        */
     const char *voice_name;         /* prebuilt voice (e.g. "Charon"); NULL => omit
                                      * speechConfig.voiceConfig, model default   */
     const char *language_code;      /* BCP-47 output-language anchor (e.g."en-US");
@@ -372,6 +376,8 @@ bool jr_gemini_event_to_ask(const jr_gemini_event_t *ev, jr_gemini_ask_t *out);
 #ifndef JR_GEMINI_TXQ_SLOT
 #define JR_GEMINI_TXQ_SLOT 4096
 #endif
+/* One handshake (persona and tools), only at the head of an empty queue. */
+#define JR_GEMINI_SETUP_MAX (32U * 1024U)
 /* Max inbound WS text frame the pump reads at once (a 24 kHz audio chunk in
  * base64 is the large case). */
 #ifndef JR_GEMINI_RX_MAX
@@ -455,6 +461,9 @@ jr_realtime_voice_client_t jr_gemini_client_as_rvc(jr_gemini_client_t *c);
  * A soft failure (socket still open) is counted for the DeadUplinkMonitor and
  * reported as JR_ERR_WOULD_BLOCK (never a single-send teardown). Never aborts. */
 jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t len);
+
+/* Build and send once. JR_OK includes a retained frame awaiting flush. */
+jr_err_t jr_gemini_send_setup(jr_gemini_client_t *c, const jr_gemini_config_t *cfg);
 
 /* Try to drain buffered frames onto a freed socket (partial-write aware). Call
  * from the owner's pump. Returns JR_OK / JR_ERR_WOULD_BLOCK / JR_ERR_CLOSED. */

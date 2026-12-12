@@ -565,6 +565,7 @@ static void test_soak_split_brain_uplink_dead_reconnects(void)
     soak_recover(&d, &app, &st);
     TEST_ASSERT_EQUAL_INT(JR_ST_LISTENING, jr_orch_phase(&app));
     TEST_ASSERT_EQUAL_UINT32(0, st.permanent_silence);
+    jr_gemini_client_deinit(&d.client);
 }
 
 /* Fault: goAway -> graceful reconnect using the resumption handle. */

@@ -22,6 +22,8 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "jr_net/jr_net.h"
+#include "jr_tools/jr_consult.h"
+#include "jr_tools/jr_consult_protocol.h"
 #include "jr_tools/jr_tools_project.h"
 #include "jr_tools/jr_weather.h"
 
@@ -85,7 +87,20 @@ typedef struct {
     char args_json[JR_TOOLS_ARGS_CAP];
     uint32_t session_gen;
     bool physical_confirmed;
+    bool (*consult_allowed)(void);
 } owned_job_t;
+
+/* Keep the 16 KiB worker stack available for TLS and JSON. The sole worker
+ * owns this PSRAM scratch for its lifetime, including on allocation failures
+ * later in a job. A discarded queue item and a gateway template never overlap. */
+typedef struct {
+    owned_job_t job;
+    jr_tool_result_t result;
+    union {
+        char code[JR_TOOLS_CODE_CAP];
+        jr_tool_result_t discarded;
+    };
+} worker_storage_t;
 
 typedef struct {
     bool used;
@@ -104,6 +119,7 @@ static struct {
     uint32_t config_gen;
     uint8_t cancel_cursor;
     uint32_t oversize;                 /* bodies past JR_TOOLS_HTTP_BODY_CAP */
+    jr_consult_policy_t consult;
     char last_target[JR_TOOLS_NAME_CAP]; /* method the last job addressed */
     cancel_entry_t cancelled[JR_TOOLS_CANCEL_SLOTS];
     char mcp_url[JR_CFG_MCP_URL_CAP];
@@ -196,12 +212,28 @@ static void set_error_json(jr_tool_result_t *result, jr_tool_status_t status)
         code = "http_error"; message = "JarvisMCP rejected the request"; break;
     case JR_TOOL_STATUS_BAD_RESPONSE:
         code = "bad_response"; message = "JarvisMCP returned an invalid response"; break;
+    case JR_TOOL_STATUS_UNAVAILABLE:
+        code = "unavailable"; message = "Tool unavailable"; break;
+    case JR_TOOL_STATUS_RATE_LIMITED:
+        code = "rate_limited"; message = "Tool is cooling down"; break;
     case JR_TOOL_STATUS_INTERNAL_ERROR:
     case JR_TOOL_STATUS_OK:
     default:
         break;
     }
     result->status = status;
+    if (strcmp(result->name, "second_opinion") == 0) {
+        /* An interrupted result may already contain a complete answer. */
+        secure_zero(result->response_json, sizeof(result->response_json));
+        const char *reason = status == JR_TOOL_STATUS_RATE_LIMITED ? "Consult cooling down"
+                           : status == JR_TOOL_STATUS_INVALID_ARGS ? "Invalid consult question"
+                           : "Second opinion unavailable";
+        (void)snprintf(result->response_json, sizeof(result->response_json),
+                       "{\"error\":{\"code\":\"%s\",\"message\":\"%s. "
+                       "Answer directly without retrying.\",\"retryable\":false}}",
+                       code, reason);
+        return;
+    }
     (void)snprintf(result->response_json, sizeof(result->response_json),
                    "{\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
                    code, message);
@@ -218,15 +250,14 @@ static void init_result(const owned_job_t *job, jr_tool_result_t *result)
     set_error_json(result, JR_TOOL_STATUS_INTERNAL_ERROR);
 }
 
-static void publish_result(const jr_tool_result_t *result)
+static void publish_result(const jr_tool_result_t *result, jr_tool_result_t *discarded)
 {
     if (xQueueSend(s_tools.results, result, 0) == pdTRUE) {
         return;
     }
     /* A stalled owner cannot pin unbounded memory. Preserve the newest result,
      * which is the one most likely to belong to the current session. */
-    jr_tool_result_t discarded;
-    (void)xQueueReceive(s_tools.results, &discarded, 0);
+    (void)xQueueReceive(s_tools.results, discarded, 0);
     (void)xQueueSend(s_tools.results, result, 0);
 }
 
@@ -304,6 +335,21 @@ void jr_tools_last_target(char *out, size_t out_cap)
     strncpy(out, s_tools.last_target, out_cap - 1U);
     taskEXIT_CRITICAL(&s_tools.lock);
     out[out_cap - 1U] = '\0';
+}
+
+static uint32_t consult_now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+void jr_tools_consult_stats(jr_consult_policy_t *out, uint32_t *wait_ms)
+{
+    taskENTER_CRITICAL(&s_tools.lock);
+    const jr_consult_policy_t snapshot = s_tools.consult;
+    const uint32_t now = consult_now_ms();
+    taskEXIT_CRITICAL(&s_tools.lock);
+    if (out) *out = snapshot;
+    if (wait_ms) *wait_ms = jr_consult_wait_ms(&snapshot, now);
 }
 
 static bool response_from_mcp(const char *raw, jr_tool_result_t *result)
@@ -776,8 +822,62 @@ static void settle_job(const owned_job_t *job, jr_tool_result_t *result,
     }
 }
 
-static void execute_job(const owned_job_t *job, jr_tool_result_t *result)
+/* The callback runs on the worker only, outside the tools lock. Cancellation
+ * entries are consumed by settle_job so a late cancellation still wins. */
+static bool consult_interrupted(void *ctx)
 {
+    const owned_job_t *job = ctx;
+    return job_stale(job) || job_cancelled(job, false) ||
+           !job->consult_allowed || !job->consult_allowed();
+}
+
+static void execute_consult(owned_job_t *job, jr_tool_result_t *result)
+{
+    char question[481] = {0};
+    jr_tool_status_t status = JR_TOOL_STATUS_UNAVAILABLE;
+    bool started = false;
+    if (consult_interrupted(job)) goto done;
+    if (!jr_consult_question(job->args_json, question, sizeof question)) {
+        status = JR_TOOL_STATUS_INVALID_ARGS;
+        goto done;
+    }
+    taskENTER_CRITICAL(&s_tools.lock);
+    started = jr_consult_begin(&s_tools.consult, consult_now_ms());
+    taskEXIT_CRITICAL(&s_tools.lock);
+    if (!started) {
+        status = JR_TOOL_STATUS_RATE_LIMITED;
+        goto done;
+    }
+
+    /* Release idle gateway TLS state before opening the temporary socket. */
+    mcp_client_close();
+    status = jr_consult_run(question, result, consult_interrupted, job);
+    /* An application gate closing alone must still resolve the model's call.
+     * A real cancellation or stale generation is suppressed by settle_job. */
+    if (status == JR_TOOL_STATUS_CANCELLED || consult_interrupted(job)) {
+        status = JR_TOOL_STATUS_UNAVAILABLE;
+    }
+done:
+    secure_zero(question, sizeof question);
+    settle_job(job, result, status);
+    if (started) {
+        taskENTER_CRITICAL(&s_tools.lock);
+        if (result->status == JR_TOOL_STATUS_CANCELLED ||
+            result->status == JR_TOOL_STATUS_STALE ||
+            result->status == JR_TOOL_STATUS_UNAVAILABLE) {
+            jr_consult_cancel(&s_tools.consult);
+        } else {
+            jr_consult_finish(&s_tools.consult, consult_now_ms(),
+                              result->status == JR_TOOL_STATUS_OK);
+        }
+        taskEXIT_CRITICAL(&s_tools.lock);
+    }
+}
+
+static void execute_job(worker_storage_t *worker)
+{
+    owned_job_t *job = &worker->job;
+    jr_tool_result_t *result = &worker->result;
     if (job_stale(job)) {
         set_error_json(result, JR_TOOL_STATUS_STALE);
         return;
@@ -786,14 +886,17 @@ static void execute_job(const owned_job_t *job, jr_tool_result_t *result)
         set_error_json(result, JR_TOOL_STATUS_CANCELLED);
         return;
     }
+    if (strcmp(job->name, "second_opinion") == 0) {
+        execute_consult(job, result);
+        return;
+    }
     if (strcmp(job->name, JR_WEATHER_JOB_NAME) == 0) {
         settle_job(job, result, fetch_weather(result));
         return;
     }
 
-    char code[JR_TOOLS_CODE_CAP];
     jr_tool_template_status_t template_status =
-        jr_tools_build_code(job->name, job->args_json, code, sizeof(code));
+        jr_tools_build_code(job->name, job->args_json, worker->code, sizeof(worker->code));
     if (template_status != JR_TOOL_TEMPLATE_OK) {
         set_error_json(result,
                        template_status == JR_TOOL_TEMPLATE_UNKNOWN_TOOL
@@ -810,15 +913,13 @@ static void execute_job(const owned_job_t *job, jr_tool_result_t *result)
         !jr_tools_build_request_id(s_tools.boot_nonce, job->session_gen,
                                    job->call_id, job->call_id_text,
                                    request_id, sizeof(request_id))) {
-        secure_zero(code, sizeof(code));
         set_error_json(result, JR_TOOL_STATUS_INTERNAL_ERROR);
         return;
     }
-    jr_tool_status_t status = post_tool(job->name, job->args_json, code,
+    jr_tool_status_t status = post_tool(job->name, job->args_json, worker->code,
                                        job->physical_confirmed,
                                        request_id[0] != '\0' ? request_id : NULL,
                                        result);
-    secure_zero(code, sizeof(code));
     secure_zero(request_id, sizeof(request_id));
 
     /* The old payload must never be sent into a new model session. */
@@ -827,31 +928,30 @@ static void execute_job(const owned_job_t *job, jr_tool_result_t *result)
 
 static void tools_task(void *arg)
 {
-    (void)arg;
-    owned_job_t job;
+    worker_storage_t *worker = arg;
+    owned_job_t *job = &worker->job;
+    jr_tool_result_t *result = &worker->result;
     for (;;) {
         const TickType_t wait = (s_mcp_client != NULL)
                                     ? pdMS_TO_TICKS(JR_TOOLS_IDLE_POLL_MS)
                                     : portMAX_DELAY;
-        if (xQueueReceive(s_tools.jobs, &job, wait) != pdTRUE) {
+        if (xQueueReceive(s_tools.jobs, job, wait) != pdTRUE) {
             mcp_client_maybe_expire();
             continue;
         }
-        jr_tool_result_t result;
-        init_result(&job, &result);
+        init_result(job, result);
         int64_t started_us = esp_timer_get_time();
-        record_target(job.name, job.args_json);
-        execute_job(&job, &result);
+        record_target(job->name, job->args_json);
+        execute_job(worker);
         int64_t elapsed_us = esp_timer_get_time() - started_us;
-        result.duration_ms = elapsed_us > 0 ? (uint32_t)(elapsed_us / 1000) : 0U;
-        publish_result(&result);
-        const char *safe_name = result.status == JR_TOOL_STATUS_UNKNOWN_TOOL
-                                    ? "unknown" : job.name;
+        result->duration_ms = elapsed_us > 0 ? (uint32_t)(elapsed_us / 1000) : 0U;
+        publish_result(result, &worker->discarded);
+        const char *safe_name = result->status == JR_TOOL_STATUS_UNKNOWN_TOOL
+                                    ? "unknown" : job->name;
         ESP_LOGI(TAG, "tool=%s status=%s duration_ms=%lu http_status=%d",
-                 safe_name, jr_tools_status_name(result.status),
-                 (unsigned long)result.duration_ms, result.http_status);
-        secure_zero(&job, sizeof(job));
-        secure_zero(&result, sizeof(result));
+                 safe_name, jr_tools_status_name(result->status),
+                 (unsigned long)result->duration_ms, result->http_status);
+        secure_zero(worker, sizeof *worker);
     }
 }
 
@@ -954,6 +1054,13 @@ esp_err_t jr_tools_start(void)
     if (s_tools.task != NULL) {
         return ESP_OK;
     }
+#if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
+    worker_storage_t *worker = heap_caps_calloc(1, sizeof *worker,
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    worker_storage_t *worker = calloc(1, sizeof *worker);
+#endif
+    if (!worker) return ESP_ERR_NO_MEM;
     BaseType_t ok;
 #if defined(CONFIG_FREERTOS_SUPPORT_STATIC_ALLOCATION) && \
     CONFIG_FREERTOS_SUPPORT_STATIC_ALLOCATION && \
@@ -961,19 +1068,20 @@ esp_err_t jr_tools_start(void)
     CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && defined(CONFIG_SPIRAM) && \
     CONFIG_SPIRAM
     ok = xTaskCreateWithCaps(tools_task, "jr_tools", JR_TOOLS_TASK_STACK,
-                             NULL, JR_TOOLS_TASK_PRIORITY, &s_tools.task,
+                             worker, JR_TOOLS_TASK_PRIORITY, &s_tools.task,
                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS) {
         s_tools.task = NULL;
-        ok = xTaskCreate(tools_task, "jr_tools", JR_TOOLS_TASK_STACK, NULL,
+        ok = xTaskCreate(tools_task, "jr_tools", JR_TOOLS_TASK_STACK, worker,
                          JR_TOOLS_TASK_PRIORITY, &s_tools.task);
     }
 #else
-    ok = xTaskCreate(tools_task, "jr_tools", JR_TOOLS_TASK_STACK, NULL,
+    ok = xTaskCreate(tools_task, "jr_tools", JR_TOOLS_TASK_STACK, worker,
                      JR_TOOLS_TASK_PRIORITY, &s_tools.task);
 #endif
     if (ok != pdPASS) {
         s_tools.task = NULL;
+        free(worker);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -1018,6 +1126,7 @@ esp_err_t jr_tools_submit(const jr_tool_job_t *job)
         .call_id = job->call_id,
         .session_gen = job->session_gen,
         .physical_confirmed = job->physical_confirmed,
+        .consult_allowed = job->consult_allowed,
     };
     const char *id_text = job->call_id_text ? job->call_id_text : "";
     const char *args = (job->args_json && job->args_json[0]) ? job->args_json : "{}";
@@ -1105,6 +1214,8 @@ const char *jr_tools_status_name(jr_tool_status_t status)
         [JR_TOOL_STATUS_HTTP_ERROR] = "http_error",
         [JR_TOOL_STATUS_BAD_RESPONSE] = "bad_response",
         [JR_TOOL_STATUS_INTERNAL_ERROR] = "internal_error",
+        [JR_TOOL_STATUS_UNAVAILABLE] = "unavailable",
+        [JR_TOOL_STATUS_RATE_LIMITED] = "rate_limited",
     };
     return status >= 0 && (size_t)status < sizeof(names) / sizeof(names[0]) &&
            names[status] != NULL ? names[status] : "unknown";

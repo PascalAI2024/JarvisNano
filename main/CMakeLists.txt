@@ -7,9 +7,10 @@
 # NVS, esp_timer, and the diag esp_http_server. This is the composition root —
 # it sits at the top of the dependency graph; nothing depends on it.
 idf_component_register(
-    SRCS "main.c" "http_routes.c" "power.c" "device_tools.c"
+    SRCS "main.c" "http_routes.c" "power.c" "device_tools.c" "phone.c"
     INCLUDE_DIRS "."
     REQUIRES
+        jr_ble
         jr_ports
         jr_core
         jr_dsp

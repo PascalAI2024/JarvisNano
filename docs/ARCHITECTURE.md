@@ -1,6 +1,6 @@
 # Architecture
 
-> **Live target:** plain ESP-IDF 5.5.4 on the **Waveshare ESP32-S3-Touch-AMOLED-1.75C**.
+> **Live target:** plain ESP-IDF 5.5.6 on the **Waveshare ESP32-S3-Touch-AMOLED-1.75C**.
 > Last reconciled with compiled source: **2026-11-23**.
 
 The firmware image is rooted at `main/`, `components/jr_*`, `firmware/components/jarvis_board`, and `boards/waveshare/esp32s3_touch_amoled_1_75c/`. Legacy `esp-claw/` and `dashboard/` trees are not built by `scripts/build-v5.sh`.
@@ -14,7 +14,7 @@ flowchart TB
     Human["Human (Voice · Touch · PWR/BOOT · Motion)"]
 
     subgraph Board["Waveshare ESP32-S3-Touch-AMOLED-1.75C"]
-        S3["ESP32-S3R8<br/>240/160 MHz · 8 MB PSRAM · 32 MB DIO Flash"]
+        S3["ESP32-S3R8<br/>240/160/80 MHz · 8 MB PSRAM · 32 MB DIO Flash"]
         Mic["ES7210 Dual Mic + Echo Ref"]
         DAC["ES8311 DAC + NS4150B Amp"]
         Screen["CO5300 466×466 AMOLED<br/>40 MHz QSPI · LCD_TE GPIO13 · HBM 0x66"]
@@ -30,7 +30,7 @@ flowchart TB
         Core["jr_core (Session · Turn · Monitors · Rest · Timers · Notes)"]
         Voice["jr_transport (Gemini Live WSS)"]
         Tools["jr_tools (Keep-Alive MCP Bridge + Allowlist)"]
-        Display["jr_display + hud_render (Glass-2 · 8 Dials · TE Sync)"]
+        Display["jr_display + hud_render (Glass 3 · 10 Dials · TE Sync)"]
         HTTP["main/http_routes.c + Embedded Command Deck"]
         Sleep["main/power.c (CPU Gears · Modem · Deep Sleep + RTC)"]
         NVS[("NVS (Secrets · Levels · Watch Style · Notes)")]
@@ -132,26 +132,31 @@ sequenceDiagram
 
 ---
 
-## Glass-2 display engine
+## Glass 3 display engine
 
-One procedural + baked-asset compositor drives the 466×466 CO5300 AMOLED in 12-row internal-DMA strips:
+The firmware starts in Glass 3 Auto. A single compositor combines procedural graphics and baked assets in 12-row internal-DMA strips for the 466×466 CO5300 AMOLED.
 
 - **Spatial ring:** `JARVIS · WATCH · WEATHER · STATUS · ACTIVITY` (plus `DESK` only while a companion is live), composed within measured circular bands (focal ring `r76–96`, safe text disc `r168`, listening halo `r186–193`, battery rim `r215–220`, privacy gold ring `r221–222`, choice arcs `r223–231`).
-- **8 luxury watch dials (`jr_watch_style_t`):** `JARVIS`, `DIVER`, `DRESS`, `PILOT`, `MINIMAL`, `FUTURE`, `SKELETON` (oscillating balance wheel), and `CELESTIAL` (14-star foreground parallax). Baked dials decode once into a PSRAM frame cache (`s_dial_frame`) so style switching and redraws avoid flash churn; IMU tilt drives specular bevel/hand lighting and `CELESTIAL` star depth travel.
+- **Home** draws [nine luminous strands](../components/jr_display/src/showpiece_gfx.c) that respond to touch and tilt. Voice amplitude sets the wave height and 16 frequency bands shape the strands. Privacy mute turns the wave amber and cuts its audio input.
+- **Apps** opens from Home with nine destinations across three pages. Swipe up or lower the right edge to advance, down or lower the left edge to go back. [`shell_apps_tilt()`](../main/main.c) learns the resting grip and requires a return to centre between steps. Only a tap opens a destination. Swipe sideways or tap Close to leave.
+- **10 watch dials** share `jr_watch_style_t`. The set includes `JARVIS`, `DIVER`, `DRESS`, `PILOT`, `MINIMAL`, `FUTURE`, `SKELETON` (oscillating balance wheel), `CELESTIAL` (14-star parallax), `ORRERY` (six planets and Moon phase) and `REACTOR` (32-bar radial spectrum and voice wave). The compositor caches decoded dial art in PSRAM (`s_dial_frame`) and applies tilt to bevels, hands and stars.
+- **[Codex expressions](CODEX.md#send-an-expression-or-a-picture)** use a timed screen with a lowercase mood key and optional caption. [`ex_act()`](../components/jr_display/src/expression_gfx.inc) reads eight key pose durations for that mood. All strips use the same elapsed time, keeping the animation aligned across a scan.
 - **60 Hz TE-synchronized flush (`GPIO13`):** `jarvis_board.c` arms a rising-edge ISR on `LCD_TE` (`GPIO13`, CO5300 `0x35` V-blank mode). `gfx_render` waits on the TE semaphore before flushing frames, with a 1000 ms automatic backoff if TE pulses stop (e.g., while the panel sleeps).
 - **CO5300 High-Brightness Mode (`0x66`):** `jarvis_board_set_hbm()` toggles `HBMCTL` (`0x66` bit 1) using `0x63=0xFF` peak DBV, restoring normal `0x51` brightness when turned off. `device_tools.c` enforces a 5-minute auto-revert and refuses HBM if die temperature > 65 °C or battery < 25% off USB.
 - **Live overlays:** Countdown timer & Pomodoro ring/banner, 4-lap chronograph stopwatch, live rim volume/brightness arcs, DAC-synced speech waveform halo, and TTL-bounded 466×466 RGB565 remote canvas.
 
 ---
 
-## Offline-first tool path (24 voice tools)
+## Voice tool routing
 
-Gemini is configured with **24 declared tools** (`DEVICE_TOOL_DECL_COUNT == 24U` in `main/app.h`), split cleanly by `jr_tool_needs_gateway()` (`components/jr_core/src/tool_policy.c`):
+Gemini 4 Live sees [24 to 31 tools](PROTOCOL.md#built-in-voice-tools) at setup. The count depends on the gateway and [voice depth](ADAPTIVE_VOICE.md).
 
 ```mermaid
 flowchart LR
-    Call["Gemini Function Call"] --> Route{"jr_tool_needs_gateway()"}
-    Route -->|"18 Local Tools (0 ms)"| Local["device_tools.c / jr_core<br/>Timers · Focus · Stopwatch · Notes<br/>Weather · Time · Briefing · Glass<br/>Levels · Sunlight · Status · ask_user"]
+    Call["Gemini Function Call"] --> Route{"Tool policy"}
+    Route -->|"Auto only"| Consult["Second opinion<br/>Gemini 4 Live Medium"]
+    Consult --> Reply
+    Route -->|"24 local handlers"| Local["device_tools.c / jr_core<br/>Timers · Focus · Stopwatch · Notes<br/>Weather · Time · Briefing · Glass<br/>Levels · Sunlight · Status · ask_user"]
     Route -->|"6 Gateway Tools"| Worker["jr_tools Worker<br/>Persistent HTTPS Keep-Alive"]
     Worker --> Policy{"Device Allowlist &amp; Templates"}
     Policy -->|"Allowed"| MCP["JarvisMCP Gateway<br/>(<=3 KB Projected Result)"]
@@ -161,7 +166,7 @@ flowchart LR
     Refuse --> Reply
 ```
 
-- **18 instant offline tools (0 ms):** `current_time`, `weather_here`, `set_volume`, `set_brightness`, `ask_user`, `set_timer`, `cancel_timer`, `list_timers`, `set_glass`, `device_status`, `start_focus`, `stopwatch`, `add_note`, `list_notes`, `clear_notes`, `daily_briefing`, `set_ui_sounds`, `set_sunlight`. All work even with no JarvisMCP gateway configured.
+- **Local handlers** include `current_time`, `weather_here`, `set_volume`, `set_brightness`, `ask_user`, `set_timer`, `cancel_timer`, `list_timers`, `set_glass`, `device_status`, `start_focus`, `stopwatch`, `add_note`, `list_notes`, `clear_notes`, `daily_briefing`, `set_ui_sounds`, `set_sunlight`, `set_desk_mode`, `start_breathe`, `complete_note`, `set_battery_care`, `show_gist` and `aquarium`. These handlers run on the board. Voice requests still use Gemini Live.
 - **6 JarvisMCP gateway tools:** `recall_memory`, `remember`, `search_tools`, `execute_tool`, `delegate_task`, `delegated_tasks`. `jr_tools` maintains a single persistent HTTPS keep-alive client (reused across calls, dropped after 45 s idle or config change) and projects responses into the ≤ 3,072-byte Gemini slot.
 
 ---
@@ -177,8 +182,8 @@ flowchart LR
 ```mermaid
 stateDiagram-v2
     [*] --> AWAKE
-    AWAKE --> AMBIENT: "20 s still (dim, still listening)"
-    AMBIENT --> WHISPER: "5 min still (160 MHz, 21 Hz IMU, min-modem)"
+    AWAKE --> AMBIENT: "20 s still (dim, 160 MHz at rest)"
+    AMBIENT --> WHISPER: "5 min still (80 MHz when quiet, 21 Hz IMU, min-modem)"
     WHISPER --> DREAM: "15 min still"
     AWAKE --> DREAM: "Face-down"
     DREAM --> DEEP_SLEEP: "+10 min on battery (no OTA probation / lease)"
@@ -189,6 +194,8 @@ stateDiagram-v2
     DREAM --> AWAKE: "Motion · tap · 'Jarvis' wake word"
 ```
 
+The voice task selects 240 MHz during active use, speech, OTA, leases and HTTP bursts. Resting AMBIENT normally uses 160 MHz. Quiet WHISPER, DREAM and muted USB Nightstand can drop to 80 MHz when real-time work permits.
+
 Below 20% battery off USB, the rest ladder advances **4× faster**. Deep sleep refuses to engage while an OTA image is on probation (a cold boot would roll it back), while on USB, or while a companion lease is active.
 
 ---
@@ -198,7 +205,7 @@ Below 20% battery off USB, the rest ladder advances **4× faster**. Deep sleep r
 Contiguous internal SRAM (not total 8 MB PSRAM) is the binding constraint for TLS/AES, I²S/QSPI DMA, and real-time tasks. The firmware enforces a strict PSRAM-first budget:
 
 - **`sdkconfig.defaults`:** `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024` routes allocations ≥ 1 KB to PSRAM automatically while keeping `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536` reserved for DMA/TLS/task stacks, alongside `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`, `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`, and `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y`.
-- **PSRAM-backed subsystems:** `cJSON_InitHooks()` in `main/main.c` routes all JSON AST allocations to PSRAM; playback ring (512 KiB), 128 KB log ring, framebuffer mirrors, remote canvas, baked watch dial cache, `jr_power` charge snapshots, `jr_tools` HTTP body buffers, and `httpd` diagnostic response buffers allocate from PSRAM first.
+- **PSRAM-backed subsystems:** `cJSON_InitHooks()` in `main/main.c` routes all JSON AST allocations to PSRAM; the echo canceller filter state, playback ring (512 KiB), 128 KB log ring, framebuffer mirrors, remote canvas, baked watch dial cache, `jr_power` charge snapshots, `jr_tools` HTTP body buffers, and `httpd` diagnostic response buffers allocate from PSRAM first.
 - **Internal SRAM reserved for:** 12-row QSPI display DMA strip buffers, audio DMA, `jr_voice` owner stack, and TLS AES headroom (≥ 8 KB largest contiguous block monitored by runtime admission gates).
 
 ---
@@ -209,8 +216,8 @@ Contiguous internal SRAM (not total 8 MB PSRAM) is the binding constraint for TL
 
 ```mermaid
 flowchart LR
-    Source["main/ · components/jr_* · boards/"] --> Host["./scripts/host-tests.sh (23 Suites)"]
-    Source --> Docker["ESP-IDF 5.5.4 Docker Build"]
+    Source["main/ · components/jr_* · boards/"] --> Host["./scripts/host-tests.sh (29 suites)"]
+    Source --> Docker["ESP-IDF 5.5.6 Docker Build"]
     Docker --> Image["build/jarvisrobot_v5.bin"]
     Image --> USB["USB Initial Flash (32 MB DIO)"]
     Image --> OTA["POST /api/ota/upload (Dual-Slot Probation)"]

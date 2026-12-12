@@ -1,6 +1,7 @@
 package com.ingeniousdigital.jarvisnano.data
 
 import com.ingeniousdigital.jarvisnano.discovery.Discovery
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -9,6 +10,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -67,8 +69,9 @@ class DeviceRepository(
 
     fun setManualHost(value: String?) {
         val manualHost = value?.let(::cleanHost)?.takeIf { it.isNotBlank() }
-        _manualOverride.value = manualHost
+        if (host != manualHost) publishCockpit(null)
         host = manualHost
+        _manualOverride.value = manualHost
         cockpitFailures = 0
         if (manualHost == null) {
             _connection.value = ConnectionState.Disconnected
@@ -130,15 +133,31 @@ class DeviceRepository(
     fun observeCockpit(): Flow<DeviceCockpit> = flow {
         while (true) {
             val h = host
-            if (h != null) {
+            if (h == null) {
+                // Pairing and discovery publish a connection state after selecting a host.
+                // Sleep until then instead of running a periodic timer on an unpaired phone.
+                connection.first { host != null }
+                continue
+            }
+            if (connection.value == ConnectionState.Searching) {
+                // A manual connect already has a verification GET in flight. Reuse its result.
+                val result = connection.first { it != ConnectionState.Searching }
+                if (host != h) continue
+                if (result is ConnectionState.Connected && result.host == h) {
+                    cockpit.value?.let { emit(it) }
+                }
+            } else {
                 runCatching { client.getCockpit(h) }
                     .onSuccess {
+                        if (h != host) return@onSuccess
                         cockpitFailures = 0
                         publishCockpit(it)
                         _connection.value = ConnectionState.Connected(h)
                         emit(it)
                     }
                     .onFailure {
+                        if (it is CancellationException) throw it
+                        if (h != host) return@onFailure
                         cockpitFailures += 1
                         _connection.value = ConnectionState.Failed(it.message ?: "cockpit poll failed")
                         if (_manualOverride.value == null && cockpitFailures >= MAX_COCKPIT_FAILURES) {

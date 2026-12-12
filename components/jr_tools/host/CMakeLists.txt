@@ -12,10 +12,12 @@ add_executable(jr_tools_template_tests
     ../src/jr_tools_templates.c
     ../src/jr_tools_project.c
     ../src/jr_weather.c
+    ../src/jr_consult_protocol.c
     ${REPO_ROOT}/components/jr_transport/vendor/cJSON/cJSON.c
 )
 target_include_directories(jr_tools_template_tests PRIVATE
     ../include
+    ${REPO_ROOT}/components/jr_core/include
     ${REPO_ROOT}/components/jr_transport/vendor/cJSON
     stubs
 )

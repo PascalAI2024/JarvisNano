@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#060a10">
+  <meta name="description" content="Try JarvisNano on your desk or in your browser. Explore 112 expressions, play the sounds and run the open-source ESP32-S3 Command Deck offline.">
+  <title>JarvisNano — An open-source voice companion</title>
+  <link rel="icon" href="media/nano.svg">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body id="overview">
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M8 5 19 12 8 19Z" fill="currentColor"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="audio" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zm13 0q3 3 0 6m3-9q6 6 0 12"/></symbol>
+    <symbol id="prev" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#overview"><img src="media/nano.svg" alt="" width="37" height="37">Jarvis<span>Nano</span></a>
+      <nav aria-label="Page">
+        <a href="#overview" aria-current="location">Overview</a>
+        <a href="#studio">Expressions</a>
+        <a href="#inside">Features</a>
+        <a href="#build">Build</a>
+      </nav>
+      <a class="github" href="https://github.com/PascalAI2024/JarvisNano">
+        <svg class="solid" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5A11.8 11.8 0 0 0 8.3 23.6c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1-.8.1-.8.1-.8 1.2.1 1.8 1.3 1.8 1.3 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.4-5.5-5.9 0-1.3.5-2.4 1.3-3.2-.2-.3-.6-1.5.1-3.2 0 0 1-.4 3.3 1.2a11.6 11.6 0 0 1 6.1 0c2.3-1.6 3.3-1.2 3.3-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.5-2.8 5.6-5.4 5.9.4.4.8 1.1.8 2.2V23c0 .3.2.7.8.6A11.8 11.8 0 0 0 12 .5Z"/></svg>
+        GitHub <svg aria-hidden="true"><use href="#external"/></svg>
+      </a>
+    </div>
+  </header>
+  <main>
+    <section class="hero">
+      <canvas id="wave" aria-hidden="true"></canvas>
+      <div class="wrap intro">
+        <div class="pitch">
+          <p class="eyebrow"><span class="led"></span> Open source <b>/</b> ESP32-S3</p>
+          <h1>Tiny device.<br><span>Big personality.</span></h1>
+          <p class="lead">Meet JarvisNano, a voice companion for your desk with 112 expressions, a live link to Codex and a tiny reef of its own.</p>
+          <div class="actions">
+            <a class="primary" href="deck/index.html">Open Command Deck <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <button class="reel" id="watch"><svg aria-hidden="true"><use href="#play"/></svg>Watch reel <small>0:34</small></button>
+          </div>
+          <p class="fine">Interactive browser demo <b>·</b> 30 MB <b>·</b> No hardware required</p>
+        </div>
+        <div class="gallery" role="group" aria-label="Nano screens">
+          <div class="frame">
+            <div class="dial"></div>
+            <button class="device" id="device" aria-label="Show next Nano screen">
+              <span class="rim">
+                <span class="glass">
+                  <img id="screen" src="media/cyber.webp" alt="Cyber" width="466" height="466">
+                  <video id="face" aria-hidden="true" playsinline muted loop preload="none"></video>
+                </span>
+              </span>
+            </button>
+          </div>
+          <div class="gallery-controls">
+            <button class="circle" id="back" aria-label="Previous screen"><svg aria-hidden="true"><use href="#prev"/></svg></button>
+            <div class="readout"><span aria-live="polite" id="name">Cyber</span><div id="dots"></div></div>
+            <button class="circle" id="next" aria-label="Next screen"><svg class="flip" aria-hidden="true"><use href="#prev"/></svg></button>
+          </div>
+        </div>
+      </div>
+      <button class="motion" id="motion" aria-pressed="false" aria-label="Pause animations" title="Pause animations">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6v12m8-12v12"/></svg>
+      </button>
+    </section>
+    <section id="studio" class="wrap block">
+      <div class="heading">
+        <div>
+          <p class="eyebrow">01 <b>/</b> Try it here</p>
+          <h2>Expression studio</h2>
+        </div>
+        <button class="outline" id="sound" aria-pressed="false"><svg aria-hidden="true"><use href="#audio"/></svg><span>Sound off</span></button>
+      </div>
+      <p class="sub">Pick a mood. Tap a face to try it in one of seven styles.</p>
+      <div id="cast" role="group" aria-label="Expression style"></div>
+      <div id="moods" role="group" aria-label="Mood"></div>
+      <div class="command"><code id="example" aria-live="polite"></code><button id="copy" type="button">Copy CLI</button></div>
+      <p id="sound-error" role="status" hidden>Preview unavailable. The downloadable deck also includes all 112 sounds.</p>
+      <noscript>The expression controls need JavaScript. You can still watch the <a href="media/concert.mp4">34-second reel</a>.</noscript>
+    </section>
+    <section class="features" id="inside">
+      <div class="wrap block columns">
+        <div>
+          <p class="eyebrow">02 <b>/</b> On the device</p>
+          <h2>Life on your desk</h2>
+          <div id="features">
+            <details name="feature" open data-film="presence">
+              <summary>Talk and listen</summary>
+              <p>Tap the glass. The wave follows your voice, then moves with the reply. Gemini 4 Live handles the conversation over Wi-Fi. Flip the Nano face down for privacy.</p>
+            </details>
+            <details name="feature" data-film="apps">
+              <summary>Swipe through apps</summary>
+              <p>Open a timer, check the weather or feed the fish. Pick from ten watch faces, from a mechanical skeleton to a miniature solar system.</p>
+            </details>
+            <details name="feature" data-film="interactions">
+              <summary>Feed the reef</summary>
+              <p>Open the shade and dive into one of three habitats. Tap the glass to drop food and watch the fish chase it. Try it in the offline Command Deck.</p>
+            </details>
+            <details name="feature" data-film="codex">
+              <summary>Put Codex on your desk</summary>
+              <p>Send a progress card, picture or expression from your computer. Tap an action on the Nano to send your choice back.</p>
+              <a href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/CODEX.md">Codex guide ↗</a>
+            </details>
+            <details name="feature" data-film="update">
+              <summary>Update over Wi-Fi</summary>
+              <p>Send a new build over Wi-Fi with the paired CLI. A dedicated screen shows transfer progress. The board checks the new firmware on startup.</p>
+            </details>
+          </div>
+        </div>
+        <div class="movie">
+          <video id="feature" poster="media/presence.webp" width="466" height="466" aria-label="Voice waveform demonstration" playsinline muted loop preload="none"></video>
+          <button class="outline" id="clip">Play clip</button>
+        </div>
+      </div>
+    </section>
+    <section class="wrap block build" id="build">
+      <p class="eyebrow">03 <b>/</b> Get started</p>
+      <h2>Build your own Nano</h2>
+      <p class="lead">Start with a Waveshare ESP32-S3-Touch-AMOLED-1.75C and a 466 × 466 display. Or save the Command Deck to explore 21 simulated scenes offline.</p>
+      <div class="actions">
+        <a class="primary" href="https://github.com/PascalAI2024/JarvisNano/blob/main/docs/BUILD.md">Build guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+        <a class="outline" href="deck/index.html" download="JarvisNano.html">Save offline demo <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
+      </div>
+      <p class="note">Prefer local voice processing? Try the experimental <a href="https://github.com/PascalAI2024/JarvisNano/tree/main/android">Android companion ↗</a> over Bluetooth.</p>
+    </section>
+  </main>
+  <footer><div class="wrap"><a class="brand" href="#overview"><img src="media/nano.svg" alt="" width="30" height="30">Jarvis<span>Nano</span></a><a href="#overview">Back to top ↑</a></div></footer>
+  <dialog id="film" aria-label="JarvisNano expression reel">
+    <form method="dialog"><button aria-label="Close reel">✕</button></form>
+    <video src="media/concert.mp4" controls playsinline preload="none" aria-label="A montage of Nano expressions, each with its own short musical cue. No speech."></video>
+  </dialog>
+</body>
+</html>

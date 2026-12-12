@@ -18,6 +18,7 @@ _Atomic bool s_ota_active;
 static unsigned power_lock_token;
 SemaphoreHandle_t s_brain_lock = &power_lock_token;
 static bool power_lock_held;
+bool phone_request_pending(void) { return false; }
 bool operator_lease_active(uint32_t now_ms) { (void)now_ms; return false; }
 int64_t esp_timer_get_time(void) { return 0; }
 int xSemaphoreTake(SemaphoreHandle_t lock, unsigned ticks)

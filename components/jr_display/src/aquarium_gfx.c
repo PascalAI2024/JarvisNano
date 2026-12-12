@@ -4,7 +4,7 @@
  * aquarium_gfx.c — 466x466 Procedural OLED "Nano Reef" Virtual Aquarium
  * Renderer & Fixed-Point Physics Engine.
  *
- * Pure C11, integer fixed-point only, zero heap allocation, zero libm,
+ * Integer fixed-point only, no per-frame allocations, zero libm,
  * < 400 B stack, 100% strip-invariant across arbitrary [y0, y0 + nrows),
  * strictly clipped inside r <= JR_AQ_R_CLIP (213 < JR_DISPLAY_SHELL_R_MAX 214).
  */
@@ -12,6 +12,9 @@
 
 #include <stddef.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 /* ==========================================================================
  * CONSTANTS & PRECOMPUTED .RODATA TABLES
@@ -38,8 +41,11 @@
 #define AQ_NUM_BEAMS        4
 #define AQ_NUM_LILIES       4
 #define AQ_MAX_WAKES       12
+#define AQ_AMBIENT_BUBBLES 16
+#define AQ_AIR_END_Y       80  /* gradient is flat from this row onward */
 
 #define AQ_RIPPLE_MS      900u
+#define AQ_SAVOR_MS      1100u
 #define AQ_SHAKE_MS      1200u
 #define AQ_TOAST_MS      2200u
 #define AQ_TOAST_FADE_MS  400u
@@ -245,12 +251,15 @@ typedef struct {
     uint8_t  stage;
     uint8_t  hunger;
     uint16_t seed;
+    uint16_t savor_ms;       /* glide away after a bite, before chasing again */
     int32_t  x_q8, y_q8;
     int32_t  vx_q8, vy_q8;
     int8_t   facing;         /* +1 right, -1 left */
+    uint8_t  target;         /* pellet slot + 1, zero when cruising */
+    int16_t  heart_y;
     uint32_t last_flip_ms;
-    uint32_t tail_q8;        /* phase in Q8 (>>8 = 0..255) */
-    uint32_t pulse_q8;       /* jellyfish bell / wing flap phase */
+    uint16_t tail_q8;        /* one turn = 256 phase units in Q8 */
+    uint16_t pulse_q8;       /* jellyfish bell / wing flap phase */
     int32_t  wander_tx_q8, wander_ty_q8;
     uint32_t wander_next_ms;
     uint32_t wake_next_ms;
@@ -259,14 +268,16 @@ typedef struct {
     int16_t  bx0, bx1, by0, by1;
     uint16_t scale_q8;
     uint16_t inv_scale_q8;
-    int16_t  wag_q8;         /* current tail deflection (-256..+256) */
+    int16_t  wag_q8;         /* current tail bend coefficient */
     int16_t  pitch_q8;       /* gentle nose tilt */
     int16_t  pulse_q8_val;   /* bell expansion / wing undulation (-128..+128) */
     uint8_t  elder_glow;     /* 0..255 shimmer for stage==3 */
+    uint8_t  heart_alpha;
 } aq_fish_sim_t;
 
 typedef struct {
     bool     active;
+    bool     fresh;
     int32_t  x_q8, y_q8;
     int32_t  vy_q8;
     uint16_t phase;
@@ -276,6 +287,7 @@ typedef struct {
 
 typedef struct {
     bool     active;
+    bool     fresh;
     int16_t  cx, cy;
     uint32_t born_ms;
     int16_t  r_px;
@@ -360,11 +372,12 @@ typedef struct {
     uint8_t  last_biome;
     uint8_t  coral_level;
     uint8_t  algae;
-    uint8_t  hour;
+    uint8_t  palette_hour_key;  /* hour + 1, zero before the first build */
     uint8_t  fish_count;
     bool     is_night;
 
-    uint32_t shake_until_ms;
+    bool     shake_pending;
+    uint16_t shake_ms;
     uint32_t toast_start_ms;
     bool     toast_active;
 
@@ -389,22 +402,48 @@ typedef struct {
 
     /* Per-frame precomputed row/column caches */
     uint16_t row_water[JR_AQ_H];
-    uint16_t row_air[JR_AQ_H];
+    uint16_t row_air[AQ_AIR_END_Y + 1];
     uint16_t koi_rad_lut[96];
-    int16_t  men_y[JR_AQ_W];
+    uint8_t  men_y[JR_AQ_W];    /* 34..128 from the top */
     int16_t  men_y_min;
     int16_t  men_y_max;
     uint16_t men_crest_col;
     uint16_t men_glow_col;
-    int16_t  seabed_back[JR_AQ_W];
-    int16_t  seabed_front[JR_AQ_W];
+    uint8_t  seabed_back_h[JR_AQ_W];  /* heights from the bottom, <= 140 */
+    uint8_t  seabed_front_h[JR_AQ_W];
     int16_t  seabed_y_min;
     uint16_t seabed_back_col;
     uint16_t seabed_front_col;
     uint16_t seabed_rim_col;
 } aq_ctx_t;
 
+/* Render-task lifetime. The simulation is never read by DMA or an ISR.
+ * Keep its 6.5 KiB out of internal SRAM, even if PSRAM is exhausted. */
+#ifdef ESP_PLATFORM
+static aq_ctx_t *s_aq_ctx;
+#define s_aq (*s_aq_ctx)
+#else
 static aq_ctx_t s_aq;
+static aq_ctx_t *const s_aq_ctx = &s_aq;
+#endif
+
+JR_AQ_API bool jr_aquarium_ready(bool first_strip, uint32_t now_ms)
+{
+#ifdef ESP_PLATFORM
+    static uint32_t last_attempt;
+    static bool attempted;
+    if (!s_aq_ctx && first_strip &&
+        (!attempted || (uint32_t)(now_ms - last_attempt) >= 1000u)) {
+        attempted = true;
+        last_attempt = now_ms;
+        s_aq_ctx = heap_caps_calloc(1u, sizeof(*s_aq_ctx), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+#else
+    (void)first_strip;
+    (void)now_ms;
+#endif
+    return s_aq_ctx != NULL;
+}
 
 static inline uint32_t aq_rand(void)
 {
@@ -472,8 +511,8 @@ static void aq_build_terrain(uint8_t biome)
         }
         yb = aq_clamp(yb, 326, 444);
         yf = aq_clamp(yf, yb + 8, 446);
-        s_aq.seabed_back[x] = (int16_t)yb;
-        s_aq.seabed_front[x] = (int16_t)yf;
+        s_aq.seabed_back_h[x] = (uint8_t)(JR_AQ_H - yb);
+        s_aq.seabed_front_h[x] = (uint8_t)(JR_AQ_H - yf);
         if (yb < ymin) {
             ymin = yb;
         }
@@ -597,7 +636,7 @@ static void aq_update_kelp(uint32_t now_ms, int tilt_x, uint8_t biome, bool is_n
     for (int i = 0; i < AQ_NUM_KELP; ++i) {
         aq_kelp_t *k = &s_aq.kelp[i];
         const int rx = k_root_x[i];
-        const int y_bot = (int)s_aq.seabed_front[rx] + 10;
+        const int y_bot = JR_AQ_H - s_aq.seabed_front_h[rx] + 10;
         const int h = k_height[i];
         k->y_bot = (int16_t)aq_min(y_bot, 444);
         k->y_top = (int16_t)aq_max(y_bot - h, 178);
@@ -720,17 +759,20 @@ static void aq_update_reef_palette(uint32_t now_ms, uint8_t hour, int tilt_x)
         s_aq.seabed_rim_col   = aq_rgb565(36, 18, 86);
     }
 
-    /* Precompute vertical air & water row LUTs (smooth 3-stop quadratic depth) */
-    for (int y = 0; y < JR_AQ_H; ++y) {
-        const int ta = aq_clamp(((y - 20) * 255) / 60, 0, 255);
-        s_aq.row_air[y] = aq_lerp565(air_top, air_bot, ta);
-
-        /* Smoothly blended continuous depth curve with zero visible slope knee */
-        const int u = aq_clamp(((y - 46) * 255) / 396, 0, 255);
-        const uint16_t c_hi = aq_lerp565(w_top, w_mid, aq_min(255, (u * 3) / 2));
-        const uint16_t c_lo = aq_lerp565(w_deep, w_bot, aq_max(0, (u - 128) * 2));
-        const int mix = (u * u) >> 8;
-        s_aq.row_water[y] = aq_lerp565(c_hi, c_lo, mix);
+    /* Only the reef uses these gradients. Time of day is their sole input. */
+    if (s_aq.biome == AQ_BIOME_REEF && s_aq.palette_hour_key != hour + 1u) {
+        s_aq.palette_hour_key = hour + 1u;
+        for (int y = 0; y <= AQ_AIR_END_Y; ++y) {
+            const int ta = aq_clamp(((y - 20) * 255) / (AQ_AIR_END_Y - 20), 0, 255);
+            s_aq.row_air[y] = aq_lerp565(air_top, air_bot, ta);
+        }
+        for (int y = 0; y < JR_AQ_H; ++y) {
+            const int u = aq_clamp(((y - 46) * 255) / 396, 0, 255);
+            const uint16_t c_hi = aq_lerp565(w_top, w_mid, aq_min(255, (u * 3) / 2));
+            const uint16_t c_lo = aq_lerp565(w_deep, w_bot, aq_max(0, (u - 128) * 2));
+            const int mix = (u * u) >> 8;
+            s_aq.row_water[y] = aq_lerp565(c_hi, c_lo, mix);
+        }
     }
 
     /* Precompute tilted undulating water surface meniscus y per column x */
@@ -745,7 +787,7 @@ static void aq_update_reef_palette(uint32_t now_ms, uint8_t hour, int tilt_x)
         const int wave1 = (aq_sin((x * 2) + wph1) * 4) >> 14;
         const int wave2 = (aq_sin((x * 3) - wph2) * 2) >> 14;
         const int my = aq_clamp(base_y + tilt_off + wave1 + wave2, 34, 128);
-        s_aq.men_y[x] = (int16_t)my;
+        s_aq.men_y[x] = (uint8_t)my;
         if (my < mmin) { mmin = my; }
         if (my > mmax) { mmax = my; }
     }
@@ -828,21 +870,23 @@ static void aq_update_lilies(uint32_t now_ms)
  * BUBBLES, PELLETS, RIPPLES & FISH PHYSICS
  * ========================================================================== */
 
-static void aq_spawn_bubble(int x, int y, bool burst, uint8_t rad)
+static void aq_spawn_bubble(int x, int y, uint8_t rad)
 {
-    int slot = -1;
-    for (int i = 0; i < JR_AQ_MAX_BUBBLES; ++i) {
+    /* Keep the ambient stream alive even after repeated feeding and shakes.
+     * Recycle the highest burst bubble when all the slots are occupied. */
+    int slot = AQ_AMBIENT_BUBBLES;
+    for (int i = AQ_AMBIENT_BUBBLES; i < JR_AQ_MAX_BUBBLES; ++i) {
         if (!s_aq.bubbles[i].active) {
             slot = i;
             break;
         }
-    }
-    if (slot < 0) {
-        slot = (int)(aq_rand() % (uint32_t)JR_AQ_MAX_BUBBLES);
+        if (s_aq.bubbles[i].py < s_aq.bubbles[slot].py) {
+            slot = i;
+        }
     }
     aq_bubble_t *b = &s_aq.bubbles[slot];
     b->active = true;
-    b->burst = burst;
+    b->burst = true;
     b->x_q8 = x << 8;
     b->y_q8 = y << 8;
     b->rad = rad;
@@ -855,7 +899,7 @@ static void aq_spawn_bubble(int x, int y, bool burst, uint8_t rad)
 
 static void aq_init_ambient_bubbles(void)
 {
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < AQ_AMBIENT_BUBBLES; ++i) {
         const uint32_t h = aq_hash32((uint32_t)i * 3571u + 17u);
         const int x = 76 + (int)(h % 314u);
         const int y = 100 + (int)((h >> 9) % 290u);
@@ -944,8 +988,9 @@ static void aq_emit_wake(int cx, int cy, uint32_t now_ms)
 
 JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y)
 {
-    int tx = (int)x;
-    int ty = (int)y;
+    if (!s_aq_ctx) return;
+    int tx = aq_min(x, JR_AQ_W - 1);
+    int ty = aq_min(y, JR_AQ_H - 1);
     const int dx = tx - JR_AQ_CX;
     const int dy = ty - JR_AQ_CY;
     const uint32_t d2 = (uint32_t)(dx * dx + dy * dy);
@@ -964,8 +1009,8 @@ JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y)
     }
 
     /* Spawn 3 golden sinking food pellets with small natural scatter */
-    static const int8_t k_off_x[3] = { 0, -10, 11 };
-    static const int8_t k_off_y[3] = { 0, -5, 4 };
+    static const int8_t k_off_x[3] = { 0, -20, 21 };
+    static const int8_t k_off_y[3] = { 0, -10, 8 };
     for (int k = 0; k < 3; ++k) {
         int slot = -1;
         uint32_t oldest = 0u;
@@ -976,13 +1021,18 @@ JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y)
                 break;
             }
             const uint32_t age = s_aq.now_ms - s_aq.pellets[i].born_ms;
-            if (age >= oldest) {
+            if (!s_aq.pellets[i].fresh && age >= oldest) {
                 oldest = age;
                 oldest_idx = i;
             }
         }
         if (slot < 0) {
             slot = oldest_idx;
+            for (int i = 0; i < s_aq.fish_count; ++i) {
+                if (s_aq.fish[i].target == slot + 1) {
+                    s_aq.fish[i].target = 0;
+                }
+            }
         }
         aq_pellet_t *p = &s_aq.pellets[slot];
         p->active = true;
@@ -990,7 +1040,9 @@ JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y)
         p->y_q8 = aq_clamp(ty + k_off_y[k], 70, 365) << 8;
         p->vy_q8 = 128 + k * 22;
         p->phase = (uint16_t)((k * 85 + (int)(aq_rand() & 63u)) & 255);
-        p->born_ms = s_aq.initialized ? s_aq.now_ms : 0u;
+        /* Input is drained just before step, possibly after a long pause. */
+        p->born_ms = s_aq.now_ms;
+        p->fresh = true;
         p->px = (int16_t)(p->x_q8 >> 8);
         p->py = (int16_t)(p->y_q8 >> 8);
     }
@@ -1005,7 +1057,7 @@ JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y)
             break;
         }
         const uint32_t age = s_aq.now_ms - s_aq.ripples[i].born_ms;
-        if (age >= rold) {
+        if (!s_aq.ripples[i].fresh && age >= rold) {
             rold = age;
             rold_idx = i;
         }
@@ -1017,7 +1069,8 @@ JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y)
     rp->active = true;
     rp->cx = (int16_t)tx;
     rp->cy = (int16_t)ty;
-    rp->born_ms = s_aq.initialized ? s_aq.now_ms : 0u;
+    rp->born_ms = s_aq.now_ms;
+    rp->fresh = true;
     rp->r_px = 6;
     rp->alpha = 215u;
     rp->col = (s_aq.biome == AQ_BIOME_KOI) ? aq_rgb565(178, 252, 232) : 0x7FFFu;
@@ -1025,17 +1078,18 @@ JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y)
 
 JR_AQ_API void jr_aquarium_shake(void)
 {
+    if (!s_aq_ctx) return;
     if (s_aq.rng == 0u) {
         s_aq.rng = 0x5EED1234u;
     }
-    s_aq.shake_until_ms = s_aq.initialized ? (s_aq.now_ms + AQ_SHAKE_MS) : AQ_SHAKE_MS;
+    s_aq.shake_pending = true;
 
     /* +14 playful rising burst air bubbles across the reef floor */
     for (int i = 0; i < 14; ++i) {
         const int bx = 86 + (int)(aq_rand() % 294u);
         const int by = 320 + (int)(aq_rand() % 78u);
         const uint8_t rad = (uint8_t)(2u + (aq_rand() % 4u));
-        aq_spawn_bubble(bx, by, true, rad);
+        aq_spawn_bubble(bx, by, rad);
     }
 
     /* Tangential playful swirl impulse for all active fish */
@@ -1056,7 +1110,7 @@ JR_AQ_API void jr_aquarium_shake(void)
 
 JR_AQ_API const char *jr_aquarium_biome_toast(uint32_t now_ms, uint8_t *out_alpha)
 {
-    if (!s_aq.toast_active) {
+    if (!s_aq_ctx || !s_aq.toast_active) {
         if (out_alpha != NULL) {
             *out_alpha = 0u;
         }
@@ -1087,9 +1141,50 @@ JR_AQ_API const char *jr_aquarium_biome_toast(uint32_t now_ms, uint8_t *out_alph
     }
 }
 
+/* A pellet gets one visitor. Keep pairs stable as the fish cross paths.
+ * At most 12 * 8 distance checks, only for newly available targets. */
+static void aq_choose_chasers(uint32_t elapsed_ms)
+{
+    uint32_t claimed = 0u;
+    for (int i = 0; i < s_aq.fish_count; ++i) {
+        aq_fish_sim_t *f = &s_aq.fish[i];
+        f->savor_ms = elapsed_ms >= f->savor_ms ? 0u : (uint16_t)(f->savor_ms - elapsed_ms);
+        if (f->target != 0u && s_aq.pellets[f->target - 1].active) {
+            claimed |= 1u << (f->target - 1);
+        } else {
+            f->target = 0u;
+        }
+    }
+    for (int p = 0; p < JR_AQ_MAX_PELLETS; ++p) {
+        const aq_pellet_t *pellet = &s_aq.pellets[p];
+        if (!pellet->active || (claimed & (1u << p))) {
+            continue;
+        }
+        int nearest = -1, best_d2 = INT32_MAX;
+        for (int i = 0; i < s_aq.fish_count; ++i) {
+            const aq_fish_sim_t *f = &s_aq.fish[i];
+            if (f->target || f->savor_ms) {
+                continue;
+            }
+            const int dx = pellet->px - (f->x_q8 >> 8);
+            const int dy = pellet->py - (f->y_q8 >> 8);
+            const int d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                nearest = i;
+            }
+        }
+        if (nearest < 0) {
+            break;
+        }
+        s_aq.fish[nearest].target = (uint8_t)(p + 1);
+    }
+}
+
 JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
                                 const jr_display_aq_state_t *state)
 {
+    if (!s_aq_ctx) return;
     const uint8_t biome = (state != NULL && state->biome <= 2u) ? state->biome : 0u;
     const uint8_t coral = (state != NULL)
         ? (uint8_t)aq_clamp((int)state->coral_level, 1, 5) : 2u;
@@ -1109,9 +1204,12 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         aq_init_ambient_bubbles();
     }
 
-    uint32_t dt_ms = now_ms - s_aq.prev_ms;
-    if (dt_ms > 60u) {
-        dt_ms = 42u; /* clamp after sleep/pause to 1 frame @ 24 fps */
+    const uint32_t elapsed_ms = now_ms - s_aq.prev_ms;
+    uint32_t dt_ms = elapsed_ms;
+    if (dt_ms > 126u) {
+        dt_ms = 42u; /* resume gently after sleep/pause */
+    } else if (dt_ms > 84u) {
+        dt_ms = 84u; /* integrate at most two 24 fps beats in a slow frame */
     }
     s_aq.prev_ms = now_ms;
     s_aq.now_ms = now_ms;
@@ -1125,7 +1223,6 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
     s_aq.biome = biome;
     s_aq.coral_level = coral;
     s_aq.algae = algae;
-    s_aq.hour = hour;
     s_aq.fish_count = nfish;
     s_aq.tilt_x = (int16_t)aq_clamp(tilt_x, -256, 256);
     s_aq.tilt_y = (int16_t)aq_clamp(tilt_y, -256, 256);
@@ -1171,8 +1268,9 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         if (!p->active) {
             continue;
         }
-        if (p->born_ms == 0u) {
+        if (p->fresh) {
             p->born_ms = now_ms;
+            p->fresh = false;
         }
         if (dt_q8 > 0) {
             p->phase = (uint16_t)((p->phase + ((dt_q8 * 5) >> 8) + 1) & 255);
@@ -1180,6 +1278,18 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
             const int32_t grav_x = (s_aq.tilt_x * 48) >> 8;
             p->x_q8 += ((drift + grav_x) * dt_q8) >> 8;
             p->y_q8 += (p->vy_q8 * dt_q8) >> 8;
+            /* Let the current carry edge taps into swimming range before
+             * any leftovers sink to the seabed. */
+            if (now_ms - p->born_ms < 7000u) {
+                const int dx = (p->x_q8 >> 8) - JR_AQ_CX;
+                const int dy = (p->y_q8 >> 8) - JR_AQ_CY;
+                if (dx * dx + dy * dy > 158 * 158) {
+                    p->x_q8 -= (dx * dt_q8 * 3) >> 8;
+                    p->y_q8 -= (dy * dt_q8 * 3) >> 8;
+                } else if (biome != AQ_BIOME_KOI && dy > 102) {
+                    p->y_q8 -= ((p->vy_q8 + 128) * dt_q8) >> 8;
+                }
+            }
         }
         p->px = (int16_t)(p->x_q8 >> 8);
         p->py = (int16_t)(p->y_q8 >> 8);
@@ -1187,8 +1297,8 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         const int dy = (int)p->py - JR_AQ_CY;
         const int floor_y = (biome == AQ_BIOME_KOI)
             ? 400
-            : (int)s_aq.seabed_front[aq_clamp(p->px, 0, JR_AQ_W - 1)] - 6;
-        if (p->py >= floor_y || dx * dx + dy * dy > 195 * 195 ||
+            : JR_AQ_H - s_aq.seabed_front_h[aq_clamp(p->px, 0, JR_AQ_W - 1)] - 6;
+        if (p->py >= floor_y || dx * dx + dy * dy > 205 * 205 ||
             (now_ms - p->born_ms) > 14000u) {
             p->active = false;
         }
@@ -1200,8 +1310,9 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         if (!rp->active) {
             continue;
         }
-        if (rp->born_ms == 0u) {
+        if (rp->fresh) {
             rp->born_ms = now_ms;
+            rp->fresh = false;
         }
         const uint32_t age = now_ms - rp->born_ms;
         if (age >= AQ_RIPPLE_MS) {
@@ -1274,9 +1385,15 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
     }
 
     /* ---- Update all active fish physics & render caches ------------------ */
-    const bool shaking = (int32_t)(s_aq.shake_until_ms - now_ms) > 0;
+    if (s_aq.shake_pending) {
+        s_aq.shake_ms = AQ_SHAKE_MS;
+        s_aq.shake_pending = false;
+    } else {
+        s_aq.shake_ms = elapsed_ms >= s_aq.shake_ms ? 0u : (uint16_t)(s_aq.shake_ms - elapsed_ms);
+    }
     const int y_min_swim = (biome == AQ_BIOME_KOI) ? 72 : 82;
     const int y_max_swim = (biome == AQ_BIOME_KOI) ? 386 : 348;
+    aq_choose_chasers(elapsed_ms);
 
     /* Precompute Neon Tetra school centroid for gentle flocking */
     int32_t tetra_sx = 0, tetra_sy = 0, tetra_svx = 0, tetra_svy = 0;
@@ -1297,43 +1414,35 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
             continue;
         }
 
-        /* Find nearest food pellet within 165 px */
-        int best_pel = -1;
-        int32_t best_d2 = 165 * 165;
-        for (int p = 0; p < JR_AQ_MAX_PELLETS; ++p) {
-            if (!s_aq.pellets[p].active) {
-                continue;
-            }
-            const int32_t pdx = (s_aq.pellets[p].x_q8 - f->x_q8) >> 8;
-            const int32_t pdy = (s_aq.pellets[p].y_q8 - f->y_q8) >> 8;
-            const int32_t pd2 = pdx * pdx + pdy * pdy;
-            if (pd2 < best_d2) {
-                best_d2 = pd2;
-                best_pel = p;
-            }
-        }
-
         int32_t ax = 0, ay = 0;
         int32_t max_spd = 260;
 
-        if (best_pel >= 0) {
-            /* Eagerly steer toward the nearest golden pellet! */
-            aq_pellet_t *pl = &s_aq.pellets[best_pel];
+        if (f->target) {
+            /* Match the sinking pellet's velocity on approach so a fish can
+             * brake without overshooting, even after a long chase. */
+            aq_pellet_t *pl = &s_aq.pellets[f->target - 1];
             const int32_t pdx = (pl->x_q8 - f->x_q8) >> 8;
             const int32_t pdy = (pl->y_q8 - f->y_q8) >> 8;
-            ax += aq_clamp(pdx * 5, -90, 90);
-            ay += aq_clamp(pdy * 5, -75, 75);
-            max_spd = 520;
-            if (best_d2 < 17 * 17) {
-                /* CHOMP! Consume pellet + 3 celebratory micro-bubbles! */
+            const int reach = 5 + ((13 * s_aq_stage_scale[f->stage]) >> 8);
+            if (pdx * pdx + pdy * pdy < reach * reach && pdx * f->facing >= -5) {
                 pl->active = false;
-                const int mx = (int)(f->x_q8 >> 8) + (int)f->facing * 12;
-                const int my = (int)(f->y_q8 >> 8) - 2;
-                for (int b = 0; b < 3; ++b) {
-                    aq_spawn_bubble(mx + (b - 1) * 5, my - b * 3, true, (uint8_t)(2u + (b & 1)));
-                }
+                f->target = 0;
+                f->savor_ms = AQ_SAVOR_MS;
+                aq_spawn_bubble(pl->px - 3, pl->py, 2u);
+                aq_spawn_bubble(pl->px + 3, pl->py - 4, 3u);
+                f->vx_q8 = f->facing * 352;
+                f->vy_q8 /= 3;
+            } else {
+                ax = aq_clamp((pdx * 23 - f->vx_q8) / 4, -160, 160);
+                ay = aq_clamp((pdy * 23 + pl->vy_q8 - f->vy_q8) / 4, -132, 132);
+                max_spd = 820;
             }
-        } else {
+        }
+        if (f->savor_ms) {
+            /* Lift into a short arc and glide clear of the other diners. */
+            ay = f->savor_ms > AQ_SAVOR_MS / 2 ? -16 : 8;
+            max_spd = 384;
+        } else if (!f->target) {
             /* Species-characteristic cruising & wander target */
             if ((int32_t)(now_ms - f->wander_next_ms) >= 0) {
                 const uint32_t r = aq_rand();
@@ -1436,7 +1545,7 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
             ay -= (fy_px - (y_max_swim - 16)) * 3;
         }
 
-        if (shaking) {
+        if (s_aq.shake_ms) {
             max_spd = 620;
         }
 
@@ -1481,7 +1590,7 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
             }
 
             /* Facing flip hysteresis (never rapid jitter!) */
-            if (now_ms - f->last_flip_ms >= 450u) {
+            if (now_ms - f->last_flip_ms >= (f->target ? 150u : 450u)) {
                 if (f->facing < 0 && f->vx_q8 > 28) {
                     f->facing = 1;
                     f->last_flip_ms = now_ms;
@@ -1491,13 +1600,14 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
                 }
             }
 
-            /* Advance articulated tail wag proportional to swim speed */
+            /* Q8 frame delta * phase units/frame is already Q8. Shifting
+             * here as well as in the LUT made a bell beat take 9 minutes. */
             const int32_t spd = aq_abs(f->vx_q8) + aq_abs(f->vy_q8);
-            const uint32_t wag_step = (uint32_t)(10 + (spd >> 4)) * (uint32_t)dt_q8;
-            f->tail_q8 += wag_step >> 8;
+            const int cruise = f->species == AQ_SP_KOI ? 5 : (f->species == AQ_SP_TETRA ? 13 : 8);
+            f->tail_q8 += (uint16_t)((cruise + aq_min(17, spd >> 5)) * dt_q8);
             const uint32_t pulse_rate = (f->species == AQ_SP_JELLY) ? 5u
                                       : (f->species == AQ_SP_SEAHORSE ? 24u : 8u);
-            f->pulse_q8 += (pulse_rate * (uint32_t)dt_q8) >> 8;
+            f->pulse_q8 += (uint16_t)(pulse_rate * (uint32_t)dt_q8);
 
             /* Emit subtle top-down swim wakes in Zen Koi Pond */
             if (biome == AQ_BIOME_KOI && spd > 90 &&
@@ -1513,10 +1623,12 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         f->fy = (int16_t)(f->y_q8 >> 8);
         f->scale_q8 = s_aq_stage_scale[f->stage];
         f->inv_scale_q8 = (uint16_t)((65536u + (uint32_t)f->scale_q8 / 2u) / (uint32_t)f->scale_q8);
-        f->wag_q8 = (int16_t)((aq_sin((int32_t)((f->tail_q8 >> 8) & 255u)) * 256) >> 14);
+        /* Bound the tip bend to the silhouette even at full feeding speed. */
+        const int bend = 40 + aq_min(26, (aq_abs(f->vx_q8) + aq_abs(f->vy_q8)) >> 4);
+        f->wag_q8 = (int16_t)((aq_sin(f->tail_q8 >> 8) * bend) >> 14);
         f->pulse_q8_val = (int16_t)((aq_sin((int32_t)((f->pulse_q8 >> 8) & 255u)) * 128) >> 14);
         f->pitch_q8 = (f->species == AQ_SP_JELLY || f->species == AQ_SP_SEAHORSE)
-            ? 0 : (int16_t)aq_clamp((f->vy_q8 * 180) / 300, -140, 140);
+            ? 0 : (int16_t)aq_clamp((f->vy_q8 * 180) / 300, -104, 104);
         f->elder_glow = (f->stage == 3u)
             ? (uint8_t)(120 + ((aq_sin((int32_t)((now_ms / 18u + (uint32_t)i * 41u) & 255u)) * 70) >> 14))
             : 0u;
@@ -1524,13 +1636,13 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         /* Tight bounding box in panel pixels (species-specific half extents) */
         int rx = 30, ry = 18;
         switch (f->species) {
-        case AQ_SP_KOI:      rx = 38; ry = 20; break;
+        case AQ_SP_KOI:      rx = 38; ry = 23; break;
         case AQ_SP_MANTA:    rx = 38; ry = 26; break;
         case AQ_SP_JELLY:    rx = 24; ry = 32; break;
         case AQ_SP_SEAHORSE: rx = 20; ry = 26; break;
-        case AQ_SP_TETRA:    rx = 28; ry = 12; break;
+        case AQ_SP_TETRA:    rx = 28; ry = 14; break;
         case AQ_SP_MANDARIN: rx = 30; ry = 20; break;
-        case AQ_SP_TANG:     rx = 32; ry = 18; break;
+        case AQ_SP_TANG:     rx = 32; ry = 20; break;
         default:             rx = 30; ry = 18; break;
         }
         if (f->stage == 3u) {
@@ -1543,6 +1655,18 @@ JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
         f->bx1 = (int16_t)aq_min(f->fx + sx, JR_AQ_W - 1);
         f->by0 = (int16_t)aq_max(f->fy - sy, 0);
         f->by1 = (int16_t)aq_min(f->fy + sy, JR_AQ_H - 1);
+        f->heart_alpha = 0u;
+        if (f->savor_ms) {
+            const int age = AQ_SAVOR_MS - f->savor_ms;
+            const int rise = (age * (2 * (int)AQ_SAVOR_MS - age)) >> 16;
+            /* Keep the entire arc clear of the clock pill at y=68..92.
+             * Choose a side at the bite and keep it while the fish glides. */
+            const bool below = age == 0 ? (f->fy < 142 && aq_abs(f->fx - JR_AQ_CX) < 85)
+                                        : f->heart_y > f->fy;
+            const int gap = sy * 2 / 3 + 9;
+            f->heart_y = (int16_t)(f->fy + (below ? gap + 18 : -gap) - rise);
+            f->heart_alpha = (uint8_t)aq_min(255, aq_min(96 + age * 2, f->savor_ms));
+        }
     }
 }
 
@@ -1573,16 +1697,17 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
         } else {
             const int dy = y - 418;
             const int dy2 = dy * dy;
-            for (int x = lo; x <= hi; ++x) {
+            /* The radial seabed glow is symmetric about the bowl axis. */
+            for (int x = lo; x <= JR_AQ_CX; ++x) {
                 const int dx = x - JR_AQ_CX;
                 const int d2 = (dx * dx) / 2 + dy2;
-                if (d2 >= 18000) {
-                    row[x] = 0u;
-                } else {
+                uint16_t c = 0u;
+                if (d2 < 18000) {
                     const int k = (18000 - d2) / 280; /* 0..64 */
-                    const uint16_t c = aq_rgb565(k / 3, k / 9, (k * 3) / 4);
-                    row[x] = swap ? aq_bswap(c) : c;
+                    c = aq_rgb565(k / 3, k / 9, (k * 3) / 4);
                 }
+                row[x] = swap ? aq_bswap(c) : c;
+                row[2 * JR_AQ_CX - x] = row[x];
             }
         }
         return;
@@ -1595,8 +1720,8 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
         int dx = lo - JR_AQ_CX;
         int32_t r2 = dx * dx + dy2;
         const int ybit = (y & 1) << 1;
-        for (int x = lo; x <= hi; ++x) {
-            /* 2x2 Bayer dither breaks RGB565 quantization rings cleanly */
+        for (int x = lo; x <= JR_AQ_CX; ++x) {
+            /* Mirrored columns share radius and Bayer dither parity. */
             const int dith = ((x & 1) ^ ybit) * 140 - 210;
             int32_t r2d = r2 + dith;
             if (r2d < 0) { r2d = 0; }
@@ -1604,6 +1729,7 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
             if (idx > 95) { idx = 95; }
             const uint16_t c = s_aq.koi_rad_lut[idx];
             row[x] = swap ? aq_bswap(c) : c;
+            row[2 * JR_AQ_CX - x] = row[x];
             r2 += 2 * dx + 1;
             dx++;
         }
@@ -1637,7 +1763,8 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
     }
 
     /* BIOME 0: TROPICAL REEF (circadian air dome + tilted meniscus + ocean gradient) */
-    const uint16_t raw_air   = swap ? aq_bswap(s_aq.row_air[y])   : s_aq.row_air[y];
+    const uint16_t air = s_aq.row_air[aq_min(y, AQ_AIR_END_Y)];
+    const uint16_t raw_air = swap ? aq_bswap(air) : air;
     const uint16_t raw_water = swap ? aq_bswap(s_aq.row_water[y]) : s_aq.row_water[y];
 
     if (y < s_aq.men_y_min - 1) {
@@ -1707,12 +1834,30 @@ static void aq_render_bg_row(uint16_t *row, int y, int lo, int hi, bool swap)
             if (peak <= 1) {
                 continue;
             }
+            /* Rounded-up Q16 slope preserves floor(distance * peak / hw)
+             * for hw <= 54. One divide per shaft, instead of per pixel. */
+            const int gain_q16 = ((peak << 16) + hw - 1) / hw;
+            if (y > s_aq.men_y_max + 5 && x0 == bx - hw && x1 == bx + hw) {
+                /* Beneath the surface, both halves see the same dither
+                 * unless an earlier shaft has already brightened one. */
+                for (int d = 0; d < hw; ++d) {
+                    const unsigned a = (unsigned)(((hw - d) * gain_q16) >> 16);
+                    if (!a) {
+                        break;
+                    }
+                    const uint16_t left = row[bx - d], right = row[bx + d];
+                    const uint16_t lit = aq_add565(left, bm->col, a, swap);
+                    row[bx - d] = lit;
+                    row[bx + d] = left == right ? lit : aq_add565(right, bm->col, a, swap);
+                }
+                continue;
+            }
             for (int x = x0; x <= x1; ++x) {
                 if (y <= (int)s_aq.men_y[x] + 1) {
                     continue;
                 }
                 const int dist = aq_abs(x - bx);
-                const unsigned a = (unsigned)(((hw - dist) * peak) / hw);
+                const unsigned a = (unsigned)(((hw - dist) * gain_q16) >> 16);
                 if (a > 0u) {
                     row[x] = aq_add565(row[x], bm->col, a, swap);
                 }
@@ -1733,15 +1878,16 @@ static void aq_render_seabed_and_corals_row(uint16_t *row, int y, int lo, int hi
         const uint16_t f_raw = swap ? aq_bswap(s_aq.seabed_front_col) : s_aq.seabed_front_col;
         const uint16_t r_raw = swap ? aq_bswap(s_aq.seabed_rim_col)   : s_aq.seabed_rim_col;
         for (int x = lo; x <= hi; ++x) {
-            const int yf = (int)s_aq.seabed_front[x];
+            const int yf = JR_AQ_H - s_aq.seabed_front_h[x];
+            const int yb = JR_AQ_H - s_aq.seabed_back_h[x];
             if (y >= yf) {
                 if (y <= yf + 1) {
                     row[x] = aq_blend565(f_raw, s_aq.seabed_rim_col, (y == yf) ? 165u : 75u, swap);
                 } else {
                     row[x] = f_raw;
                 }
-            } else if (y >= (int)s_aq.seabed_back[x]) {
-                row[x] = (y == (int)s_aq.seabed_back[x])
+            } else if (y >= yb) {
+                row[x] = (y == yb)
                     ? aq_blend565(b_raw, s_aq.seabed_rim_col, 65u, swap) : b_raw;
             }
         }
@@ -1961,7 +2107,7 @@ static void aq_render_fish_row(uint16_t *row, int y, int lo, int hi,
 
     for (int x = x0; x <= x1; ++x) {
         const int dx_raw = (x - fx) * facing;
-        const int dy_p = dy_raw + ((dx_raw * pitch) >> 10);
+        const int dy_p = dy_raw - ((dx_raw * pitch) >> 10);
 
         /* Canonical Q4 fish coordinates (16 units = 1 canonical adult pixel) */
         const int lx = (dx_raw * inv_s) >> 4;
@@ -2097,7 +2243,7 @@ static void aq_render_fish_row(uint16_t *row, int y, int lo, int hi,
             }
         } else if (sp == AQ_SP_TETRA) {
             /* Neon Tetra: sleek minnow with blazing electric cyan stripe + fiery crimson rear belly */
-            const int bend = (lx < 0) ? ((((-lx) * (-lx)) >> 8) * wag) >> 8 : 0;
+            const int bend = (lx < 0) ? ((((-lx) * (-lx)) >> 9) * wag) >> 8 : 0;
             const int by = ly + bend;
             const int bdist = (lx * lx) / 260 + (by * by) / 36;
 
@@ -2318,7 +2464,7 @@ static void aq_render_fish_row(uint16_t *row, int y, int lo, int hi,
             }
         } else if (sp == AQ_SP_MANTA) {
             /* Graceful Manta Ray: sweeping undulating diamond wings + electric cyan trim + whip tail! */
-            const int flap = (aq_sin((int32_t)((f->pulse_q8 >> 8) & 255u)) * 36) >> 14;
+            const int flap = (pulse * 36) >> 7;
             const int ady = aq_abs(ly);
             const int wing_x_shift = (ady * flap) >> 8;
             const int mx = lx + wing_x_shift;
@@ -2337,9 +2483,11 @@ static void aq_render_fish_row(uint16_t *row, int y, int lo, int hi,
                 }
             }
             /* Slender whip tail: lx in [-550..-225] */
-            const int tail_y = ((aq_sin((int32_t)(((f->tail_q8 >> 8) + (uint32_t)(-lx >> 4)) & 255u)) *
-                                 aq_max(0, -lx - 220)) >> 15);
-            const bool in_whip = (lx <= -225 && lx >= -550 && aq_abs(ly - tail_y) <= 13);
+            bool in_whip = false;
+            if (lx <= -225 && lx >= -550) {
+                const int tail_y = (aq_sin((f->tail_q8 >> 8) + (-lx >> 4)) * (-lx - 220)) >> 15;
+                in_whip = aq_abs(ly - tail_y) <= 13;
+            }
             /* Twin cephalic head lobes at nose */
             const bool in_horn = (mx >= 210 && mx <= 286 && ady >= 24 && ady <= 62);
 
@@ -2631,6 +2779,34 @@ static void aq_render_pellets_bubbles_ripples_row(uint16_t *row, int y, int lo, 
     }
 }
 
+/* A short, warm flash above the fish that actually got the pellet. */
+static void aq_render_hearts_row(uint16_t *row, int y, int lo, int hi, bool swap)
+{
+    static const uint8_t half_width[] = { 5, 6, 7, 7, 7, 7, 6, 5, 4, 3, 2, 1, 0 };
+    for (int i = 0; i < s_aq.fish_count; ++i) {
+        const aq_fish_sim_t *f = &s_aq.fish[i];
+        const int dy = y - f->heart_y;
+        if (!f->heart_alpha || aq_abs(dy) > 10) {
+            continue;
+        }
+        const int width = aq_abs(dy) <= 6 ? half_width[dy + 6] : -1;
+        const uint16_t pink = aq_lerp565(0xFD38u, 0xF829u, aq_clamp((dy + 6) * 21, 0, 255));
+        const int x1 = aq_min(hi, f->fx + 10);
+        for (int x = aq_max(lo, f->fx - 10); x <= x1; ++x) {
+            const int dx = x - f->fx;
+            if (aq_abs(dx) <= width && aq_abs(dx) >= -dy - 3) {
+                const bool glint = (dx == -4 || dx == -3) && (dy == -4 || dy == -3);
+                row[x] = aq_blend565(row[x], glint ? 0xFF9Eu : pink, f->heart_alpha, swap);
+            } else {
+                const int halo = 100 - dx * dx - dy * dy;
+                if (halo > 0) {
+                    row[x] = aq_add565(row[x], 0xF90Du, (halo * f->heart_alpha) >> 8, swap);
+                }
+            }
+        }
+    }
+}
+
 static void aq_render_algae_and_rim_row(uint16_t *row, int y, int lo, int hi, bool swap)
 {
     const int dy = y - JR_AQ_CY;
@@ -2695,7 +2871,7 @@ static void aq_render_algae_and_rim_row(uint16_t *row, int y, int lo, int hi, bo
 
 JR_AQ_API void jr_aquarium_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes)
 {
-    if (dst == NULL || nrows <= 0) {
+    if (!s_aq_ctx || dst == NULL || nrows <= 0) {
         return;
     }
     if (!s_aq.initialized) {
@@ -2737,6 +2913,7 @@ JR_AQ_API void jr_aquarium_rows(uint16_t *dst, int y0, int nrows, bool swap_byte
 
         /* 6. Golden food pellets, rising air bubbles & expanding tap ripples */
         aq_render_pellets_bubbles_ripples_row(row, y, lo, hi, swap_bytes);
+        aq_render_hearts_row(row, y, lo, hi, swap_bytes);
 
         /* 7. Rim algae haze (algae > 15) & subtle recessed glass porthole rim */
         aq_render_algae_and_rim_row(row, y, lo, hi, swap_bytes);

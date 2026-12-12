@@ -6,6 +6,15 @@ are preserved in [`docs/ARCHIVE/CHANGELOG-v4.md`](docs/ARCHIVE/CHANGELOG-v4.md).
 
 ## Unreleased
 
+### Iris joins Codex Studio
+
+- Choose **Iris** for a violet visor and two ice-blue lenses that move and
+  blink independently. Each of the 16 moods has its own animation and sound,
+  bringing the collection to 112 reactions across seven styles.
+- Try `python3 scripts/jarvisctl.py codex demo --style iris --preview` offline.
+  Both `demo` and `express` accept `--style iris`. Existing Cyber titles stay
+  unprefixed.
+
 ### The glass at rest (2026-09-02)
 
 - The face tells three more states apart: **resting** (WHISPER/DREAM, a slit

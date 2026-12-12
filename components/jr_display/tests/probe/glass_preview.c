@@ -14,9 +14,9 @@
  * 466x466 RGB888.
  *
  * What the host cannot do, and this stands in for:
- *   - the home face is a decoded EAF animation on the device; here it is the
- *     frames of firmware/mascot/reactive/preview/rwave_idle.png (a contact
- *     sheet), cut by scripts/glass-preview.py into bg=DIR/face.rgb565;
+ *   - the home face is a decoded EAF animation on the device; here the
+ *     frames come from firmware/mascot/reactive/preview/rwave_*.png contact
+ *     sheets cut by scripts/glass-preview.py into bg=DIR/face*.rgb565;
  *   - the six baked dials are decoded EAFs; here they are the
  *     dial_*_preview.png files, as bg=DIR/dial_NAME.rgb565;
  *   - input is not routed through main.c (it does not link on the host). The
@@ -44,8 +44,15 @@
  *   set usb on|off        the charger (the rest face needs it for a nightstand)
  *   set rest nightstand|glance|dream|off   the rest face (main.c's companion_update), composed as panel_flush does
  *   set time HH MM | set night on|off   the clock shown, and the night flag of the rest face
- *   set face idle|listening|thinking|speaking|error   a voice session's face (the presenter's present port)
+ *   set face idle|listening|thinking|speaking|muted|error   present a face and clear the voice signal
+ *   set holo on|off       enable Voice wave on Home
+ *   set apps 0|1|2|off    open a launcher page or close the menu
+ *   set space weather     navigate to the Weather screen
+ *   set voice PEAK        synthetic syllables, 0..255 amplitude + 16 spectrum bands (0 stops)
+ *   set ota idle|preflight|blocked|receiving PCT|verifying|rebooting|probation|valid|failed [PCT]|rollback
  *   set condition TEXT    the weather's condition word ("MAINLY CLEAR")
+ *   set card progress [0..100]|success|error|notice|consent [0..100]|choice|off
+ *   set expression NAME [CAPTION]   present a companion gesture, or off to dismiss
  */
 #include <stdint.h>
 #include "jr_display.c"
@@ -103,6 +110,52 @@ static uint16_t *pv_load(const char *dir, const char *name, long *bytes)
 }
 
 static const char *s_pv_bg;
+
+/* The host gfx stubs only remember the source and segment. Bind the contact
+ * sheet pixels as the clip so apply_face controls the same amplitude buckets,
+ * decay hold and segment length that the hardware presenter would use. */
+static const uint16_t *pv_face_frame(jr_display_ctx_t *ctx, jr_face_t face, int64_t us)
+{
+    static const char *const files[JR_FACE_COUNT] = {
+        [JR_FACE_LISTENING] = "face_listen.rgb565", [JR_FACE_THINKING] = "face_think.rgb565",
+        [JR_FACE_SPEAKING] = "face_speak.rgb565", [JR_FACE_MUTED] = "face_muted.rgb565",
+    };
+    static bool tried[JR_FACE_COUNT];
+    static int64_t segment_us;
+    const size_t frame_px = 466u * 466u;
+    jr_display_clip_t *clip = &ctx->clips[face];
+    if (s_pv_bg && files[face] && !tried[face]) {
+        tried[face] = true;
+        long bytes = 0;
+        uint16_t *pixels = pv_load(s_pv_bg, files[face], &bytes);
+        const size_t stride = frame_px * sizeof *pixels;
+        if (pixels && bytes >= (long)(2 * stride) && bytes % stride == 0) {
+            clip->data = (uint8_t *)pixels;
+            clip->size = (size_t)bytes;
+            clip->total_frames = (uint32_t)(bytes / stride);
+            clip->last_frame = clip->total_frames - 1u;
+            printf("NOTE voice: %s, %u preview frames\n", files[face], clip->total_frames);
+        } else {
+            free(pixels);
+            fprintf(stderr, "preview: missing or incomplete %s, using idle art\n", files[face]);
+        }
+    }
+    if (!clip->data) {
+        ctx->active = NULL;
+        ctx->shown_face = face;
+        if (!s_pv_face) return s_pv_black;
+        return s_pv_face + (size_t)(((us / 1000) * 24 / 1000) % s_pv_nface) * frame_px;
+    }
+    const unsigned before = s_stub_segments;
+    if (apply_face(ctx, face, face, (uint8_t)diag_load(&ctx->requested_amplitude), NULL) != ESP_OK) {
+        fprintf(stderr, "preview: failed to present %s\n", files[face]);
+        exit(2);
+    }
+    if (s_stub_segments != before) segment_us = us;
+    const size_t frame = (size_t)((us - segment_us) * s_stub_segment_fps / 1000000) %
+                         (s_stub_segment_end + 1u);
+    return (const uint16_t *)clip->data + frame * frame_px;
+}
 
 static uint16_t *pv_dial(jr_face_t f)
 {
@@ -173,8 +226,52 @@ static int64_t s_frame;     /* frames played since the first scene, recorded or 
 static FILE *s_outf;
 static long s_recorded;
 
+/* Synthetic input only. The real compositor owns all motion, including how
+ * it handles a silent pre-roll, phrase breaks and the tail of the last word. */
+static uint8_t s_pv_peak;
+static int64_t s_pv_voice_ms;
+
+static void pv_silence(jr_face_t face)
+{
+    s_pv_peak = 0;
+    jr_display_spectrum_set(NULL);
+    display_present_cb(NULL, face, 0);
+}
+
+static void pv_voice_tick(jr_face_t face, int64_t ms)
+{
+    /* Each beat has its own stress and gap. The low, middle and bright
+     * spectra alternate like vowels and fricatives, never using a live mic. */
+    static const struct { int duration, voiced, stress, tone; } beats[] = {
+        {220,180,180,0}, {180,145,135,2}, {355,285,255,1}, {415,175,150,0},
+        {175,135,158,1}, {245,220,232,0}, {165,130,110,2}, {305,270,206,1},
+        {515,245,142,0},
+    };
+    static const uint8_t shapes[][16] = {
+        {50,137,231,255,197,119,73,106,146,97,56,37,27,17,12,6},
+        {25,63,165,239,171,96,80,125,193,242,186,114,67,42,21,12},
+        {10,22,48,57,78,65,52,81,110,125,184,225,255,212,137,85},
+    };
+    if (!s_pv_peak) return;
+    if (s_pv_voice_ms < 0) s_pv_voice_ms = ms;
+    int cycle = 0;
+    for (size_t i = 0; i < sizeof beats / sizeof beats[0]; i++) cycle += beats[i].duration;
+    int t = (int)((ms - s_pv_voice_ms) % cycle);
+    size_t b = 0;
+    while (t >= beats[b].duration) t -= beats[b++].duration;
+    const int width = beats[b].voiced;
+    /* A short attack, followed by a longer decay and a genuine zero. */
+    const int env = t >= width ? 0 : t < 40 ? t * 255 / 40 : (width - t) * 255 / (width - 40);
+    const uint8_t amp = (uint8_t)(s_pv_peak * beats[b].stress * env / (255 * 255));
+    uint8_t bands[16];
+    for (int i = 0; i < 16; i++) bands[i] = (uint8_t)(amp * shapes[beats[b].tone][i] / 255);
+    jr_display_spectrum_set(bands);
+    display_present_cb(NULL, face, amp);
+}
+
 static void pv_env(void)
 {
+    if (s_mute && s_pv_peak) pv_silence((jr_face_t)diag_load(&s_display.requested_face));
     jr_display_set_hud_env((uint8_t)s_batt, s_chg, s_mute, 0.0f, 0.0f);
     if (s_batt == 255) jr_display_power_set(255U, 0U, s_usb, false);
     else jr_display_power_set((uint8_t)s_batt, s_batt < 20 ? 3500U : 4020U, s_usb, s_chg);
@@ -298,16 +395,24 @@ static void pv_frame(int64_t t_us, bool record, uint16_t *fb)
     /* the presenter binds the dial the compositor asked for on its last frame
      * (watch_publish, via watch_dial_face): one frame of latency, no more */
     const jr_face_t dial = watch_dial_face();
+    /* No presenter task on the host. Complete the mailbox handoff before
+     * the frame latch so the HUD sees the face main.c requested. */
+    const jr_face_t requested = (jr_face_t)diag_load(&ctx->requested_face);
+    pv_voice_tick(requested, ms);
+    jr_display_rest_voice_busy_set(requested == JR_FACE_LISTENING && s_pv_peak != 0);
+    diag_store(&ctx->applied_face, dial == JR_FACE_COUNT ? requested : dial);
     uint16_t *dbuf = dial != JR_FACE_COUNT ? pv_dial(dial) : NULL;
+    const uint16_t *face;
     if (dbuf) {
         s_dial_frame = dbuf;
         s_dial_frame_face = dial;
         s_dial_blit = true;
+        face = pv_face_frame(ctx, JR_FACE_IDLE, t_us);
         ctx->shown_face = dial;
         s_pv_note_dial = true;
     } else {
         s_dial_blit = false;
-        ctx->shown_face = JR_FACE_IDLE;
+        face = pv_face_frame(ctx, requested, t_us);
     }
     s_parked = !s_dial_blit && __atomic_load_n(&s_park_want, __ATOMIC_ACQUIRE) != 0;
 
@@ -318,9 +423,7 @@ static void pv_frame(int64_t t_us, bool record, uint16_t *fb)
     }
     overlay_fade_tick();
 
-    const uint16_t *face = s_parked || !s_pv_face
-        ? s_pv_black
-        : s_pv_face + (size_t)(((ms * 24) / 1000) % s_pv_nface) * 466u * 466u;
+    if (s_parked) face = s_pv_black;
     if (!s_pv_face) s_pv_note_face = true;
     s_watch_still = watch_rest_day(ctx);       /* panel_flush latches it once a frame */
     for (int y = 0; y < 466; y += 12) {
@@ -331,7 +434,8 @@ static void pv_frame(int64_t t_us, bool record, uint16_t *fb)
             light_n++;
         }
         memcpy(p, face + (size_t)y * 466, (size_t)(y2 - y) * 466u * sizeof(uint16_t));
-        /* panel_flush: a rest face replaces the strip, anything else composes the layers */
+        /* panel_flush: exclusive foregrounds take precedence over rest and Home. */
+        if (apply_foreground_screen(ctx, y, y2, p)) continue;
         const jr_display_rest_mode_t rest = rest_eligible(ctx);
         if (rest == JR_DISPLAY_REST_DREAM) {
             apply_dream_overlay(ctx, y, y2, p);
@@ -341,7 +445,6 @@ static void pv_frame(int64_t t_us, bool record, uint16_t *fb)
             apply_dial(ctx, 0, y, 466, y2, p);
             apply_hud_overlay(ctx, 0, y, 466, y2, p);
             apply_shell_overlay(ctx, 0, y, 466, y2, p);
-            apply_surface_overlay(ctx, 0, y, 466, y2, p);
         }
     }
     if (s_pv_dip) {
@@ -377,6 +480,17 @@ static void pv_frame(int64_t t_us, bool record, uint16_t *fb)
 
 static int64_t pv_t_of(int64_t frame) { return frame * 1000000LL / s_pv_fps; }
 
+/* Stable sample stock, routed through the actual snapshot and touch APIs. */
+static void pv_reef(int biome)
+{
+    const jr_display_aq_state_t tank = {
+        .active = true, .biome = (uint8_t)biome, .hour = 14, .coral_level = 5,
+        .fish_count = 6, .fish = {{0, 2, 35, 18}, {1, 2, 45, 102}, {2, 2, 39, 72},
+                                  {3, 3, 71, 32}, {5, 3, 12, 13}, {6, 2, 54, 92}},
+    };
+    jr_display_aquarium_set(&tank);
+}
+
 static void pv_scene(const char *name)
 {
     const fc_scene_t *sc = NULL;
@@ -389,6 +503,7 @@ static void pv_scene(const char *name)
     s_batt = sc->batt;
     s_chg = sc->charging;
     s_mute = sc->muted;
+    pv_silence(JR_FACE_IDLE);
     s_pv_rest = JR_DISPLAY_REST_NONE;
     s_pv_peek = false;
     s_usb = true;
@@ -403,6 +518,108 @@ static void pv_scene(const char *name)
     }
     s_pv_light = 256;
     for (int i = 0; i < PV_PRE_FRAMES; i++) pv_frame(pv_t_of(s_frame), false, s_pv_fb);
+}
+
+/* A staged update from slot 0 to slot 1. Only publish display facts. Leave
+ * the underlying surface, caption and voice state intact to test occlusion. */
+static bool pv_ota(const char *args)
+{
+    static const struct {
+        const char *name;
+        jr_display_ota_state_t state;
+        uint8_t percent, active;
+    } stages[] = {
+        {"idle",       JR_DISPLAY_OTA_IDLE,          0, 0},
+        {"preflight",  JR_DISPLAY_OTA_PREFLIGHT,     0, 0},
+        {"blocked",    JR_DISPLAY_OTA_BLOCKED,       0, 0},
+        {"receiving",  JR_DISPLAY_OTA_RECEIVING,     0, 0},
+        {"verifying",  JR_DISPLAY_OTA_VERIFYING,   100, 0},
+        {"rebooting",  JR_DISPLAY_OTA_REBOOTING,   100, 0},
+        {"probation",  JR_DISPLAY_OTA_PROBATION,     0, 1},
+        {"valid",      JR_DISPLAY_OTA_VALID,       100, 1},
+        {"failed",     JR_DISPLAY_OTA_FAILED,        0, 0},
+        {"rollback",   JR_DISPLAY_OTA_ROLLED_BACK, 100, 0},
+    };
+    char name[16];
+    int pos = 0;
+    if (sscanf(args, "%15s %n", name, &pos) != 1) return false;
+    const char *value = args + pos;
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+        if (strcmp(name, stages[i].name)) continue;
+        const jr_display_ota_state_t state = stages[i].state;
+        const uint8_t active = stages[i].active;
+        uint8_t percent = stages[i].percent;
+        if (*value) {
+            if (state != JR_DISPLAY_OTA_RECEIVING && state != JR_DISPLAY_OTA_FAILED) return false;
+            if (strspn(value, "0123456789") != strlen(value)) return false;
+            const long pct = strtol(value, NULL, 10);
+            if (pct > 100) return false;
+            percent = (uint8_t)pct;
+        } else if (state == JR_DISPLAY_OTA_RECEIVING) {
+            return false;
+        }
+        jr_display_ota_set(state, percent, active, 1u - active, state != JR_DISPLAY_OTA_BLOCKED);
+        printf("NOTE ota %s %u%% slot %u frame %ld\n", name, percent, active, s_recorded);
+        return true;
+    }
+    return false;
+}
+
+static bool pv_expression(const char *args)
+{
+    if (!strcmp(args, "off")) {
+        jr_display_surface_dismiss();
+        return true;
+    }
+    jr_display_surface_t surface = { .kind = JR_DISPLAY_SURFACE_EXPRESSION };
+    const size_t n = strcspn(args, " \t");
+    const char *caption = args + n;
+    caption += strspn(caption, " \t");
+    if (!n || n >= sizeof surface.title || strlen(caption) >= JR_DISPLAY_EXPRESSION_CAP) return false;
+    memcpy(surface.title, args, n);
+    memcpy(surface.body, caption, strlen(caption) + 1);
+    return jr_display_surface_present(&surface) == ESP_OK;
+}
+
+static bool pv_card(const char *args)
+{
+    char kind[16], extra;
+    int pct = 0;
+    const int n = sscanf(args, "%15s %d %c", kind, &pct, &extra);
+    if (n < 1 || n > 2 || pct < 0 || pct > 100) return false;
+    jr_display_surface_t card;
+    if (!strcmp(kind, "progress")) {
+        card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_PROGRESS,
+            .title = "Firmware build", .body = "Compiling display drivers" };
+        if (n == 2) snprintf(card.body, sizeof card.body, "%d%% Compiling display drivers", pct);
+    } else if (!strcmp(kind, "consent")) {
+        card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_CONSENT,
+            .title = "Apply changes?", .body = "Update the display driver and restart the device",
+            .action_count = 2, .action_labels = {"Deny", "Allow"} };
+    } else if (n != 1) {
+        return false;
+    } else if (!strcmp(kind, "choice")) {
+        card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_CHOICE,
+            .title = "Pick a profile", .body = "How should the screen behave on battery?",
+            .action_count = 3, .action_labels = {"Bright", "Balanced", "Low power"} };
+    } else if (!strcmp(kind, "success")) {
+        card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_RESULT,
+            .title = "Build passed", .body = "All checks passed in 42 seconds" };
+    } else if (!strcmp(kind, "error")) {
+        card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_RESULT,
+            .title = "Failed build", .body = "Display tests timed out" };
+    } else if (!strcmp(kind, "notice")) {
+        card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_NOTICE,
+            .title = "Review ready", .body = "Open the report on your desktop" };
+    } else if (!strcmp(kind, "off")) {
+        jr_display_surface_dismiss();
+        return true;
+    } else {
+        return false;
+    }
+    if (jr_display_surface_present(&card) != ESP_OK) return false;
+    if (card.kind == JR_DISPLAY_SURFACE_CONSENT) jr_display_surface_hold_set((uint8_t)pct);
+    return true;
 }
 
 int main(int argc, char **argv)
@@ -454,13 +671,23 @@ int main(int argc, char **argv)
             printf("NOTE swipe %s -> space %d overlay %d style %d\n", s->a, (int)jr_display_nav_space(),
                    (int)jr_display_nav_overlay(), (int)jr_display_watch_style());
         } else if (!strcmp(s->verb, "tap")) {
+            jr_display_ripple(s->x, s->y);
             const jr_display_action_t a = jr_display_hit(s->x, s->y);
-            if (a == JR_DISPLAY_ACT_PRIVACY_TOGGLE) { s_mute = !s_mute; pv_env(); }
+            if (jr_display_aquarium_active() && jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE) {
+                jr_display_aquarium_tap((uint16_t)s->x, (uint16_t)s->y);
+                printf("NOTE feed %d %d\n", s->x, s->y);
+            } else if (a == JR_DISPLAY_ACT_AQUARIUM) {
+                jr_display_nav_shade(false);
+                pv_reef(0);
+            } else if (a == JR_DISPLAY_ACT_PRIVACY_TOGGLE) {
+                s_mute = !s_mute;
+                pv_env();
+            }
             printf("NOTE tap %d %d -> action %d\n", s->x, s->y, (int)a);
         } else if (!strcmp(s->verb, "open")) {
-            jr_display_nav_down();     /* the shade names its own way out: no caption */
+            jr_display_nav_shade(true);
         } else if (!strcmp(s->verb, "close")) {
-            jr_display_nav_up();       /* and its leaving is the message */
+            jr_display_nav_shade(false);
         } else if (!strcmp(s->verb, "home")) {
             jr_display_nav_home();
             pv_caption_space();
@@ -480,6 +707,41 @@ int main(int argc, char **argv)
             char k[24] = "", v[96] = "";
             sscanf(s->a, "%23s %95[^\n]", k, v);
             if (!strcmp(k, "battery")) { s_batt = atoi(v); pv_env(); }
+            else if (!strcmp(k, "card") && pv_card(v)) continue;
+            else if (!strcmp(k, "expression")) {
+                if (!pv_expression(v)) {
+                    fprintf(stderr, "%s:%d: invalid expression or caption\n", script, s->line);
+                    return 2;
+                }
+            }
+            else if (!strcmp(k, "ota")) {
+                if (!pv_ota(v)) {
+                    fprintf(stderr, "%s:%d: invalid OTA stage or percent: %s\n", script, s->line, v);
+                    return 2;
+                }
+            }
+            else if (!strcmp(k, "glass") && !strcmp(v, "auto")) jr_display_glass3_set(JR_GLASS3_AUTO);
+            else if (!strcmp(k, "glass") && !strcmp(v, "classic")) jr_display_glass3_set(JR_GLASS3_CLASSIC);
+            else if (!strcmp(k, "apps") && !strcmp(v, "off")) jr_display_nav_apps(-1);
+            else if (!strcmp(k, "apps") && strlen(v) == 1 && v[0] >= '0' && v[0] <= '2') jr_display_nav_apps(v[0] - '0');
+            else if (!strcmp(k, "space") && !strcmp(v, "weather")) jr_display_nav_set(JR_DISPLAY_SPACE_WEATHER);
+            else if (!strcmp(k, "holo") && (!strcmp(v, "on") || !strcmp(v, "off"))) jr_display_holo_set(!strcmp(v, "on"));
+            else if (!strcmp(k, "voice")) {
+                char *end;
+                const long peak = strtol(v, &end, 10);
+                const jr_face_t face = (jr_face_t)diag_load(&s_display.requested_face);
+                if (v == end || *end || peak < 0 || peak > 255 ||
+                    (peak && (s_mute || (face != JR_FACE_LISTENING && face != JR_FACE_SPEAKING)))) {
+                    fprintf(stderr, "%s:%d: voice needs 0 or 1..255 while listening or speaking unmuted\n", script, s->line);
+                    return 2;
+                }
+                pv_silence(face);
+                s_pv_peak = (uint8_t)peak;
+                s_pv_voice_ms = -1;
+            }
+            else if (!strcmp(k, "reef") && !strcmp(v, "off")) jr_display_aquarium_set(NULL);
+            else if (!strcmp(k, "reef") && !strcmp(v, "shake")) jr_display_aquarium_shake();
+            else if (!strcmp(k, "reef") && strlen(v) == 1 && v[0] >= '0' && v[0] <= '2') pv_reef(v[0] - '0');
             else if (!strcmp(k, "charging")) { s_chg = !strcmp(v, "on"); pv_env(); }
             else if (!strcmp(k, "mute")) { s_mute = !strcmp(v, "on"); pv_env(); }
             else if (!strcmp(k, "usb")) { s_usb = !strcmp(v, "on"); pv_env(); }
@@ -501,8 +763,9 @@ int main(int argc, char **argv)
                 const jr_face_t f = !strcmp(v, "listening") ? JR_FACE_LISTENING
                                   : !strcmp(v, "thinking") ? JR_FACE_THINKING
                                   : !strcmp(v, "speaking") ? JR_FACE_SPEAKING
+                                  : !strcmp(v, "muted") ? JR_FACE_MUTED
                                   : !strcmp(v, "error") ? JR_FACE_ERROR : JR_FACE_IDLE;
-                display_present_cb(NULL, f, 0);
+                pv_silence(f);
             }
             else if (!strcmp(k, "condition")) {
                 jr_display_weather_t w = s_weather[__atomic_load_n(&s_weather_slot, __ATOMIC_ACQUIRE) & 1u];
@@ -524,7 +787,7 @@ int main(int argc, char **argv)
     if (s_pv_note_face || !s_pv_face)
         printf("NOTE face: black (no face.rgb565)\n");
     else
-        printf("NOTE face: stand-in, %d frames cut from the rwave_idle contact sheet, not the decoded EAF\n", s_pv_nface);
+        printf("NOTE face: contact sheets (%d idle frames), no EAF decode or binding delay\n", s_pv_nface);
     if (s_pv_note_dial)
         printf("NOTE dials: stand-in, the dial_*_preview.png art, not the decoded EAF, hands drawn by the real compositor\n");
     if (s_pv_dip)

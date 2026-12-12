@@ -1952,6 +1952,64 @@ static void render_style_strips(uint16_t *fb, int hh, int mm, int ss, int style)
     }
 }
 
+static void test_pilot_live_and_unavailable(void)
+{
+    const size_t px = (size_t)HUD_W * HUD_H;
+    uint16_t *empty = calloc(px, sizeof *empty), *live = calloc(px, sizeof *live);
+    if (!empty || !live) { printf("FAIL %s: alloc\n", __func__); g_failures++; free(empty); free(live); return; }
+    /* Straight up keeps both main hands clear of all three complications. */
+    hud_watch_t w = { .hh = 12, .batt_pct = -1, .still = true, .dial_baked = true };
+    hud_overlay_watch(empty, 0, HUD_H, false, &w, 255, 3);
+    w.batt_pct = 0; w.wx_valid = true; w.temp_f = -8; w.still = false;
+    hud_overlay_watch(live, 0, HUD_H, false, &w, 255, 3);
+    const int x[] = { HUD_WATCH_SUB3_CX, HUD_WATCH_SUB9_CX, HUD_WATCH_SUB6_CX };
+    const int y[] = { HUD_WATCH_SUB3_CY, HUD_WATCH_SUB9_CY, HUD_WATCH_SUB6_CY };
+    for (int i = 0; i < 3; ++i) {
+        int p = y[i] * HUD_W + x[i];
+        CHECK(empty[p] == 0 && live[p] != 0, "PILOT needle %d must follow data availability", i);
+        if (i == 2) break;
+        int missing = 0, changed = 0;
+        for (int dy = 22; dy < 39; ++dy) {
+            for (int dx = -21; dx <= 21; ++dx) {
+                const int k = p + dy * HUD_W + dx;
+                missing += empty[k] != 0;
+                changed += (empty[k] == 0) != (live[k] == 0);
+            }
+        }
+        CHECK(missing > 15 && changed > 12, "PILOT reading %d needs a distinct unavailable label", i);
+    }
+    free(empty); free(live);
+}
+
+static void test_watch_tilted_strips(void)
+{
+    const size_t px = (size_t)HUD_W * HUD_H;
+    uint16_t *whole = calloc(px, sizeof *whole), *rows = calloc(px, sizeof *rows);
+    if (!whole || !rows) { printf("FAIL %s: alloc\n", __func__); g_failures++; free(whole); free(rows); return; }
+    hud_light_t tilt;
+    hud_light_solve(0, -1000, &tilt);    /* horizontal blades cast the longest vertical shadow */
+    hud_watch_t w = { .hh = 9, .mm = 15, .ss = 30, .batt_pct = 100, .wx_valid = true,
+                      .temp_f = -12, .shadow = true, .light = &tilt };
+    const hud_jarvis_t j = { .hh = 3, .mm = 15, .sun = true, .sun_now_q16 = 0, .sun_sweep_q16 = 32768 };
+    for (int style = 0; style <= 8; ++style) {
+        memset(whole, 0, px * sizeof *whole);
+        memset(rows, 0, px * sizeof *rows);
+        w.dial_baked = style != 4;
+        if (style) hud_overlay_watch(whole, 0, HUD_H, false, &w, 255, style);
+        else hud_overlay_jarvis_dial(whole, 0, HUD_H, false, 255, &j);
+        for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
+            const int n = y + STRIP_ROWS > HUD_H ? HUD_H - y : STRIP_ROWS;
+            uint16_t *out = rows + (size_t)y * HUD_W;
+            if (style) hud_overlay_watch(out, y, n, true, &w, 255, style);
+            else hud_overlay_jarvis_dial(out, y, n, true, 255, &j);
+        }
+        size_t wrong = 0;
+        for (size_t i = 0; i < px; ++i) wrong += whole[i] != (uint16_t)((rows[i] << 8) | (rows[i] >> 8));
+        CHECK(!wrong, "style %d has %zu mismatched pixels in panel byte order", style, wrong);
+    }
+    free(whole); free(rows);
+}
+
 static void test_watch_styles_paint_their_own_regions(void)
 {
     const size_t px = (size_t)HUD_W * HUD_H;
@@ -3418,7 +3476,7 @@ static void test_wave4_reactor_spectrum_bounds_and_strips(void)
     free(idle_fb); free(live_fb); free(strips);
 }
 
-static void test_wave4_holo_3d_core_modes_and_strips(void)
+static void test_voice_wave_modes_and_strips(void)
 {
     const size_t px = (size_t)HUD_W * HUD_H;
     uint16_t *whole = calloc(px, sizeof *whole);
@@ -3432,19 +3490,19 @@ static void test_wave4_holo_3d_core_modes_and_strips(void)
     uint8_t spec[16];
     for (int i = 0; i < 16; ++i) { spec[i] = (uint8_t)(80 + i * 10); }
 
-    /* Strip invariance + strict r<=92 bound on JARVIS Home */
+    /* Strip invariance and clipping in a smaller presentation. */
     for (int swap = 0; swap < 2; ++swap) {
         memset(whole, 0, px * sizeof *whole);
         memset(strips, 0, px * sizeof *strips);
-        jr_showpiece_holo_rows(whole, 0, HUD_H, swap != 0, 5000u, 92, JR_HOLO_SPEAK,
+        jr_showpiece_wave_rows(whole, 0, HUD_H, swap != 0, 5000u, 92, JR_WAVE_SPEAK,
                                120, -80, spec, 180u, 255);
         for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
             const int n = y + STRIP_ROWS > HUD_H ? HUD_H - y : STRIP_ROWS;
-            jr_showpiece_holo_rows(strips + (size_t)y * HUD_W, y, n, swap != 0,
-                                   5000u, 92, JR_HOLO_SPEAK, 120, -80, spec, 180u, 255);
+            jr_showpiece_wave_rows(strips + (size_t)y * HUD_W, y, n, swap != 0,
+                                   5000u, 92, JR_WAVE_SPEAK, 120, -80, spec, 180u, 255);
         }
         CHECK(memcmp(whole, strips, px * sizeof *whole) == 0,
-              "HOLO strip invariance failed (swap=%d)", swap);
+              "WAVE strip invariance failed (swap=%d)", swap);
     }
 
     size_t inside = 0, outside = 0;
@@ -3458,12 +3516,12 @@ static void test_wave4_holo_3d_core_modes_and_strips(void)
             }
         }
     }
-    CHECK(inside > 1200u, "HOLO drew too few pixels (%zu)", inside);
-    CHECK(outside == 0u, "HOLO leaked %zu px outside r<=92", outside);
+    CHECK(inside > 1200u, "WAVE drew too few pixels (%zu)", inside);
+    CHECK(outside == 0u, "WAVE leaked %zu px outside r<=92", outside);
 
     /* MUTED mode renders warm champagne-gold (R > B on average) */
     memset(muted, 0, px * sizeof *muted);
-    jr_showpiece_holo_rows(muted, 0, HUD_H, false, 5000u, 92, JR_HOLO_MUTED,
+    jr_showpiece_wave_rows(muted, 0, HUD_H, false, 5000u, 92, JR_WAVE_MUTED,
                            0, 0, NULL, 0u, 255);
     uint64_t rsum = 0, bsum = 0;
     size_t mlit = 0;
@@ -3475,14 +3533,78 @@ static void test_wave4_holo_3d_core_modes_and_strips(void)
         }
     }
     CHECK(mlit > 1000u && rsum > bsum * 2u,
-          "HOLO MUTED should be warm gold (lit=%zu, R=%llu, B=%llu)",
+          "WAVE MUTED should be warm gold (lit=%zu, R=%llu, B=%llu)",
           mlit, (unsigned long long)rsum, (unsigned long long)bsum);
+
+    /* The amber wave moves while awake but can never display stale audio. */
+    memset(whole, 0, px * sizeof *whole);
+    jr_showpiece_wave_rows(whole, 0, HUD_H, false, 5000u, 92, JR_WAVE_MUTED,
+                           0, 0, spec, 255u, 255);
+    CHECK(memcmp(whole, muted, px * sizeof *whole) == 0, "WAVE mute leaked audio");
+    memset(whole, 0, px * sizeof *whole);
+    jr_showpiece_wave_rows(whole, 0, HUD_H, false, 5500u, 92, JR_WAVE_MUTED,
+                           0, 0, NULL, 0u, 255);
+    CHECK(memcmp(whole, muted, px * sizeof *whole) != 0, "WAVE awake mute froze");
+
+    /* A zero frame clock parks the low-power pose even under IMU noise. */
+    memset(whole, 0, px * sizeof *whole);
+    memset(strips, 0, px * sizeof *strips);
+    jr_showpiece_wave_rows(whole, 0, HUD_H, false, 0u, 86, JR_WAVE_IDLE,
+                           0, 0, NULL, 0u, 255);
+    jr_showpiece_wave_rows(strips, 0, HUD_H, false, 0u, 86, JR_WAVE_IDLE,
+                           127, -127, spec, 255u, 255);
+    CHECK(memcmp(whole, strips, px * sizeof *whole) == 0, "WAVE idle rest jitter");
+
+    /* Compare the same Aetherium instant at silence and at full voice. */
+    memset(whole, 0, px * sizeof *whole);
+    memset(strips, 0, px * sizeof *strips);
+    jr_showpiece_wave_rows(whole, 0, HUD_H, false, 7500u, 56, JR_WAVE_SPEAK,
+                           127, -127, NULL, 0u, 255);
+    jr_showpiece_wave_rows(strips, 0, HUD_H, false, 7500u, 56, JR_WAVE_SPEAK,
+                           127, -127, spec, 255u, 255);
+    size_t quiet = 0, loud = 0, escaped = 0;
+    for (size_t i = 0; i < px; ++i) {
+        quiet += whole[i] != 0;
+        if (strips[i] != 0) {
+            ++loud;
+            const int dx2 = 2 * (int)(i % HUD_W) - 465;
+            const int dy2 = 2 * (int)(i / HUD_W) - 465;
+            escaped += dx2 * dx2 + dy2 * dy2 > 4 * 56 * 56;
+        }
+    }
+    CHECK(loud > quiet && quiet > 0, "WAVE voice should open the core (%zu vs %zu)", loud, quiet);
+    CHECK(escaped == 0, "WAVE Aetherium spilled %zu px", escaped);
+
+    /* Full-size Home is offset 15 pixels above the panel centre. Exercise
+     * all knots, extreme gravity, a held clock and changing band data. */
+    for (int swap = 0; swap <= 1; ++swap) {
+        for (int i = 0; i <= 3; ++i) {
+            const uint8_t amp = (uint8_t)(85 * i);
+            memset(whole, 0, px * sizeof *whole);
+            memset(strips, 0, px * sizeof *strips);
+            memset(muted, 0, px * sizeof *muted);
+            jr_showpiece_wave_rows(whole, 15, HUD_H, swap, 3499u, 192, JR_WAVE_LISTEN,
+                                   256, -256, spec, amp, 255);
+            for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
+                const int n = y + STRIP_ROWS > HUD_H ? HUD_H - y : STRIP_ROWS;
+                jr_showpiece_wave_rows(strips + (size_t)y * HUD_W, y + 15, n, swap,
+                                       3499u, 192, JR_WAVE_LISTEN, 256, -256, spec, amp, 255);
+            }
+            CHECK(memcmp(whole, strips, px * sizeof *whole) == 0,
+                  "Home scan mismatch (amp=%d, swap=%d)", amp, swap);
+            jr_showpiece_wave_rows(muted, 15, HUD_H, swap, 3499u, 192, JR_WAVE_LISTEN,
+                                   256, -256, NULL, amp, 255);
+            CHECK((memcmp(whole, muted, px * sizeof *whole) != 0) == (amp > 0),
+                  "Home spectrum gate (amp=%d, swap=%d)", amp, swap);
+        }
+    }
 
     free(whole); free(strips); free(muted);
 }
 
 int main(void)
 {
+    test_jarvis_hour_hand_tapers(); /* cold start before any other overlay initialises the sine table */
     test_light_deadband_is_today();
     test_light_is_continuous();
     test_light_shadow_falls_downhill_and_clamps();
@@ -3506,7 +3628,6 @@ int main(void)
     test_rim_is_one_ring_with_the_gauge_as_its_lit_part();
     test_rim_table_matches_the_formula();
     test_rim_strength_scales_the_whole_rim();
-    test_jarvis_hour_hand_tapers();
     test_tilt_offset_is_disabled();
     test_choices_strip_invariance();
     test_choices_strength_gate();
@@ -3532,6 +3653,20 @@ int main(void)
     test_mix565_endpoints();
     test_caption_text_fits_glass_chord();
     test_ripple_geometry();
+    {
+        uint16_t native[HUD_W], swapped[HUD_W];
+        memset(native, 0xff, sizeof(native));
+        memset(swapped, 0xff, sizeof(swapped));
+        hud_overlay_ripple(native, 233, 1, false, 233, 233, 340, HUD_RIPPLE_ACCEPT);
+        hud_overlay_ripple(swapped, 233, 1, true, 233, 233, 340, HUD_RIPPLE_ACCEPT);
+        int lit = 0;
+        for (int i = 0; i < HUD_W; ++i) {
+            if (native[i] != 0xffffu) ++lit;
+            CHECK(native[i] > 0xc000 && (uint16_t)(native[i] >> 8 | native[i] << 8) == swapped[i],
+                  "fading touch preserves underlay in either byte order");
+        }
+        CHECK(lit > 0, "the fading tap is visible");
+    }
     test_ripple_strip_invariance();
     test_ripple_corner_tap_stays_on_glass();
     test_bloom_expands_expires_and_bounds();
@@ -3541,6 +3676,8 @@ int main(void)
     test_clock_strength_gate();
     test_watch_jarvis_is_pixel_identical();
     test_watch_styles_paint_their_own_regions();
+    test_pilot_live_and_unavailable();
+    test_watch_tilted_strips();
     test_watch_rim_ticks_are_pinned();
     test_outlined_hands_keep_their_rim();
     test_watch_hands_never_comb();
@@ -3565,7 +3702,7 @@ int main(void)
     test_listening_halo_reactive_to_mic_amp();
     test_wave4_orrery_ephemeris_and_rendering();
     test_wave4_reactor_spectrum_bounds_and_strips();
-    test_wave4_holo_3d_core_modes_and_strips();
+    test_voice_wave_modes_and_strips();
 
     if (g_failures) {
         printf("%d failure(s) of %d checks\n", g_failures, g_checks);

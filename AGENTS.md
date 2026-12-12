@@ -4,7 +4,7 @@ Contributor guide: build, test and layout notes for working in this repository.
 
 ## What this is
 
-JarvisNano is plain ESP-IDF 5.5.4 firmware for a voice + round-display AI
+JarvisNano is plain ESP-IDF 5.5.6 firmware for a voice + round-display AI
 assistant. The only release target is the **Waveshare
 ESP32-S3-Touch-AMOLED-1.75C**: 466×466 CO5300 AMOLED, CST9217 touch,
 ES8311/ES7210 audio, QMI8658 IMU, AXP2101 PMIC, 32 MB flash, 8 MB PSRAM.
@@ -19,7 +19,7 @@ image. Edit those only when the task is explicitly about them.
 ## Commands
 
 ```bash
-# Build (Docker, pinned espressif/idf:v5.5.4) → build/jarvisrobot_v5.bin
+# Build (Docker, pinned espressif/idf:v5.5.6) → build/jarvisrobot_v5.bin
 ./scripts/build-v5.sh
 RECONFIGURE=1 ./scripts/build-v5.sh     # regenerate sdkconfig from sdkconfig.defaults
 
@@ -28,7 +28,7 @@ RECONFIGURE=1 ./scripts/build-v5.sh     # regenerate sdkconfig from sdkconfig.de
 # Flash over Wi-Fi while the firmware is running (esptool cannot sync then)
 export JARVIS_DEVICE_HOST=<ip>; scripts/jarvisctl.py ota
 
-# Host tests — no ESP-IDF needed. host-tests.sh runs six suites, including
+# Host tests — no ESP-IDF needed. host-tests.sh runs 29 suites, including
 # main/tests production input routing; without cc/gcc the C suites run in Docker.
 ./scripts/host-tests.sh
 cd host && cmake -B build && cmake --build build && ./build/jr_host_tests   # jr_core + jr_dsp + jr_transport
@@ -109,7 +109,7 @@ change are:
 - **Power is a ladder, not a scheduler.** `jr_mood` (pure) decides AWAKE →
   AMBIENT → WHISPER → DREAM from stillness and battery saver; `main.c` adds the
   world (USB, OTA, leases, uptime) and turns DREAM into deep sleep, modem sleep,
-  and the 240/160 MHz CPU gears. `docs/reference/power-modes.md` has the
+  and the 240/160/80 MHz CPU gears. `docs/reference/power-modes.md` has the
   measurements and the QMI8658 wake-on-motion gotchas.
 - **Internal RAM's largest contiguous block is the binding constraint**, not
   total free heap. TLS dies under ~8 KB contiguous. Task stacks go in PSRAM;

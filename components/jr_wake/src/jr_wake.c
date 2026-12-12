@@ -26,6 +26,12 @@
 
 static const char *TAG = "jr_wake";
 
+/* ESP-SR 2.6.2 exports this model's interface. Its generic dispatcher
+ * links every WakeNet variant including the unused WN10 / ESP-DL runtime.
+ * Keep that private symbol isolated here, with a build-time map check and
+ * an exact partition name check before calling it. */
+extern const esp_wn_iface_t esp_sr_wakenet9_quantized;
+
 /* Core 0 keeps the radio and the playback feeder (prio 19); the voice task
  * (prio 7) owns core 1. Priority 5: under the voice task, so a slow detect can
  * never take a frame slot from the canceller even if the cores were ever
@@ -106,8 +112,9 @@ static void wake_task(void *arg)
         /* Sleeps until the voice task pushes or a bench is requested: no
          * timeout, so an idle device wakes this task for nothing. */
         (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (atomic_exchange(&s_bench_req, false)) {
+        if (atomic_load(&s_bench_req)) {
             bench_run();
+            atomic_store(&s_bench_req, false);
         }
         for (;;) {
             const uint32_t epoch = atomic_load(&s_epoch);
@@ -189,13 +196,28 @@ esp_err_t jr_wake_init(void)
     char *name = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
     if (name == NULL) {
         ESP_LOGW(TAG, "model partition holds no WakeNet model — wake word disabled");
+        esp_srmodel_deinit_with_refcount(models);
         return ESP_ERR_NOT_FOUND;
     }
 
-    const esp_wn_iface_t *iface = esp_wn_handle_from_name(name);
-    if (iface == NULL) {
-        ESP_LOGW(TAG, "no engine for model %s — wake word disabled", name);
+    if (strcmp(name, "wn9_jarvis_tts") != 0) {
+        ESP_LOGW(TAG, "unexpected wake model, retaining tap wake");
+        esp_srmodel_deinit_with_refcount(models);
         return ESP_ERR_NOT_FOUND;
+    }
+    const esp_wn_iface_t *iface = &esp_sr_wakenet9_quantized;
+
+    /* get_flash_index in ESP-SR immediately takes a dynamically allocated
+     * mutex without checking allocation success. Fail closed before create
+     * if the internal pool is already starved. Preserve tap and OTA access. */
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const size_t available = heap_caps_get_free_size(caps);
+    const size_t largest = heap_caps_get_largest_free_block(caps);
+    ESP_LOGI(TAG, "pre-wake internal %u largest %u", (unsigned)available, (unsigned)largest);
+    if (available < 12U * 1024U || largest < 4096U) {
+        ESP_LOGW(TAG, "insufficient internal memory for WakeNet, retaining tap wake");
+        esp_srmodel_deinit_with_refcount(models);
+        return ESP_ERR_NO_MEM;
     }
 
     /* DET_MODE_90: on a desk device a missed "Jarvis" is a worse failure than
@@ -331,6 +353,7 @@ void jr_wake_bench_request(void)
     if (s_model == NULL) {
         return;
     }
+    atomic_store(&s_bench_have, false);
     atomic_store(&s_bench_req, true);
     xTaskNotifyGive(s_task);
 }

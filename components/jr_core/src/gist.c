@@ -45,6 +45,7 @@ static const tool_plain_entry_t kToolPlainTable[] = {
     { "start_breathe",    "STARTING",     "BREATHE",        true  },
     { "set_battery_care", "UPDATING",     "BATTERY CARE",   true  },
     { "show_gist",        "PINNING",      "SUMMARY",        true  },
+    { "second_opinion",   "THINKING",     "SECOND PASS",    false },
     { "aquarium",         "UPDATING",     "NANO REEF",      true  },
     /* 6 gateway tools */
     { "search_tools",     "FINDING",      "TOOL",           false },

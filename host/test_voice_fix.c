@@ -9,11 +9,100 @@
 #include "jr_core/utt_watch.h"
 #include "jr_core/echo_gate.h"
 #include "jr_core/tool_policy.h"
+#include "jr_core/consult_policy.h"
+#include "jr_dsp/dsp.h"
 #include "jr_transport/gemini_live.h"
 #include "cJSON.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Compare every prefix of a microphone frame against the original double
+ * loop, including both PCM rails, quiet samples and partial reads. */
+static void test_pcm_rms_matches_the_calibrated_reference_exactly(void)
+{
+    static const int16_t levels[] = {INT16_MIN, INT16_MAX, 0, 40, -85, 256, -30127};
+    int16_t frame[512];
+    double sum = 0.0;
+    for (size_t i = 0; i < sizeof frame / sizeof frame[0]; ++i) {
+        frame[i] = levels[i % (sizeof levels / sizeof levels[0])];
+        const double s = frame[i];
+        sum += s * s;
+        const float expected = (float)sqrt(sum / (double)(i + 1u));
+        const float actual = jr_dsp_rms(frame, i + 1u);
+        TEST_ASSERT_EQUAL_MEMORY(&expected, &actual, sizeof actual);
+    }
+}
+
+static void test_consult_cancellation_spends_quota_without_learning(void)
+{
+    jr_consult_policy_t p = {0};
+    TEST_ASSERT_EQUAL_UINT32(0u, jr_consult_wait_ms(&p, 0u));
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 0u));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, jr_consult_wait_ms(&p, 17000u));
+    TEST_ASSERT_FALSE(jr_consult_begin(&p, 17000u));
+    jr_consult_cancel(&p);
+    jr_consult_finish(&p, 18000u, false);   /* late completion is inert */
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 18000u));
+    jr_consult_cancel(&p);
+    TEST_ASSERT_FALSE(jr_consult_begin(&p, 32999u));
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 33000u));
+    jr_consult_cancel(&p);
+    TEST_ASSERT_EQUAL_UINT32(3u, p.attempts);
+    TEST_ASSERT_EQUAL_UINT32(0u, p.successes + p.failures + p.latency_ms);
+    TEST_ASSERT_EQUAL_UINT32(1u, jr_consult_wait_ms(&p, 599999u));
+    TEST_ASSERT_FALSE(jr_consult_begin(&p, 599999u));
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 600000u));
+    jr_consult_finish(&p, 601000u, true);
+    TEST_ASSERT_EQUAL_UINT32(1000u, p.latency_ms);
+    TEST_ASSERT_EQUAL_UINT32(3000u, jr_consult_wait_ms(&p, 615000u));
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 618000u));
+}
+
+static void test_consult_slow_boundary_ewma_and_recovery(void)
+{
+    jr_consult_policy_t p = {0};
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 0u));
+    jr_consult_finish(&p, 12000u, true);
+    TEST_ASSERT_EQUAL_UINT32(3000u, jr_consult_wait_ms(&p, 12000u));
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 15000u));
+    jr_consult_finish(&p, 31000u, true);
+    TEST_ASSERT_EQUAL_UINT32(13000u, p.latency_ms);
+    TEST_ASSERT_EQUAL_UINT32(30000u, jr_consult_wait_ms(&p, 31000u));
+    TEST_ASSERT_FALSE(jr_consult_begin(&p, 60999u));
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, 61000u));
+    jr_consult_finish(&p, 62000u, true);
+    TEST_ASSERT_EQUAL_UINT32(10000u, p.latency_ms);
+    TEST_ASSERT_EQUAL_UINT32(0u, p.backoff_ms);
+    TEST_ASSERT_EQUAL_UINT32(3u, p.successes);
+    TEST_ASSERT_EQUAL_UINT32(538000u, jr_consult_wait_ms(&p, 62000u));
+}
+
+static void test_consult_failures_back_off_across_wrap_and_large_idle_gaps(void)
+{
+    jr_consult_policy_t p = {0};
+    uint32_t t = UINT32_MAX - 499u;
+    const uint32_t delays[] = {60000u, 120000u, 240000u, 300000u, 300000u};
+    for (unsigned i = 0; i < sizeof delays / sizeof delays[0]; ++i) {
+        TEST_ASSERT_TRUE(jr_consult_begin(&p, t));
+        jr_consult_finish(&p, t + 1000u, false);
+        TEST_ASSERT_EQUAL_UINT32(delays[i], p.backoff_ms);
+        TEST_ASSERT_EQUAL_UINT32(1000u, p.latency_ms);
+        TEST_ASSERT_EQUAL_UINT32(i + 1u, p.failures);
+        const uint32_t wait = jr_consult_wait_ms(&p, t + 1000u);
+        TEST_ASSERT_EQUAL_UINT32(i == 2u ? 417000u : delays[i], wait);
+        t += 1000u + wait;
+        TEST_ASSERT_FALSE(jr_consult_begin(&p, t - 1u));
+    }
+    t += 0x90000000u;
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, t));
+    jr_consult_cancel(&p);
+    TEST_ASSERT_EQUAL_UINT32(300000u, p.backoff_ms);
+    TEST_ASSERT_TRUE(jr_consult_begin(&p, t + 15000u));
+    jr_consult_finish(&p, t + 16000u, true);
+    TEST_ASSERT_EQUAL_UINT32(14000u, jr_consult_wait_ms(&p, t + 16000u));
+}
 
 /* ------------------------------ utt_watch -------------------------------- */
 
@@ -44,6 +133,82 @@ static void test_utt_silence_after_a_real_utterance_is_a_pardon(void)
     TEST_ASSERT_EQUAL_INT(JR_UTT_PARDON, jr_utt_poll(&w, 10000u + JR_UTT_REPLY_WAIT_MS));
     /* Once per miss. */
     TEST_ASSERT_EQUAL_INT(JR_UTT_NONE, jr_utt_poll(&w, 10000u + JR_UTT_REPLY_WAIT_MS + 1u));
+}
+
+/* "Set a timer ... actually, make it ten minutes." The first deadline must
+ * never interrupt the correction, even if this would be a second miss. */
+static void test_utt_a_continuation_gets_a_full_wait_after_the_last_word(void)
+{
+    jr_utt_watch_t w;
+    jr_utt_init(&w);
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t end = 10000u + i * 30000u;
+        const uint32_t due = end + JR_UTT_REPLY_WAIT_MS;
+        speak(&w, end, 1100u);
+        jr_utt_speech_start(&w, due - 300u);
+        TEST_ASSERT_EQUAL_INT(JR_UTT_NONE, jr_utt_poll(&w, due + 500u));
+        TEST_ASSERT_EQUAL_UINT32(i, w.misses_total);
+        jr_utt_speech_end(&w, due + 1000u, true, false);
+        const uint32_t new_due = due + 1000u + JR_UTT_REPLY_WAIT_MS;
+        TEST_ASSERT_EQUAL_INT(JR_UTT_NONE, jr_utt_poll(&w, new_due - 1u));
+        TEST_ASSERT_EQUAL_INT(i ? JR_UTT_RECONNECT : JR_UTT_PARDON,
+                              jr_utt_poll(&w, new_due));
+    }
+}
+
+static void test_utt_short_addendum_preserves_an_unanswered_question_across_wrap(void)
+{
+    jr_utt_watch_t w;
+    jr_utt_init(&w);
+    const uint32_t due = UINT32_MAX - 100u;
+    speak(&w, due - JR_UTT_REPLY_WAIT_MS, 1100u);
+    jr_utt_speech_start(&w, due - 100u);
+    jr_utt_speech_end(&w, due + 150u, true, false);
+    TEST_ASSERT_EQUAL_INT(JR_UTT_NONE, jr_utt_poll(&w, due + 150u));
+    TEST_ASSERT_EQUAL_INT(JR_UTT_PARDON,
+                          jr_utt_poll(&w, due + 150u + JR_UTT_REPLY_WAIT_MS));
+}
+
+static void test_utt_an_answer_before_vad_hangover_ends_cannot_become_a_miss(void)
+{
+    jr_utt_watch_t w;
+    jr_utt_init(&w);
+    jr_utt_speech_start(&w, 1000u);
+    jr_utt_answered(&w);
+    jr_utt_speech_end(&w, 2500u, true, false);
+    TEST_ASSERT_EQUAL_INT(JR_UTT_NONE, jr_utt_poll(&w, 20000u));
+    TEST_ASSERT_EQUAL_UINT32(1u, w.answered_total);
+}
+
+static void test_utt_an_unmatched_end_cannot_create_or_extend_a_deadline(void)
+{
+    jr_utt_watch_t w;
+    jr_utt_init(&w);
+    /* The voice loop suppresses a start while the speaker tail drains. */
+    jr_utt_speech_end(&w, 3000u, true, false);
+    TEST_ASSERT_FALSE(w.armed);
+    speak(&w, 10000u, 1000u);
+    jr_utt_speech_end(&w, 11000u, true, false);
+    TEST_ASSERT_EQUAL_INT(JR_UTT_PARDON, jr_utt_poll(&w, 10000u + JR_UTT_REPLY_WAIT_MS));
+}
+
+static void test_utt_listening_reset_discards_stale_edges_but_keeps_the_miss_streak(void)
+{
+    jr_utt_watch_t w;
+    jr_utt_init(&w);
+    speak(&w, 10000u, 1200u);
+    TEST_ASSERT_EQUAL_INT(JR_UTT_PARDON, jr_utt_poll(&w, 20000u));
+    jr_utt_cancel_turn(&w);
+    jr_utt_answered(&w);                  /* the Pardon itself */
+    TEST_ASSERT_EQUAL_UINT32(0u, w.answered_total);
+    speak(&w, 30000u, 1200u);
+    jr_utt_speech_start(&w, 32000u);
+    jr_utt_cancel_turn(&w);
+    jr_utt_speech_end(&w, 35000u, true, false);
+    TEST_ASSERT_EQUAL_INT(JR_UTT_NONE, jr_utt_poll(&w, 45000u));
+    TEST_ASSERT_EQUAL_UINT32(1u, w.misses_total);
+    speak(&w, 50000u, 1200u);
+    TEST_ASSERT_EQUAL_INT(JR_UTT_RECONNECT, jr_utt_poll(&w, 60000u));
 }
 
 static void test_utt_two_misses_in_a_row_end_the_session(void)
@@ -129,9 +294,10 @@ static void test_utt_not_armed_in_other_phases_or_with_a_text_turn_queued(void)
     jr_utt_speech_start(&w, 1000u);
     jr_utt_speech_end(&w, 3000u, false, false);   /* not Listening */
     TEST_ASSERT_FALSE(w.armed);
-    jr_utt_speech_end(&w, 3000u, true, true);     /* a text turn is its own wait */
+    jr_utt_speech_start(&w, 4000u);
+    jr_utt_speech_end(&w, 6000u, true, true);     /* a text turn is its own wait */
     TEST_ASSERT_FALSE(w.armed);
-    jr_utt_speech_end(&w, 3000u, true, false);
+    speak(&w, 9000u, 2000u);
     TEST_ASSERT_TRUE(w.armed);
 }
 
@@ -633,6 +799,10 @@ static void test_uplink_makeup_is_clamped_and_monotonic(void)
 
 void voice_fix_tests_run(void)
 {
+    RUN_TEST(test_consult_cancellation_spends_quota_without_learning);
+    RUN_TEST(test_consult_slow_boundary_ewma_and_recovery);
+    RUN_TEST(test_consult_failures_back_off_across_wrap_and_large_idle_gaps);
+    RUN_TEST(test_pcm_rms_matches_the_calibrated_reference_exactly);
     RUN_TEST(test_echo_gate_applies_only_above_the_volume_threshold);
     RUN_TEST(test_echo_gate_below_the_threshold_the_microphone_goes_up);
     RUN_TEST(test_echo_gate_a_wake_pass_opens_it_for_a_bounded_time);
@@ -641,6 +811,11 @@ void voice_fix_tests_run(void)
     RUN_TEST(test_uplink_makeup_is_clamped_and_monotonic);
     RUN_TEST(test_utt_short_utterance_does_not_arm);
     RUN_TEST(test_utt_silence_after_a_real_utterance_is_a_pardon);
+    RUN_TEST(test_utt_a_continuation_gets_a_full_wait_after_the_last_word);
+    RUN_TEST(test_utt_short_addendum_preserves_an_unanswered_question_across_wrap);
+    RUN_TEST(test_utt_an_answer_before_vad_hangover_ends_cannot_become_a_miss);
+    RUN_TEST(test_utt_an_unmatched_end_cannot_create_or_extend_a_deadline);
+    RUN_TEST(test_utt_listening_reset_discards_stale_edges_but_keeps_the_miss_streak);
     RUN_TEST(test_utt_two_misses_in_a_row_end_the_session);
     RUN_TEST(test_utt_a_miss_then_answers_then_a_miss_is_not_in_a_row);
     RUN_TEST(test_utt_the_reply_to_our_own_pardon_is_not_an_answer);

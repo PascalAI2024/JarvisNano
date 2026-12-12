@@ -1,56 +1,45 @@
-# BLE bridge — Phase 2
+# Nano Bluetooth link
 
-Status: client skeleton only. UUIDs are canonical, but the firmware GATT
-service and characteristic IO are not wired yet.
+See [Android setup](../../../../../../../../README.md) to enter the one-boot Bluetooth mode and try a shortcut. The firmware endpoints are [jr_ble](../../../../../../../../../components/jr_ble/src/jr_ble.c) and [phone.c](../../../../../../../../../main/phone.c).
 
-The `BleClient` here can scan and connect, but it does not yet read or write any
-characteristic. The intent is a single GATT service that lets the phone act as a
-direct microphone / speaker / control panel for the device, bypassing the LAN.
+## Session
 
-Runtime behavior is intentionally bounded:
+Android acts as the GATT central. **Connect** starts a 12-second scan for the service UUID. The client ignores local names and selects the first connectable match. Setup has a 60-second deadline. Enter the new PIN shown by the intended Nano in the Android system dialog. Cancel if that Nano shows no PIN.
 
-- Scan runs for 10 seconds, trying a service UUID filter first on adapters that
-  support offloaded filtering, then falling back to name-prefix matching.
-- Connect/service discovery runs for 15 seconds before failing closed.
-- GATT and scan status codes are surfaced in `BleClient.State.Failed` for the
-  Cockpit BLE tile instead of silently returning to idle.
+Nano allows one connection, uses LE Secure Connections with authenticated passkey entry and requires a 16-byte encryption key. Nano stores no bond. The app does not read the passkey. Each new session starts with serving off.
 
-## Protocol
+| Attribute | UUID | Purpose |
+| --- | --- | --- |
+| Service | `1ec185cd-4bc7-5797-a8b1-0f5b66c59757` | Nano service |
+| State | `dab5c3d4-915d-5f25-acc9-9d511df742bf` | Nano notifications |
+| Control | `2e14c0f2-4b07-5802-a8f9-369752d7cf2a` | Phone writes with response |
 
-| Characteristic       | UUID                                     | Direction     | Payload                                                |
-| -------------------- | ---------------------------------------- | ------------- | ------------------------------------------------------ |
-| `service`            | `1ec185cd-4bc7-5797-a8b1-0f5b66c59757`   | service       | JarvisNano GATT service                                |
-| `audio_in`           | `ca04b99f-5e74-5a35-8f4f-d1313f19b29b`   | device→phone  | PCM 16 kHz mono S16LE, 20 ms frames (320 samples, 644 B incl. header) |
-| `audio_out`          | `872228b7-ccd8-55dd-b12b-5d0352903617`   | phone→device  | PCM 16 kHz mono S16LE, 20 ms frames (320 samples, 644 B incl. header) |
-| `state`              | `dab5c3d4-915d-5f25-acc9-9d511df742bf`   | device→phone  | JSON `{mode, battery_pct, error?}`                     |
-| `control`            | `2e14c0f2-4b07-5802-a8f9-369752d7cf2a`   | phone→device  | JSON commands (`start_listen`, `stop`, `restart`, …)   |
+The client requests ATT MTU 247 and limits each packet to `min(200, negotiated MTU − 3)` bytes. The State subscription and an authenticated `H` notification must both complete before application traffic. The client can request another hello with `?` on Control. A successful ATT response confirms transport only.
 
-These values are derived in [`docs/PROTOCOL.md`](../../../../../../../../../docs/PROTOCOL.md)
-and must match the firmware exactly. Audio framing (header layout, fragmentation,
-backpressure rules) is defined in §6.5 of that document — keep this README's
-20 ms / 320-sample number aligned with the canonical frame there.
+## Packets
 
-## What "done" looks like for Phase 2
+Each row is one notification or write. Opcodes are single ASCII bytes. All 16-bit fields are little-endian. No newline or NUL terminator is sent.
 
-- [x] Scan + connect UI with permission prompts handled per Android 12+ runtime model.
-- [x] Report whether the connected peripheral exposes the canonical JarvisNano GATT service.
-- [x] Bounded scan/connect flow with service UUID filtering where supported.
-- [ ] CCCD writes to enable notifies on `audio_in` and `state`.
-- [ ] Audio in: pump the notify stream into an `AudioTrack`.
-- [ ] Audio out: capture from `AudioRecord`, chunk to 20 ms frames, write to
-      `audio_out` with response.
-- [ ] Auto-reconnect on RSSI loss / disconnect.
-- [ ] Battery-aware: pause audio capture below 20% to extend the conversation.
+| Direction | Packet | Meaning |
+|---|---|---|
+| Phone → Nano | `?` | Request hello |
+| Nano → phone | `H` | Authenticated hello |
+| Phone → Nano | `R` + one binary byte | 0 stops serving, 1 enables the tap shortcut, 3 requests shortcut and held-to-talk. Voice alone (2) is unsupported. |
+| Nano → phone | `Q` | Run the phone’s configured shortcut |
+| Phone → Nano | `M<text>` | 1–48 printable ASCII characters, displayed for 20 s |
+| Phone → Nano | `E<id> <caption>` | Firmware expression ID, mandatory space and 0–32 printable ASCII characters, displayed for 6.5 s |
+| Nano → phone | `B` + count (u16) | Begin a clip and replace any incomplete clip |
+| Nano → phone | `A` + audio block | 134 bytes including opcode |
+| Nano → phone | `P` + token (u16) | Poll the decoder after a window of blocks |
+| Phone → Nano | `K` + token (u16) + cursor (u16) | Echo the token and report the first missing block, or the count if complete |
+| Nano → phone | `Z` | End a complete clip |
 
-## Why BLE at all when we have Wi-Fi?
+## Audio and recovery
 
-- Wi-Fi requires the device to keep a fully connected radio + DHCP lease, which
-  burns ~3× the power of a connected BLE peripheral.
-- A coffee shop / hotel network won't accept the device's captive-portal flow.
-  BLE works anywhere the phone can hold a connection.
-- Voice latency over BLE GATT is ~80 ms. Voice over Wi-Fi via WebSocket is
-  reliably under 30 ms but unreliably 200+ ms when the access point is busy.
+The phone requests voice only with the speech pack installed and space for 134 bytes per notification (MTU ≥ 137). Nano also requires working audio. Only a physical BOOT hold starts capture. Nano mutes before sending. Session loss, a face-down orientation or missing or stale sensor data aborts capture or transfer.
 
-We keep both transports. Phase 1 = Wi-Fi (what we have now). Phase 2 = BLE for
-mobility. Both speak the same chat / state model so the rest of the app doesn't
-care which is in use.
+The [encoder](../../../../../../../../../components/jr_dsp/include/jr_dsp/phone_audio.h) emits 256 mono samples at 16 kHz per block (16 ms). After `A` come the zero-based sequence number (u16), first PCM sample (s16), IMA ADPCM step index (u8, 0–88) and 128 bytes encoding 255 more samples, low nibble first. The final high nibble is zero. Nano sends 12–500 blocks. [PhoneTransfer](PhoneAudio.kt) accepts counts from 2 to 500 and decodes only the contiguous prefix.
+
+Nano polls after at most 24 blocks and resumes from the acknowledged cursor. It allows three 700 ms polls per window, rejects cursors outside the window and aborts after three consecutive acknowledgements without progress. The transfer budget is 18 seconds. Android discards an unfinished clip after 20 seconds. Only a complete `Z` releases PCM16LE to local transcription.
+
+A disconnect, write timeout or overflow of the 512-packet notification queue tears down the link. [BleWire.kt](BleWire.kt) scopes queued data to one session. [LocalViewModel](../ui/screens/LocalViewModel.kt) clears partial recordings, cancels work for a lost session and requires a fresh **Serve Nano**. No clip is automatically retried on another connection.

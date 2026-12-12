@@ -35,7 +35,7 @@ devices:
       - name: i2s_audio_out
       - name: i2c_master
         address: 0x30
-        frequency: 400000
+        frequency: 100000  # Keep the ES8311/ES7210 control bus at the proven 100 kHz.
 
   # ES7210 — 4-channel ADC. It only DIGITIZES the AEC echo reference; echo
   # cancellation itself is software (esp-sr) — the chip has no on-chip AEC.
@@ -57,7 +57,7 @@ devices:
       - name: i2s_audio_in
       - name: i2c_master
         address: 0x80
-        frequency: 400000
+        frequency: 100000  # Keep the ES8311/ES7210 control bus at the proven 100 kHz.
 
   # No microSD slot on the 1.75C — the original board's SDMMC pins were
   # repurposed: GPIO1 is now LCD reset, GPIO2 is now touch reset. Registering

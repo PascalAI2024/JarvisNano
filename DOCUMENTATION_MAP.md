@@ -19,11 +19,18 @@ When two files disagree, trust them in this order:
 | Document | Owns |
 |---|---|
 | [`README.md`](README.md) | Product showcase, live display gallery, capabilities, workflows, quick start |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Active ESP-IDF 5.5.4 runtime: tasks, PSRAM-first SRAM budget, voice, Glass-2, tools, power |
+| [Interactive showcase](docs/SHOWCASE.md) | Build and preview the static GitHub Pages site and offline simulator |
+| [Energy and performance](docs/ENERGY_RESEARCH.md) | Research shortlist, board measurements, refresh policy and follow-up experiments |
+| [Codex Studio](docs/CODEX.md) | Offline demo, expressions, images, progress cards, physical replies and the paired CLI |
+| [Adaptive voice](docs/ADAPTIVE_VOICE.md) | Gemini 4 Live, Fast and Auto, consultation budget and privacy |
+| [Android companion](android/README.md) | Install without USB, pair over Bluetooth, run Qwen3 and Vosk locally, and return to Wi-Fi |
+| [Workflows](docs/WORKFLOWS.md) | Examples for the desk and voice controls |
+| [Display preview](docs/reference/glass-preview.md) | Reproduce the conversation, expressions, gestures and update animations |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | ESP-IDF 5.5.6 runtime, tasks, PSRAM-first SRAM budget, voice, Glass 3, tools and power |
 | [`docs/HARDWARE.md`](docs/HARDWARE.md) | 1.75C silicon, pin map, verified vs unverified hardware capabilities, deep-sleep wake lines |
 | [`docs/INPUT_MAP.md`](docs/INPUT_MAP.md) | Complete physical control map (buttons, glass annulus, body IMU) and precedence rules |
-| [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Embedded Command Deck, HTTP routes, auth gates, 24 voice tools, Codex & ZeroChat leases |
-| [`docs/BUILD.md`](docs/BUILD.md) | Docker build, USB flash, Wi-Fi OTA, 23 host test suites, Windows & macOS CLI workflows |
+| [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Embedded Command Deck, HTTP routes, auth gates, up to 31 voice tools, Codex & ZeroChat leases |
+| [`docs/BUILD.md`](docs/BUILD.md) | Docker build, USB flash, Wi-Fi OTA, 29 host test suites, Windows & macOS CLI workflows |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Shipped milestones, active verification, and public release gates |
 | [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) | Tag and public publish gates |
 
@@ -32,7 +39,7 @@ When two files disagree, trust them in this order:
 ### Product & design
 - [`README.md`](README.md) — open-source entry point and visual overview.
 - [`docs/VISION.md`](docs/VISION.md) — experience contract and refinement principles.
-- [`docs/GLASS_DESIGN.md`](docs/GLASS_DESIGN.md) — Glass-2 spatial ring, 8 watch dials, and surface design.
+- [`docs/GLASS_DESIGN.md`](docs/GLASS_DESIGN.md) — Original spatial ring and surface design proposals. See [the display engine](docs/ARCHITECTURE.md#glass-3-display-engine) for the current launcher and ten dials.
 - [`docs/INPUT_MAP.md`](docs/INPUT_MAP.md) — physical input grammar, feedback classes, and coverage invariant.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — product arc and release milestones.
 - [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) — release gates and acceptance status.
@@ -41,6 +48,7 @@ When two files disagree, trust them in this order:
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — single-owner runtime architecture.
 - [`docs/HARDWARE.md`](docs/HARDWARE.md) — 1.75C capability map and physical constraints.
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — HTTP control plane, auth matrix, tool schemas, companion leases.
+- [Android Bluetooth protocol](android/app/src/main/kotlin/com/ingeniousdigital/jarvisnano/ble/README.md) — pairing, session boundaries, shortcut and audio packet formats, acknowledgements and recovery.
 - [`docs/BRAIN_ARCHITECTURE.md`](docs/BRAIN_ARCHITECTURE.md) — Gemini Live, local tools, JarvisMCP, Codex Desk, and ZeroChat routes.
 
 ### Operations & governance
@@ -64,7 +72,7 @@ When two files disagree, trust them in this order:
 | [`docs/reference/playback-jitter.md`](docs/reference/playback-jitter.md) | Adaptive 24 kHz jitter buffer design and measurements |
 | [`docs/reference/tilt-parallax.md`](docs/reference/tilt-parallax.md) | Watch dial specular lighting and CELESTIAL star parallax |
 | [`docs/reference/interface-cues.md`](docs/reference/interface-cues.md) | Harmonic UI earcons and feedback tone policy |
-| [`docs/reference/build-toolchain.md`](docs/reference/build-toolchain.md) | Docker IDF 5.5.4 + Windows Git Bash `MSYS_NO_PATHCONV=1` notes |
+| [`docs/reference/build-toolchain.md`](docs/reference/build-toolchain.md) | Docker IDF 5.5.6 + Windows Git Bash `MSYS_NO_PATHCONV=1` notes |
 | [`boards/waveshare/esp32s3_touch_amoled_1_75c/README.md`](boards/waveshare/esp32s3_touch_amoled_1_75c/README.md) | Board-local pin and peripheral declarations |
 
 ## Compatibility tracks & archived trees
@@ -73,7 +81,6 @@ When two files disagree, trust them in this order:
 |---|---|
 | `boards/waveshare/esp32s3_touch_amoled_1_75/` | **Reference only** — original 16 MB board (has RTC/microSD/TCA9554); not release-built |
 | `boards/seeed/xiao_esp32s3_sense/` | **Reference only** — compact camera experiment; not release-built |
-| `android/` | **Scaffold** — post-v1 private companion app |
 | `hardware/enclosure/` | **Fabrication** — physical enclosure concepts and STL export |
 | `docs/ARCHIVE/` | **Archived** — superseded plans and historical OS records |
 | `dashboard/` | **Archived** — legacy browser/XIAO UI; superseded by embedded `main/diagnostics.html` |

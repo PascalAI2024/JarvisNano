@@ -1,0 +1,34 @@
+# A question and a two-part answer. The renderer gets synthetic voice
+# amplitude and 16 spectrum bands. All waits are whole frames at 16 fps.
+scene home
+set glass auto
+set holo on
+set mute off
+set face listening
+tilt orbit 4400 165
+wait 250
+set voice 202
+wait 1000
+set voice 0
+wait 125
+
+# The speaker has no samples yet, even after leaving the thinking state.
+set face thinking
+wait 875
+set face speaking
+wait 250
+
+# Quiet first clause, pause, then eight strongly accented syllables.
+set voice 104
+wait 875
+set voice 0
+wait 125
+set voice 255
+wait 2125
+set voice 0
+wait 250
+
+# Stop playback and close the mic. No signal can follow into privacy mode.
+set mute on
+set face muted
+wait 1125

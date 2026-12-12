@@ -1,185 +1,72 @@
-# JarvisNano — Android companion
+# JarvisNano for Android
 
-The optional Android companion scaffold for the **JarvisNano** Waveshare
-ESP32-S3 Touch AMOLED 1.75 device. The active product is standalone: Gemini and
-the JarvisMCP client loop run from the ESP32 without this app; the gateway and
-sandbox remain remote. Android is being retained as the future private
-local-model brain.
+Run a small language model on your phone. Tap Nano to ask a favourite question or hold **BOOT** to speak. Nano displays a short reply and the phone keeps the full text on screen. Once the files are installed, Bluetooth local mode works without USB, a Wi-Fi pairing token or a cloud account.
 
-> JarvisNano is the polished public companion. The personal "Zero Chat" build the
-> author runs day-to-day stays separate, but speaks the same API surface so the
-> two will stay compatible.
+| Try first | What you need |
+|---|---|
+| **Studio** · Send a message or one of 112 expressions | Bluetooth connection or paired Wi-Fi. No model required. |
+| **Local AI** · Ask a question on the phone | One compatible `.litertlm` model. Nano can stay off. |
+| **Serve Nano** · Tap for a shortcut | Bluetooth connection and a loaded model. Add the speech pack for push-to-talk. |
+| **Cockpit** · See network, voice and display readings | Nano in its normal Wi-Fi mode on a trusted local network. |
 
----
+**Verification · 12 December 2026.** An Android 15 (API 35) emulator imported Qwen3-0.6B and the Vosk pack. Qwen answered a capital-city question locally. Pairing with a physical phone, a spoken Bluetooth turn and playback on the phone still need hardware verification.
 
-## What it does
+## Install without a cable
 
-| Phase | Status | Surface |
-| ----- | ------ | ------- |
-| 1 | Implemented | Wi-Fi cockpit against the v5 `/api/cockpit` contract |
-| 2 | Scaffold only | BLE scan/connect types and canonical UUIDs; firmware GATT/audio is not enabled |
-| 3 | Interface only | Private Android STT/LLM/TTS route; no local model is wired yet |
+Use a trusted APK built from this project on a 64-bit Android phone (Android 9 or later). Transfer the APK to the phone, open it in Files and follow the installation prompt. If Android asks for permission to install from that source, revoke the permission afterwards. No USB debugging is needed. Nano must already be running [firmware with Android local mode](../docs/PROTOCOL.md#android-local-mode).
 
-### Current verified slice
+To build the debug APK yourself, install Android SDK 36 and JDK 17, then run from the repository root.
 
-- **Cockpit** — typed v5 network, voice, display, touch, Brain Link, and
-  on-device routing state from `/api/cockpit`.
-- **Manual host connection** — required today because the v5 firmware does not
-  yet bundle the ESP-IDF mDNS component.
-- **Brain-route truth** — Cloud Gemini is current; Private Android and Codex
-  Desk are shown as optional routes rather than silently implied as active.
-
-The old ESP-Claw `/api/status`, `/api/config`, `/api/webim/send`, and
-`/ws/webim` claims are not part of the v5 firmware contract.
-
----
-
-## Tech stack
-
-- Kotlin **2.1**
-- Android Gradle Plugin **8.7+**, min SDK 28, target SDK 35
-- Jetpack **Compose** with **Material 3**
-- **OkHttp 4.12** — HTTP and WebSocket
-- **kotlinx.serialization-json** — typed payloads
-- **jmdns** — retained discovery scaffold; v5 currently requires manual IP
-- Manual DI through `App.kt` (no Koin / Hilt — deliberately small)
-
----
-
-## Open in Android Studio
-
-1. Install **Android Studio Koala (2024.1)** or newer.
-2. `File → Open…` and select this `android/` folder. Studio detects the
-   version-catalog Gradle project and runs an initial sync.
-3. The first sync needs internet access — Compose BOM, OkHttp, kotlinx-
-   serialization, and jmdns are pulled from Maven Central.
-
----
-
-## Build from the CLI
-
-This repo commits the Gradle wrapper so CLI builds use the same pinned Gradle
-distribution everywhere. Prefer `./gradlew` for project commands.
-
-Required local tools:
-
-- JDK 17
-- Android SDK with API 35 installed
-- Android SDK command-line tools or Android Studio SDK Manager
-
-On macOS with Homebrew, the shortest clean setup is:
-
-```bash
-brew install openjdk@17
-brew install --cask android-commandlinetools
-
-export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
-export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
-export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-
-sdkmanager "platform-tools" "platforms;android-35" "build-tools;34.0.0"
-```
-
-If you use Android Studio instead, install Android SDK Platform 35 and Android
-SDK Build-Tools 34.0.0 from **Settings -> Languages & Frameworks -> Android SDK**,
-then either export `ANDROID_HOME` or create an untracked `local.properties`
-file containing `sdk.dir=/path/to/android/sdk`.
-
-Preferred CLI path:
-
-```bash
+```sh
 cd android
-./gradlew :app:assembleDebug
+./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-Output APK: `app/build/outputs/apk/debug/app-debug.apk`.
+On Windows use `.\gradlew.bat` in place of `./gradlew`. The APK is in `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-### Tests
+## Pair over Bluetooth
 
-The JVM suite contains substantive serialization, API-compatibility,
-repository, and brain-routing assertions. Android instrumentation sources also
-compile as part of the normal verification command.
+1. Finish timers, the stopwatch, desk sessions and pending cards. Let any firmware update and startup check finish. On Home, check for the gold mute ring. If needed, hold the inner glass for about a second to mute. Turning Nano face down alone is insufficient.
+2. Hold **BOOT** for **two seconds**, then release. The first code is for Wi-Fi. Leave that screen open.
+3. While the code is visible, **hold BOOT for another two seconds and release**. Nano restarts into `PAIR IN LOCAL AI`. Each hold must be shorter than five seconds.
+4. On the phone, turn on Bluetooth. Open **Local AI → Nano over Bluetooth → Connect**. Allow Nearby devices on Android 12 or later, or location access for BLE scanning on older Android versions.
+5. Look at the intended Nano. Enter the **new six-digit Bluetooth PIN** from its display in Android’s pairing dialog. Cancel if that Nano shows no PIN. The app connects to the first matching advertisement, so pair in a trusted location.
 
-```bash
-cd android
-./gradlew :app:testDebugUnitTest
-./gradlew :app:compileDebugAndroidTestKotlin
-```
+Open **Studio**, choose an expression, add an optional caption of up to 32 characters and tap **Send**. A successful connection enables Studio immediately. Answering questions needs a separate opt-in.
 
-Run device tests only when a phone or emulator is connected:
+## Run the model
 
-```bash
-./gradlew :app:connectedDebugAndroidTest
-```
+1. Download [Qwen3-0.6B int4 from LiteRT Community](https://huggingface.co/litert-community/Qwen3-0.6B-int4/tree/01d8620f3233a158edc2aa2c84f5d5e3fa0c02c0). Choose `qwen3_0.6b_nothink_q4_block32_ekv1280.litertlm` (347,251,840 bytes). Check the publisher and licence. The tested file’s SHA-256 is `2df6821ec12702dafd33915e7a1a1adc7c4b053f3672fd9555dfaf3a114c4139`.
+2. In **Local AI → Model**, tap **Import model** and select that file. Leave space for a private copy and the engine cache. Choose **CPU → Load**. GPU support varies by phone and driver.
+3. In **Ask on this phone**, enter “What is the capital of France?” and tap **Ask**. Try **Listen** if the phone has an offline English voice installed.
+4. For speech, download the original [Vosk small US English 0.15 ZIP](https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip). Leave it zipped. Under **Offline speech**, tap **Import speech pack**. The app checks the archive’s SHA-256 before extraction and requires 160 MiB free.
 
----
+The [model engine](app/src/main/kotlin/com/ingeniousdigital/jarvisnano/llm/README.md) handles one question at a time, each with a fresh conversation. Keep prompts under 1,408 UTF-8 bytes. The app allows up to 256 output tokens on the phone and 96 for a Nano request. **Stop** cancels work. **Clear** clears the visible exchange. **Unload** releases model memory before replacement or removal. Removing the app’s copy leaves the downloaded file intact. After a process restart, load the installed model again.
 
-## Run on a phone
+## Ask from Nano
 
-```bash
-# Pair your phone via USB with developer mode + USB debug enabled.
-./gradlew :app:installDebug
-adb shell am start -n com.ingeniousdigital.jarvisnano.debug/com.ingeniousdigital.jarvisnano.MainActivity
-```
+Keep the app open. Under **Nano over Bluetooth**, set a **Tap shortcut** such as “Give me a five-word idea for a break.” Tap **Serve Nano** for this connection. Turn on **Read replies on phone** for optional offline speech through the phone speaker.
 
-The phone must be on the **same trusted Wi-Fi network** as the JarvisNano for
-the current cockpit. Enter the device IP manually; mDNS is not active in v5.
+- **Tap** the idle glass to run the shortcut. If a card is showing, the first tap dismisses it.
+- **Speak** when Nano shows `HOLD BOOT TO TALK`. Press BOOT, wait about 350 ms for `RELEASE TO SEND`, then speak while holding it. Release to send. Nano stops and sends at eight seconds even if you keep holding. Release before starting another turn.
+- **Read** up to 48 displayable characters on Nano. The full answer appears on the phone. Wait for one answer before starting the next.
 
-### Emulator caveats
+Only a fresh physical BOOT hold can open Nano’s microphone in this mode. Nano mutes again before transferring the clip. Turning it face down, losing valid orientation readings or losing the authenticated link aborts capture or transfer. The app uses Nano’s audio without requesting the phone microphone. Failed turns stay local. No recording is forwarded to Gemini.
 
-- BLE radios are not virtualized on the standard AVDs, so Phase 2 work needs a
-  physical device.
-- The emulator can hit the device over Wi-Fi if both are on a network the
-  host machine can route to.
+## Stop or reconnect
 
----
+**Stop serving** disables questions and leaves Studio connected. **Disconnect** ends the Bluetooth link. Each new connection requires pairing and a fresh **Serve Nano**. Swipe down on Nano while idle to restart in Wi-Fi mode. Without a connected phone, Nano also returns to Wi-Fi after two minutes of inactivity.
 
-## Acceptance checklist
+| Symptom | What to check |
+|---|---|
+| `MUTE BEFORE LOCAL` or `FINISH TASKS FIRST` | Confirm manual mute, clear active tasks and retry once the update check has ended. |
+| No PIN or scan timed out | Check for `PAIR IN LOCAL AI`, Bluetooth and scan permission. Tap **Connect** again. If Nano returned to Wi-Fi, repeat the two holds. |
+| `TAP FOR SHORTCUT` only | Check the speech pack. Stop serving and serve again. Voice requires Nano audio and an ATT MTU of at least 137. A smaller connection still supports text. |
+| `TRY AGAIN` or `CHECK PHONE` | Keep Nano face up, check the phone for an error and repeat the question. A clip shorter than about 0.2 seconds is discarded. |
+| Cockpit offline | Expected in Bluetooth mode. Wi-Fi, HTTP, OTA, wake-word listening and Gemini are unavailable during that boot. |
 
-Use this checklist for Android build and smoke-test signoff.
+## Optional Wi-Fi pairing
 
-### Build and tests
+Use only an isolated, trusted WLAN. [Nano’s HTTP control plane](../docs/PROTOCOL.md#discovery-authentication--transport-boundary) uses plaintext. Find the device IP in your router’s DHCP list. Under **Settings → Pair Nano**, enter the host and an existing token or use the first BOOT hold’s Wi-Fi code within 60 seconds. Rotating the token invalidates other clients.
 
-- [ ] From `android/`, `./gradlew :app:assembleDebug` completes.
-- [ ] From `android/`, `./gradlew :app:testDebugUnitTest` completes.
-- [ ] From `android/`, `./gradlew :app:compileDebugAndroidTestKotlin` completes.
-- [ ] `gradlew`, `gradlew.bat`, and `gradle/wrapper/gradle-wrapper.jar` are
-      present so the pinned Gradle distribution is reproducible.
-
-### Install and launch
-
-- [ ] `adb devices` lists the target phone as `device`.
-- [ ] `./gradlew :app:installDebug` installs the debug APK.
-- [ ] `adb shell am start -n com.ingeniousdigital.jarvisnano.debug/com.ingeniousdigital.jarvisnano.MainActivity`
-      opens the companion app.
-- [ ] App remains responsive after rotating the phone and backgrounding /
-      foregrounding once.
-
-### HTTP cockpit
-
-- [ ] Phone and JarvisNano are on the same Wi-Fi network.
-- [ ] Cockpit connects after setting a manual device IP.
-- [ ] Cockpit telemetry updates from `/api/cockpit` for at least three polling
-      intervals.
-
-### BLE
-
-- [ ] Test on a physical Android phone; standard emulators cannot validate BLE.
-- [ ] Android permission prompts are shown and accepted when scanning.
-- [ ] Treat scan/connect as scaffold validation only until the firmware GATT
-      service and audio characteristics are enabled.
-
----
-
-## Roadmap
-
-- **Phase 1 (now):** Optional Wi-Fi cockpit for the standalone device.
-- **Phase 2:** BLE GATT bridge — see [`app/src/main/kotlin/com/ingeniousdigital/jarvisnano/ble/README.md`](./app/src/main/kotlin/com/ingeniousdigital/jarvisnano/ble/README.md).
-- **Phase 3:** On-device Gemma 4 E4B multimodal inference — see [`app/src/main/kotlin/com/ingeniousdigital/jarvisnano/llm/README.md`](./app/src/main/kotlin/com/ingeniousdigital/jarvisnano/llm/README.md).
-
----
-
-## License
-
-Apache-2.0, the same as the rest of the JarvisNano repo. See the root
-[`LICENSE`](../LICENSE) file.
+A paired phone can choose **Switch muted Nano via Wi-Fi** instead of the two holds. Wait for the restart and complete Bluetooth pairing as above. The request cannot unmute Nano or authorise recording. See the [Bluetooth wire protocol](app/src/main/kotlin/com/ingeniousdigital/jarvisnano/ble/README.md) for packet formats and recovery.

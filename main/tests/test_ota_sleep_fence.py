@@ -18,8 +18,10 @@ import tempfile
 
 
 ADMIT = "static esp_err_t ota_admit_upload("
+EXPIRE = "static void brain_surface_expire_locked("
+REJECTION = "static void ota_admission_error("
 RESTORE = "static void ota_restore_control_state("
-CLOCK = "    *started_ms = (uint32_t)(esp_timer_get_time() / 1000);\n"
+CLOCK = "    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);\n"
 LOCK = "s_brain_lock == NULL ||\n        xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(100)) != pdTRUE"
 ACTIVE = "    atomic_store(&s_ota_active, false);\n"
 MUTATIONS = {
@@ -27,6 +29,13 @@ MUTATIONS = {
     "admission-active-ignored": (ADMIT, "if (atomic_load(&s_ota_active))",
                                   "if (atomic_load(&s_ota_active) && false)"),
     "admission-clock-outside-lock": (ADMIT, CLOCK, "@MOVE_CLOCK@"),
+    "admission-ask-ignored": (ADMIT, "jr_display_choices_active()",
+                              "(jr_display_choices_active() && false)"),
+    "admission-modal-ignored": (ADMIT,
+        "s_brain_surface.active || jr_display_surface_is_active()",
+        "false"),
+    "expiry-wrap-broken": (EXPIRE, "(int32_t)(now - s_brain_surface.expires_ms) < 0",
+                           "now < s_brain_surface.expires_ms"),
     "admission-active-after-unlock": (ADMIT,
         "    atomic_store(&s_ota_active, true);\n", "@MOVE_ACTIVE@"),
     "admission-lease-after-unlock": (ADMIT,
@@ -101,6 +110,8 @@ def route_wiring(source):
         require(guard is not None and guard.start() > call.end(),
                 declaration + " checked admission result")
         end = block_end(route, route.index("{", guard.start()))
+        require("ota_admission_error(req, admission);" in route[guard.end():end],
+                declaration + " sends panel busy feedback")
         require(bool(re.search(r"return\s+ESP_OK\s*;\s*}\s*$", route[guard.end():end])),
                 declaration + " unavailable admission returns")
         flash = list(re.finditer(
@@ -147,7 +158,7 @@ def snapshot(root):
 
 def run(root, out, mutation, raw, hashes, wiring_checks):
     source = raw["main/http_routes.c"].decode("utf-8").replace("\r\n", "\n")
-    helpers = {decl: function(source, decl) for decl in (ADMIT, RESTORE)}
+    helpers = {decl: function(source, decl) for decl in (EXPIRE, ADMIT, REJECTION, RESTORE)}
     if mutation:
         decl, before, after = MUTATIONS[mutation]
         helpers[decl] = mutate(helpers[decl], before, after)

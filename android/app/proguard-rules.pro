@@ -21,3 +21,14 @@
 # jmdns
 -dontwarn javax.jmdns.**
 -keep class javax.jmdns.** { *; }
+
+# LiteRT-LM uses JNI entry points and native callbacks.
+-keep class com.google.ai.edge.litertlm.** { *; }
+
+-keep class com.sun.jna.** { *; }
+-keep class org.vosk.** { *; }
+# JNA ships optional desktop window helpers. Vosk never calls those on Android.
+-dontwarn java.awt.Component
+-dontwarn java.awt.GraphicsEnvironment
+-dontwarn java.awt.HeadlessException
+-dontwarn java.awt.Window

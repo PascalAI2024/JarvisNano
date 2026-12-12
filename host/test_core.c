@@ -17,6 +17,7 @@
  * ordered command list; the tests assert (next_state, command list).
  */
 #include "unity.h"
+#include "../main/request_timing.h"
 #include "jr_core/session.h"
 #include "jr_core/turn_policy.h"
 #include "jr_core/monitors.h"
@@ -366,6 +367,36 @@ static void test_T09_capped_exponential(void)
     }
 }
 
+/* Start long after boot. Alternate dropped dials and setup timeouts, allowing
+ * each real backoff delay to pass without a single successful setup. */
+static void test_failed_setup_storm_parks_after_long_uptime(void)
+{
+    fake_clock_advance(60000);
+    jr_session_t s = step(sess_at_auto(JR_ST_IDLE), jr_event(JR_EV_USER_START)).next;
+    const uint32_t delays[] = { 1000, 2000, 4000, 8000, 16000, 16000 };
+    for (size_t i = 0; i < sizeof delays / sizeof delays[0]; ++i) {
+        TEST_ASSERT_EQUAL_INT(JR_ST_CONNECTING, s.phase);
+        jr_event_t failure = jr_event(JR_EV_TRANSPORT_CLOSED);
+        if (i % 2 != 0) {
+            s = step(s, jr_event(JR_EV_CONNECTED)).next;
+            TEST_ASSERT_EQUAL_INT(JR_ST_HANDSHAKING, s.phase);
+            fake_clock_advance(JR_HANDSHAKE_DEADLINE_MS);
+            failure = jr_event(JR_EV_STALE_DEADLINE);
+        }
+        jr_outcome_t r = step(s, failure);
+        TEST_ASSERT_EQUAL_INT(JR_ST_RECONNECTING, r.next.phase);
+        TEST_ASSERT_EQUAL_UINT16(i + 1, r.next.fail_count);
+        const jr_command_t *timer = find_cmd(&r.cmds, JR_CMD_SCHEDULE_BACKOFF);
+        TEST_ASSERT_NOT_NULL(timer);
+        TEST_ASSERT_EQUAL_UINT32(delays[i], timer->delay_ms);
+        fake_clock_advance(timer->delay_ms);
+        s = step(r.next, jr_event(JR_EV_BACKOFF_ELAPSED)).next;
+    }
+    jr_outcome_t parked = step(s, jr_event(JR_EV_TRANSPORT_CLOSED));
+    TEST_ASSERT_EQUAL_INT(JR_ST_BACKOFF, parked.next.phase);
+    TEST_ASSERT_FALSE(has_cmd(&parked.cmds, JR_CMD_SCHEDULE_BACKOFF));
+}
+
 /* T10 — a healthy (>=15s) session resets the backoff delay to 1000. */
 static void test_T10_healthy_uptime_resets(void)
 {
@@ -387,6 +418,32 @@ static void test_T10_healthy_uptime_resets(void)
     const jr_command_t *sb2 = find_cmd(&r2.cmds, JR_CMD_SCHEDULE_BACKOFF);
     TEST_ASSERT_NOT_NULL(sb2);
     TEST_ASSERT_EQUAL_UINT32(1000, sb2->delay_ms);
+    TEST_ASSERT_EQUAL_UINT16(1, r2.next.fail_count);
+
+    /* The next dial cannot borrow the preceding session's healthy uptime. */
+    fake_clock_advance(sb2->delay_ms);
+    jr_session_t dial = step(r2.next, jr_event(JR_EV_BACKOFF_ELAPSED)).next;
+    jr_outcome_t r3 = step(dial, jr_event(JR_EV_TRANSPORT_CLOSED));
+    const jr_command_t *sb3 = find_cmd(&r3.cmds, JR_CMD_SCHEDULE_BACKOFF);
+    TEST_ASSERT_NOT_NULL(sb3);
+    TEST_ASSERT_EQUAL_UINT32(2000, sb3->delay_ms);
+    TEST_ASSERT_EQUAL_UINT16(2, r3.next.fail_count);
+}
+
+/* Quota retries can keep scheduling a timer even when transient errors
+ * would park. Never wrap their counter back to a clean slate. */
+static void test_quota_retry_count_saturates(void)
+{
+    jr_session_t s = sess_at_auto(JR_ST_HANDSHAKING);
+    s.fail_count = UINT16_MAX;
+    jr_event_t error = jr_event(JR_EV_SERVER_ERROR);
+    error.error_kind = JR_ERRK_QUOTA;
+    jr_outcome_t r = step(s, error);
+    TEST_ASSERT_EQUAL_INT(JR_ST_BACKOFF, r.next.phase);
+    TEST_ASSERT_EQUAL_UINT16(UINT16_MAX, r.next.fail_count);
+    const jr_command_t *timer = find_cmd(&r.cmds, JR_CMD_SCHEDULE_BACKOFF);
+    TEST_ASSERT_NOT_NULL(timer);
+    TEST_ASSERT_EQUAL_UINT32(JR_QUOTA_COOLOFF_MS, timer->delay_ms);
 }
 
 /* T11 — self-heal without a tap: Reconnecting -> ... -> Live.Listening driven
@@ -1846,11 +1903,34 @@ static void test_arc_every_exit_dismisses_the_arcs(void)
     TEST_ASSERT_EQUAL_STRING("DismissChoices", jr_cmd_name(JR_CMD_DISMISS_CHOICES));
 }
 
+static void test_passive_telemetry_does_not_renew_realtime_power(void)
+{
+    TEST_ASSERT_FALSE(http_needs_boost(true, "/api/cockpit"));
+    TEST_ASSERT_FALSE(http_needs_boost(true, "/api/device/levels"));
+    TEST_ASSERT_TRUE(http_needs_boost(false, "/api/device/levels?volume=40"));
+    TEST_ASSERT_FALSE(http_needs_boost(true, "/api/device/health?timestamp=1"));
+    TEST_ASSERT_TRUE(http_needs_boost(true, "/api/cockpit/action"));
+    TEST_ASSERT_TRUE(http_needs_boost(false, "/api/cockpit"));
+    TEST_ASSERT_TRUE(http_needs_boost(true, "/api/display/snapshot.rgb565?rle=1"));
+    TEST_ASSERT_TRUE(http_needs_boost(false, "/api/ota/upload"));
+}
+
+static void test_phone_switch_preserves_reply_grace_across_wrap(void)
+{
+    TEST_ASSERT_FALSE(phone_request_due(0, 800));
+    TEST_ASSERT_FALSE(phone_request_due(100, 699));
+    TEST_ASSERT_TRUE(phone_request_due(100, 700));
+    TEST_ASSERT_FALSE(phone_request_due(UINT32_MAX - 299, 299));
+    TEST_ASSERT_TRUE(phone_request_due(UINT32_MAX - 299, 300));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
 
     /* --- original 11 (kept green) --- */
+    RUN_TEST(test_passive_telemetry_does_not_renew_realtime_power);
+    RUN_TEST(test_phone_switch_preserves_reply_grace_across_wrap);
     RUN_TEST(test_idle_connect_advances);
     RUN_TEST(test_happy_path_spine);
     RUN_TEST(test_death_routes_to_reconnecting);
@@ -1871,7 +1951,9 @@ int main(void)
     RUN_TEST(test_T07_userStop_only_path_to_Idle);
     RUN_TEST(test_T08_storm_parks);
     RUN_TEST(test_T09_capped_exponential);
+    RUN_TEST(test_failed_setup_storm_parks_after_long_uptime);
     RUN_TEST(test_T10_healthy_uptime_resets);
+    RUN_TEST(test_quota_retry_count_saturates);
     RUN_TEST(test_T11_self_heal_without_tap);
     RUN_TEST(test_T12_interrupted_without_generationComplete);
     RUN_TEST(test_T13_interrupted_in_speaking);

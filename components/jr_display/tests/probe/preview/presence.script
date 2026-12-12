@@ -1,0 +1,35 @@
+# A single conversation. All clock, audio and motion inputs are synthetic.
+scene home
+set glass auto
+set holo on
+set face idle
+tilt orbit 2250 330
+wait 1500
+
+# A tap, then a short question with a pause between phrases.
+tap 345 185
+wait 375
+set face listening
+wait 250
+set voice 155
+wait 1750
+set voice 0
+wait 375
+
+# Silent thinking and the gap before the first sample reaches the speaker.
+set face thinking
+wait 1375
+set face speaking
+wait 375
+set voice 236
+tilt orbit 3500 220
+wait 4500
+set voice 0
+wait 375
+
+# Return to listening, then deliberately close the microphone.
+set face listening
+wait 500
+set mute on
+set face muted
+wait 1500

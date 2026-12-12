@@ -17,7 +17,11 @@ import tempfile
 
 
 def extract_function(source: str, name: str) -> str:
-    start = source.index("static void " + name + "(")
+    match = re.search(r"^static (?:void|bool) " + re.escape(name) + r"\(", source,
+                      re.MULTILINE)
+    if not match:
+        raise AssertionError(f"missing production helper: {name}")
+    start = match.start()
     opening = source.index("{", start)
     # Ignore comments and literals while counting body braces. A future brace
     # inside a caption or comment must not silently truncate the tested body.
@@ -36,17 +40,20 @@ def extract_function(source: str, name: str) -> str:
 
 
 def validate_dispatch(source: str) -> None:
+    if source.count("shell_commit_mute();") != 3:
+        raise AssertionError("hold, operator hold and shade mute must supersede an earlier ARM")
+    if not re.search(r"case JR_DISPLAY_ACT_START_FOCUS:\s*case JR_DISPLAY_ACT_START_BREATHE:"
+                     r"\s*shell_start_preset\(shell_action, physical, \(uint32_t\)now\);", source):
+        raise AssertionError("production shortcut dispatch bypasses tested policy")
     swipe_start = source.index("bool style_changed")
     feedback_start = source.index("if (style_changed)", swipe_start)
     swipe_dispatch = source[swipe_start:feedback_start]
     swipe_dispatch = re.sub(r'/\*.*?\*/|//[^\n]*', '', swipe_dispatch,
                             flags=re.DOTALL)
-    # The final non-shade/non-horizontal branch must contain only the tested
-    # policy, followed by the existing shade-state publication.
+    # A single packed nav state is shared with BOOT and the paired API.
     if not re.search(
-        r'\}\s*else\s*\{\s*shell_vertical_navigation\(iev\.direction\);\s*\}'
-        r'\s*s_ui_shade_open\s*=\s*jr_display_nav_overlay\(\)\s*=='
-        r'\s*JR_DISPLAY_OVERLAY_SHADE\s*;\s*\Z', swipe_dispatch):
+        r'\}\s*else\s*\{\s*shell_vertical_navigation\(iev\.direction,\s*iev\.flags\);'
+        r'\s*\}\s*\Z', swipe_dispatch):
         raise AssertionError("production swipe dispatch bypasses tested policy")
     feedback_end = source.index('ESP_LOGI(TAG, "ui: nav overlay=%d"',
                                 feedback_start)
@@ -59,16 +66,41 @@ def validate_dispatch(source: str) -> None:
     if not re.fullmatch(r'case JR_DISPLAY_ACT_DISMISS:\s*shell_dismiss\(\);'
                         r'\s*break;\s*', dismiss_dispatch):
         raise AssertionError("production DISMISS dispatch bypasses tested policy")
+    voice = source[source.index("static void voice_task(void *arg)"):]
+    if not (voice.index("shell_apps_input(&iev, physical, (uint32_t)now)") <
+            voice.index("const bool double_tap =") <
+            voice.index("bool style_changed") < voice.index("shell_apps_tilt(")):
+        raise AssertionError("launcher must own input before Home and rim, tilt only after touch")
+    if not re.search(r"while \(input_next\(&s_app.input, &iev\)\) \{\s*"
+                     r"/\*.*?\*/\s*poll_tilt = true;\s*tilt_usable = false;", voice, re.DOTALL):
+        raise AssertionError("a queued touch must invalidate pending tilt")
+    if ("shell_flip_poll(fresh_imu ? &imu : NULL, (uint32_t)now);" not in voice or
+            "const bool fresh_imu = shell_imu_fresh(have_imu, &imu);" not in voice or
+            "const bool face_down = sim_flip > 0U || physical_face_down;" not in voice):
+        raise AssertionError("only physical fresh samples may change flip privacy")
+    if not re.search(r"if \(control == VOICE_CONTROL_DISARM\) \{\s*shell_owner_mute\(\);", voice):
+        raise AssertionError("owner mute must supersede flip mute")
 
 
 def run(root: Path, output: Path, mutation: str | None) -> int:
     source = (root / "main/main.c").read_text(encoding="utf-8")
     validate_dispatch(source)
     helpers = "\n\n".join(extract_function(source, name) for name in (
-        "shell_caption_space", "shell_vertical_navigation", "shell_dismiss"))
+        "shell_caption_space", "shell_vertical_navigation", "shell_dismiss",
+        "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "tilt_source",
+        "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
+        "shell_apps_swipe", "shell_apps_tap", "shell_apps_input", "shell_apps_tilt"))
+    axes = re.findall(r"^#define JR_TILT_IMU_[XY]_SIGN\s+[^\n]+", source, re.MULTILINE)
+    helpers = "\n".join(axes) + "\n" + helpers
+    app = (root / "main/app.h").read_text(encoding="utf-8")
+    for typename in ("desk_mode_req_t", "voice_control_request_t"):
+        end = app.index("} " + typename + ";") + len(typename) + 3
+        helpers = app[app.rindex("typedef ", 0, end):end] + "\n" + helpers
+    call = "static void desk_mode_apply_now(const desk_mode_req_t *, uint32_t, bool);"
+    helpers = helpers.replace("static void shell_start_preset(", call + "\nstatic void shell_start_preset(")
     if mutation == "detail-down-advances":
-        before = "jr_display_nav_down();\n        } else {\n            jr_display_nav_next();"
-        after = "jr_display_nav_next();\n        } else {\n            jr_display_nav_next();"
+        before = "jr_display_nav_down();\n        } else if ((flags & JR_INPUT_FLAG_TOP_EDGE)"
+        after = before.replace("jr_display_nav_down", "jr_display_nav_next")
         assert helpers.count(before) == 1
         helpers = helpers.replace(before, after)
     elif mutation == "dismiss-names-a-caption":
@@ -92,6 +124,8 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
         raise RuntimeError("no cc/gcc; use scripts/host-tests.sh Docker fallback")
     command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
                "-Wno-unused-function", "-D_GNU_SOURCE", str(generated),
+               str(root / "components/jr_core/src/timer.c"),
+               str(root / "components/jr_core/src/desk_mode.c"),
                str(root / "components/jr_display/src/hud_render.c"),
                str(root / "components/jr_display/src/showpiece_gfx.c"),
                str(root / "components/jr_display/src/glass3_ring.c"),
@@ -106,6 +140,8 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
     for include in (
         "components/jr_display/include", "components/jr_display/src",
         "components/jr_display/tests", "components/jr_ports/include",
+        "components/jr_core/include",
+        "components/jr_imu/include", "components/jr_probe/include",
         "components/jr_display/tests/probe/stubs",
     ):
         command += ["-I", str(root / include)]

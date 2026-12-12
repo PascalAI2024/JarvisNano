@@ -4,9 +4,9 @@
  * showpiece_gfx.h — Wave 4 showpiece procedural OLED renderers (pure C11).
  *
  * Three strip-invariant, fixed-point, zero-allocation, zero-libm renderers:
- *   1. Real-Time 3D Rotating Geodesic Hologram Engine (shared by REACTOR + JARVIS)
+ *   1. Audio-reactive voice wave (shared by REACTOR + JARVIS)
  *   2. WATCH:ORRERY (real J2000 astronomical planetarium + live synodic Moon phase)
- *   3. WATCH:REACTOR (32-bar radial audio spectrum + 3D holo core + HH:MM + pip)
+ *   3. WATCH:REACTOR (32-bar radial audio spectrum + voice wave core + HH:MM + pip)
  */
 #ifndef JR_DISPLAY_SHOWPIECE_GFX_H
 #define JR_DISPLAY_SHOWPIECE_GFX_H
@@ -23,13 +23,13 @@ extern "C" {
 #define JR_ORRERY_PLANETS 6
 
 typedef enum {
-    JR_HOLO_IDLE = 0,
-    JR_HOLO_LISTEN,
-    JR_HOLO_THINK,
-    JR_HOLO_SPEAK,
-    JR_HOLO_MUTED,
-    JR_HOLO_REACTOR,
-} jr_holo_mode_t;
+    JR_WAVE_IDLE = 0,
+    JR_WAVE_LISTEN,
+    JR_WAVE_THINK,
+    JR_WAVE_SPEAK,
+    JR_WAVE_MUTED,
+    JR_WAVE_REACTOR,
+} jr_wave_mode_t;
 
 typedef struct {
     uint32_t planet_q16[JR_ORRERY_PLANETS]; /* heliocentric screen angle, Q16 turns */
@@ -42,11 +42,11 @@ typedef struct {
 void jr_orrery_ephemeris(uint16_t year, uint8_t month, uint8_t day,
                          int hh, int mm, int ss, jr_orrery_eph_t *out);
 
-/* Real-time 3D rotating geodesic icosahedron + counter-rotating inner octahedron.
+/* Voice amplitude controls the envelope. Spectral energy bends the strands.
  * Strictly clipped to circle r <= max_r about (232.5, 232.5).
  * Pure fixed-point, strip-invariant across arbitrary [y0, y0+nrows). */
-void jr_showpiece_holo_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes,
-                            uint32_t now_ms, int max_r, jr_holo_mode_t mode,
+void jr_showpiece_wave_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes,
+                            uint32_t now_ms, int max_r, jr_wave_mode_t mode,
                             int tilt_x, int tilt_y,
                             const uint8_t bands[16], uint8_t amp, int strength);
 
@@ -61,7 +61,7 @@ void jr_showpiece_orrery_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes,
 
 /* WATCH:REACTOR live core inside dial_reactor.eaf's recessed chamber (r <= 122):
  * 32-bar radial electric-cyan spectrum (or harmonic breathing wave when idle),
- * central 3D geodesic hologram (r <= 72), crisp HH:MM readout, and r=120 seconds pip. */
+ * central 3D voice wave (r <= 60), crisp HH:MM readout, and r=120 seconds pip. */
 void jr_showpiece_reactor_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes,
                                uint32_t now_ms, int hh, int mm, int ss, int ms,
                                bool still, bool alive, int tilt_x, int tilt_y,

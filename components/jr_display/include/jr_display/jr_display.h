@@ -60,7 +60,12 @@ typedef enum {
     JR_DISPLAY_SURFACE_RESULT,
     JR_DISPLAY_SURFACE_CHOICE,
     JR_DISPLAY_SURFACE_CONSENT,
+    JR_DISPLAY_SURFACE_EXPRESSION,
 } jr_display_surface_kind_t;
+
+/* Expression names travel in title. The optional caption is body. */
+#define JR_DISPLAY_EXPRESSION_CAP 33U
+bool jr_display_expression_valid(const char *name);
 
 /* Bounded transient card supplied by a paired Android/Mac companion. Text is
  * deliberately short enough to remain readable on the 466 px round panel. */
@@ -218,8 +223,9 @@ esp_err_t jr_display_get_diag(jr_display_diag_t *out_diag);
 
 /* Software mirror of the exact byte-swapped RGB565 strips submitted to the
  * CO5300. This is deliberately labelled a mirror, not panel readback. The
- * buffer is allocated lazily in PSRAM and records for a bounded interval after
- * a consumer asks, avoiding a permanent render-bandwidth tax. */
+ * buffers are allocated lazily in PSRAM. Size is a pure query. Both get_info
+ * and copy_rgb565 request one coherent, fresh frame from the presenter. */
+size_t jr_display_snapshot_size(void);
 esp_err_t jr_display_snapshot_get_info(jr_display_snapshot_info_t *out_info);
 esp_err_t jr_display_snapshot_copy_rgb565(void *dst, size_t dst_size,
                                           jr_display_snapshot_info_t *out_info);
@@ -255,6 +261,10 @@ void jr_display_set_shell_state(bool shade_open, bool agent_active,
 esp_err_t jr_display_surface_present(const jr_display_surface_t *surface);
 void jr_display_surface_dismiss(void);
 bool jr_display_surface_is_active(void);
+bool jr_display_expression_active(void);
+/* Zero for input predating the last complete consent scan or while hidden. */
+uint32_t jr_display_consent_token(uint32_t emitted_ms);
+bool jr_display_canvas_visible(void);
 int jr_display_surface_hit_test(uint16_t x, uint16_t y);
 
 
@@ -423,7 +433,7 @@ typedef enum {
     JR_WATCH_SKELETON,     /* baked open movement; rose-gold lume hands */
     JR_WATCH_CELESTIAL,    /* baked star field; slim gold leaf hands */
     JR_WATCH_STYLE_ORRERY = 8,  /* baked midnight planetarium; real ephemeris & moon phase */
-    JR_WATCH_STYLE_REACTOR = 9, /* baked titanium/copper core; 32-bar spectrum & 3D holo */
+    JR_WATCH_STYLE_REACTOR = 9, /* baked titanium/copper core; 32-bar spectrum and voice wave */
     JR_WATCH_STYLE_COUNT = 10
 } jr_watch_style_t;
 
@@ -449,12 +459,19 @@ const char      *jr_display_watch_style_name(jr_watch_style_t style);
  * copied (caller keeps ownership) and converted to panel byte order once.
  * ttl_ms is clamped to (0, 300000]; 0 picks the 30 s default. A test pattern,
  * if set, still wins (diagnostics outrank decoration). Any-task safe.
- * Arrival and departure (clear or TTL expiry) crossfade with the face over
+ * Arrival and departure (clear or TTL expiry) fade through black over
  * ~400 ms render-side; a repeat show while already visible swaps content
  * without re-fading, so streamed updates stay immediate. */
 esp_err_t jr_display_canvas_show(const uint16_t *rgb565, size_t width,
                                  size_t height, uint32_t ttl_ms);
+/* Transfer a heap_caps-allocated frame directly to the renderer on success.
+ * On failure the caller retains ownership. The pixels may be byte-swapped. */
+esp_err_t jr_display_canvas_submit(uint16_t *rgb565, size_t width,
+                                   size_t height, uint32_t ttl_ms, uint32_t receipt_id);
+uint32_t jr_display_canvas_remaining_ms(void);
 void jr_display_canvas_clear(void);
+/* Reject a delayed clear if a newer frame owns the panel. Zero is unconditional. */
+bool jr_display_canvas_clear_if(uint32_t receipt_id);
 bool jr_display_canvas_active(void);
 
 /* CO5300 panel brightness 0..100. Safe to call from ANY task at ANY rate: this
@@ -506,7 +523,8 @@ bool jr_display_panel_is_off(void);
  * Edge controls are global; the vertical centre axis owns overlays:
  *
  *      left edge UP/DOWN  -> volume +/− from any screen.
- *      right edge DOWN/UP -> brightness +/− from any screen.
+ *      right edge UP/DOWN -> brightness +/− from any screen.
+ *      top edge DOWN      -> SHADE on a ring screen (detail closes first).
  *      centre swipe DOWN  -> next screen on the ring (endless).
  *      centre swipe UP    -> previous screen on the ring (endless).
  *      BOOT button tap    -> SHADE. A control surface must stay reachable when
@@ -670,6 +688,7 @@ typedef enum {
     JR_DISPLAY_OVERLAY_NONE = 0,
     JR_DISPLAY_OVERLAY_DETAIL,   /* swipe up:   this space's context sheet */
     JR_DISPLAY_OVERLAY_SHADE,    /* swipe down: the global control shade   */
+    JR_DISPLAY_OVERLAY_APPS,     /* Home launcher, one page of three rows   */
 } jr_display_overlay_t;
 
 /* What jr_display_hit() found under a tap. The display resolves geometry — it
@@ -684,6 +703,10 @@ typedef enum {
     JR_DISPLAY_ACT_VOLUME_DOWN,
     JR_DISPLAY_ACT_PRIVACY_TOGGLE,
     JR_DISPLAY_ACT_AQUARIUM,      /* Glass 3.7: top NANO REEF pill on shade */
+    JR_DISPLAY_ACT_BRIGHTNESS_UP,
+    JR_DISPLAY_ACT_BRIGHTNESS_DOWN,
+    JR_DISPLAY_ACT_START_FOCUS,
+    JR_DISPLAY_ACT_START_BREATHE,
 } jr_display_action_t;
 
 /* NAVIGATION. Call these from gesture routing; they are the whole state API.
@@ -701,6 +724,16 @@ void jr_display_nav_next(void);
 void jr_display_nav_prev(void);
 void jr_display_nav_up(void);
 void jr_display_nav_down(void);
+/* Idempotent from touch, BOOT and HTTP. Closing never changes a detail sheet. */
+void jr_display_nav_shade(bool open);
+/* Page -1 closes Apps. Nonnegative pages clamp to the last page.
+ * Apps hit: 0..8 item, -1 miss or still sliding, -2 close. */
+void jr_display_nav_apps(int page);
+int jr_display_apps_page(void);
+bool jr_display_apps_button_hit(int x, int y);
+int jr_display_apps_hit(int x, int y);
+/* Panel-only shade text for physical pairing. Zero clears the code. */
+void jr_display_pairing_code_set(uint32_t code);
 void jr_display_nav_home(void);   /* JARVIS, no overlay: the global escape */
 void jr_display_nav_set(jr_display_space_t space);
 
@@ -735,62 +768,26 @@ void jr_display_space_set_label(jr_display_space_t space, const char *headline,
 void jr_display_jarvis_set_session(bool linked, uint16_t turns,
                                    uint32_t elapsed_s);
 
-/* DESK focal object and detail: the active task. progress 0..100 drives the
- * ring; state tints it with the same palette as the agent rim. */
+/* DESK focal object and detail: the active task. Progress 0..100 drives the
+ * segmented bar or classic ring. Task titles use up to 19 display columns. */
 void jr_display_desk_set_task(const char *task, uint8_t progress,
                               jr_display_agent_state_t state);
 
-/* Live multi-step checklist for Cortex DESK space (lock-free).
+/* Live multi-step checklist for the Codex DESK space (lock-free).
  * leds[i]: 0=off, 1=pass(green), 2=working(violet), 3=wait(amber), 4=fail(red).
- * count == 0 reverts DESK rows to default STATE/DONE/LINK summary. */
+ * count == 0 hides the optional DESK checklist. */
 void jr_display_desk_set_steps(const char rows[3][20], const uint8_t leds[3], uint8_t count);
 
 /* jr_display_tools_set() is gone with the TOOLS screen; see ACTIVITY. */
 
 /* ---- firmware update, shell-wide ----------------------------------------
  *
- * An OTA is the one background job that can brick the device, so it does not
- * get a toast that scrolls away, and it does not live on a screen you have to
- * find. It rings on WHATEVER IS UP — the face at rest, the watch, any ring
- * screen — and it stays there through probation and rollback. It used to be
- * a citizen of a SETTINGS screen, and the updater had to navigate the glass
- * there before an upload was visible; that screen is gone, and the ring no
- * longer needs a home.
- *
- * This is deliberately STATUS, NOT CONTROL. The display renders what the
- * updater reports and never starts, confirms, or aborts anything: there is no
- * OTA hit target and no OTA member in jr_display_action_t, so no tap on a
- * progress ring can ever influence a flash write.
- *
- * Where it shows up:
- *
- *   - a progress ring at r140-154 on EVERY space: outside every focal object
- *     (r<=104) and the headline's worst-case glyph corner (r131.5), inside
- *     JR_DISPLAY_SAFE_R, and — like every shell primitive — clipped to
- *     JR_DISPLAY_SHELL_R_MAX, so it cannot reach the battery rim, the gold
- *     privacy ring, or the choice arcs. It is drawn AFTER the watch, so the
- *     dial's clear cannot wipe it, and at the focal layer's own weight, so it
- *     yields to an open sheet or shade exactly as a focal object does.
- *   - two rows of the STATUS detail sheet: UPDATE and SLOT. Status is where a
- *     worried owner looks for "can this device survive a flash".
- *
- * IDLE and VALID are the two HEALTHY RESTING states and draw NO ring at all,
- * so a device with nothing to report keeps a quiet glass — JARVIS at rest
- * stays bit-identical — and the facts stay one tap away, in the STATUS sheet.
- * Every other state rings.
- *
- * ARC SEMANTICS. percent drives the arc for RECEIVING only. PREFLIGHT draws
- * an empty track (armed, nothing written yet) and every other ringing state
- * draws a FULL ring in its own colour, because a half-filled ring would imply
- * progress that is not happening.
- *
- *      PREFLIGHT    dim cyan, empty track   checks running
- *      BLOCKED      amber, full             refused; nothing was written
- *      RECEIVING    cyan, percent           writing the target slot
- *      PROBATION    mint, full              new image up, not yet confirmed
- *      VALID        (no ring)               confirmed good
- *      ROLLED_BACK  amber, full             reverted to the previous slot
- *      FAILED       red, full
+ * Update state is sampled once per display scan. Active phases take over
+ * the entire panel, including the clock, shade and any pending device card.
+ * Only RECEIVING uses percent. IDLE and VALID return to the previous screen.
+ * This screen cannot start, approve or cancel an update. Readiness and the
+ * current slot are also available on the STATUS detail sheet.
+ * Two unknown slots (0xff) designate an art transfer during an upload.
  *
  * SLOTS are partition indices, 0 or 1; anything else means unknown and
  * renders as "?". active_slot is what is running now, target_slot is what an
@@ -813,9 +810,13 @@ typedef enum {
     JR_DISPLAY_OTA_PROBATION,    /* booted the new image, not yet confirmed */
     JR_DISPLAY_OTA_VALID,        /* confirmed good; the healthy resting end */
     JR_DISPLAY_OTA_FAILED,
-    JR_DISPLAY_OTA_ROLLED_BACK,  /* reverted; keep LAST (range clamp)       */
+    JR_DISPLAY_OTA_ROLLED_BACK,  /* reverted                                */
+    JR_DISPLAY_OTA_VERIFYING,    /* all bytes written, checking the image   */
+    JR_DISPLAY_OTA_REBOOTING,    /* boot slot selected; keep LAST           */
 } jr_display_ota_state_t;
 
+/* Touch input must never reach a screen hidden by an update. */
+bool jr_display_update_visible(void);
 void jr_display_ota_set(jr_display_ota_state_t state, uint8_t percent,
                         uint8_t active_slot, uint8_t target_slot,
                         bool preflight_ok);
@@ -891,7 +892,7 @@ bool jr_display_get_hbm(void);
 void jr_display_get_te_stats(bool *enabled, uint32_t *waits, uint32_t *timeouts);
 
 /* Wave 4: Showpiece graphics engine — live 16-band audio spectrum, astronomical
- * calendar date (YYYY-MM-DD) for WATCH:ORRERY, and 3D Geodesic Hologram toggle.
+ * calendar date (YYYY-MM-DD) for WATCH:ORRERY, and Home voice wave toggle (legacy holo wire name).
  * All four functions are lock-free and safe to call from any task. */
 void jr_display_spectrum_set(const uint8_t bands[16]);
 void jr_display_date_set_ymd(uint16_t year, uint8_t month, uint8_t day);
@@ -991,6 +992,8 @@ typedef struct {
 
 void jr_display_aquarium_set(const jr_display_aq_state_t *st);
 bool jr_display_aquarium_active(void);
+/* The renderer has reached the tank and no modal has since taken focus. */
+bool jr_display_aquarium_visible(void);
 void jr_display_aquarium_tap(uint16_t x, uint16_t y);
 void jr_display_aquarium_shake(void);
 

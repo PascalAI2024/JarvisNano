@@ -13,6 +13,8 @@ components/gen_bmgr_codes/
 .ccache/
 managed_components/
 dependencies.lock
+# Keep only the firmware release graph. Subprojects resolve independently.
+!/dependencies.lock
 sdkconfig
 sdkconfig.old
 sdkconfig.ci

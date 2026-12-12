@@ -93,12 +93,12 @@ def main() -> int:
                 raise SystemExit(f"invalid license text: {license_path}")
             digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
             provenance = (
-                f"UPSTREAM: {upstream_url}\\n" if upstream_url else ""
+                f"UPSTREAM: {upstream_url}\n" if upstream_url else ""
             )
             sections.append(
-                f"COMPONENT: {name}\\nVERSION: {version}\\n"
-                f"SOURCE: {license_path.relative_to(ROOT)}\\n{provenance}"
-                f"SHA256: {digest}\\n\\n{body}"
+                f"COMPONENT: {name}\nVERSION: {version}\n"
+                f"SOURCE: {license_path.relative_to(ROOT).as_posix()}\n{provenance}"
+                f"SHA256: {digest}\n\n{body}"
             )
 
     if missing:

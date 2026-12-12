@@ -169,6 +169,7 @@ static bool sleep_usb_absence_known(void)
 
 static bool sleep_owner_active(void)
 {
+    if (phone_request_pending()) return true;
     const bool updating = atomic_load(&s_ota_active);
     const bool leased = operator_lease_active(
         (uint32_t)(esp_timer_get_time() / 1000));

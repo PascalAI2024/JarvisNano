@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run every host test suite. One command, so none can be forgotten.
 #
-# This exists because one was. jr_display had TWO suites — jr_display_hud_tests
-# (the procedural renderer) and jr_display_shell_tests (the spatial shell) — and
+# This exists because one was. jr_display had TWO suites â€” jr_display_hud_tests
+# (the procedural renderer) and jr_display_shell_tests (the spatial shell) â€” and
 # only the first was being run. Eight failures sat green-looking across several
 # commits, hiding a real defect: the nav word's space field was two bits wide,
 # so three of the seven ring screens were unreachable.
@@ -11,18 +11,24 @@
 # runs is worse than no suite, because it looks like coverage. Add new suites
 # HERE, not to a habit.
 #
-# The twenty-three suites, in the order they run:
+# Host suites, in the order they run:
 #   jr_display_hud_tests      components/jr_display/tests   procedural renderer
 #   jr_display_shell_tests    components/jr_display/tests   spatial shell
+#   jr_display_aquarium_tests components/jr_display/tests   tank motion, pursuit and bites
 #   jr_display_frame_tests    components/jr_display/tests   whole-frame hashes: no pixel moved
+#   jr_display_expression_tests components/jr_display/tests reaction timing and strip rendering
+#   jr_display_canvas_tests   components/jr_display/tests   image ownership across display scans
 #   jr_display_companion_tests components/jr_display/tests  portable Rest policy
 #   jr_display_glass_tests    components/jr_display/tests   AA type, discs, rings, arcs, glows
 #   jr_display_icon_tests     components/jr_display/tests   the icon set: ink, box, clip, alpha
+#   jr_display_glass3_ring_tests components/jr_display/tests Glass 3 ring
+#   jr_display_glass3_screens_tests components/jr_display/tests Glass 3 screens
 #   jr_display_board_tests    components/jr_display/tests   production panel transport
 #   jr_display_quiet_vendor_tests components/jr_display/tests pinned playback and frame retry
 #   jr_main_shell_tests       main/tests/                   production input routing
 #   jr_charge_http_tests      main/tests/                   actual paired charge handler
 #   jr_display_http_tests     main/tests/                   actual transfer timing JSON
+#   jr_aquarium_http_tests    main/tests/                   paired feeding and mirror coordinates
 #   jr_companion_main_tests   main/tests/                   actual companion orchestration
 #   jr_companion_integration_tests main/tests/              orchestration to actual renderer
 #   jr_power_sleep_tests      main/tests/                   actual sleep entry coordinator
@@ -39,7 +45,7 @@
 # A suite must run a positive number of tests to pass; "0 Tests" is a failure,
 # and a run in which nothing ran at all exits 2.
 #
-# No C compiler on PATH (a Windows desk)? With Docker present the seven C suites
+# No C compiler on PATH (a Windows desk)? With Docker present the C suites
 # re-run inside the jarvisnano-hosttests image (gcc:14 + cmake + ninja +
 # python3, built from scripts/host-tests.Dockerfile on first use); the Python
 # suite runs natively either way. docs/reference/build-toolchain.md has the
@@ -75,7 +81,7 @@ fail() {  # name reason
 
 have_cc() { command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; }
 
-# python3 first, then python — but only one that actually runs (the Windows
+# python3 first, then python â€” but only one that actually runs (the Windows
 # Store ships a `python3` stub that opens a shop window instead).
 pick_python() {
     local p
@@ -183,7 +189,13 @@ run_c_suites() {
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
         jr_display_shell_tests "$ROOT/components/jr_display/tests/build/jr_display_shell_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
+        jr_display_aquarium_tests "$ROOT/components/jr_display/tests/build/jr_display_aquarium_tests"
+    run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
         jr_display_frame_tests "$ROOT/components/jr_display/tests/build/jr_display_frame_tests"
+    run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
+        jr_display_expression_tests "$ROOT/components/jr_display/tests/build/jr_display_expression_tests"
+    run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
+        jr_display_canvas_tests "$ROOT/components/jr_display/tests/build/jr_display_canvas_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
         jr_display_companion_tests "$ROOT/components/jr_display/tests/build/jr_display_companion_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build"         jr_display_glass_tests "$ROOT/components/jr_display/tests/build/jr_display_glass_tests"
@@ -195,6 +207,7 @@ run_c_suites() {
     run_main_shell_suite
     run_charge_http_suite
     run_production_python_c_suite jr_display_http_tests main/tests/test_display_http.py
+    run_production_python_c_suite jr_aquarium_http_tests main/tests/test_aquarium_http.py
     run_production_python_c_suite jr_companion_main_tests main/tests/test_companion_main.py
     run_production_python_c_suite jr_companion_integration_tests main/tests/test_companion_integration.py
     run_production_python_c_suite jr_power_sleep_tests main/tests/test_power_sleep.py
@@ -265,7 +278,7 @@ fi
 if have_cc; then
     run_c_suites
 elif command -v docker >/dev/null 2>&1; then
-    echo "no cc/gcc on PATH — running the C suites in the $IMAGE container"
+    echo "no cc/gcc on PATH â€” running the C suites in the $IMAGE container"
     run_c_suites_in_docker "$@"
 else
     fail "c-suites" "no cc/gcc and no docker on PATH"
@@ -278,7 +291,7 @@ echo
 # failures, and "did anything fail?" reads that as success.
 printf "suites run: %d   failed: %d\n" "$suites_run" "$suites_failed"
 if [ "$suites_run" -eq 0 ]; then
-    printf "${RED}NOTHING RAN — that is a failure, not a pass${NC}\n"; exit 2
+    printf "${RED}NOTHING RAN â€” that is a failure, not a pass${NC}\n"; exit 2
 fi
 if [ "$suites_failed" -ne 0 ]; then
     printf "${RED}failing:%s${NC}\n" "$failed_names"; exit 1

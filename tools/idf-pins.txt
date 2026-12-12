@@ -5,20 +5,20 @@
 # the versions it must resolve, not a second build procedure.
 
 # --- ESP-IDF ---------------------------------------------------------------
-esp-idf                              == v5.5.4  # espressif/idf:v5.5.4
+esp-idf                              == v5.5.6  # espressif/idf:v5.5.6
 
 # --- Python tools installed inside the build container ---------------------
-idf-component-manager                == 2.4.10
-esp-bmgr-assist                       == 0.5.0
+idf-component-manager                == 2.5.3
+esp-bmgr-assist                       == 0.6.0
 
 # --- Managed components; authority: main/idf_component.yml -----------------
-espressif/esp_board_manager           == 0.5.15
-espressif/esp_lcd_co5300              == 2.1.0
+espressif/esp_board_manager           == 0.6.1
+espressif/esp_lcd_co5300              == 2.2.0
 espressif/esp_lcd_touch              == 1.2.1
 waveshare/esp_lcd_touch_cst9217       == 2.0.0
-espressif/esp-sr                      == 2.4.6
-espressif/esp_codec_dev               == 1.5.11
-espressif/esp_websocket_client        == 1.7.0
+espressif/esp-sr                      == 2.6.2
+espressif/esp_codec_dev               == 1.6.2
+espressif/esp_websocket_client        == 1.8.0
 espressif2022/esp_emote_gfx           == 3.0.2
 
 # --- Canonical commands ----------------------------------------------------

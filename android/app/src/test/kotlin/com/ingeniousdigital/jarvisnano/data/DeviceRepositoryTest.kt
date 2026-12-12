@@ -1,6 +1,7 @@
 package com.ingeniousdigital.jarvisnano.data
 
 import com.ingeniousdigital.jarvisnano.discovery.Discovery
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -137,6 +138,54 @@ class DeviceRepositoryTest {
         // throw it away and leave the UI blank until the next poll.
         assertEquals("Listening", repository.cockpit.value?.voice?.phase)
         assertEquals("192.0.2.80", repository.cockpit.value?.network?.ip)
+    }
+
+    @Test
+    fun switchingHostsWithdrawsThePreviousSnapshotBeforeProbing() = testScope.runTest {
+        server.enqueue(MockResponse().setBody(cockpitBody()))
+        repository.setManualHost(host())
+        awaitBackgroundCompletion { repository.connection.value is ConnectionState.Connected }
+        assertEquals("Listening", repository.cockpit.value?.voice?.phase)
+
+        // Keep both hosts on the same local mock server.
+        val alias = if (server.hostName == "localhost") "127.0.0.1" else "localhost"
+        server.enqueue(MockResponse().setResponseCode(403))
+        repository.setManualHost("$alias:${server.port}")
+        assertEquals(null, repository.cockpit.value)
+        awaitBackgroundCompletion { repository.connection.value is ConnectionState.Failed }
+        assertEquals(null, repository.cockpit.value)
+    }
+
+    @Test
+    fun unpairedCollectorWakesOnSelectionAndSharesTheManualProbe() = testScope.runTest {
+        val phases = mutableListOf<String>()
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            repository.observeCockpit().collect { phases += it.voice.phase }
+        }
+        // Select a device between polling ticks. The manual probe is the first sample.
+        testScheduler.advanceTimeBy(37_500)
+        assertEquals(0, server.requestCount)
+        server.enqueue(MockResponse().setBody(cockpitBody(phase = "Listening")))
+        server.enqueue(MockResponse().setBody(cockpitBody(phase = "Speaking")))
+        repository.setManualHost(host())
+        awaitBackgroundCompletion { phases.isNotEmpty() }
+        assertEquals(listOf("Listening"), phases)
+        testScheduler.advanceTimeBy(DeviceRepository.POLL_INTERVAL_MS)
+        assertEquals(1, server.requestCount)
+        awaitBackgroundCompletion { phases.size == 2 }
+        assertEquals(listOf("Listening", "Speaking"), phases)
+        assertEquals(2, server.requestCount)
+
+        job.cancel()
+        testScheduler.advanceTimeBy(60_000)
+        assertEquals(2, server.requestCount)
+
+        // A fresh foreground collector must refresh immediately, even with cached data.
+        server.enqueue(MockResponse().setBody(cockpitBody(phase = "Idle")))
+        val resume = launch { phases += repository.observeCockpit().first().voice.phase }
+        awaitBackgroundCompletion { resume.isCompleted }
+        assertEquals("Idle", phases.last())
+        assertEquals(3, server.requestCount)
     }
 
     @Test

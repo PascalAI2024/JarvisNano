@@ -52,18 +52,29 @@ int main(int argc, char **argv)
         return 2;
     }
     const int volume = argc > 2 ? atoi(argv[2]) : 100;
-    static const char *const names[JR_CUE_KIND_COUNT] =
-        { "tick", "confirm", "dismiss", "limit" };
+    static const char *const names[JR_CUE_EXPRESSION] =
+        { "tick", "confirm", "dismiss", "limit", "scrub", "mode", "mute-on", "mute-off" };
     static int16_t pcm[JR_CUE_MAX_SAMPLES];
 
     printf("owner volume %d\n", volume);
     printf("%-8s %8s %8s %9s %6s %6s %9s\n",
            "cue", "ms", "samples", "peak dBFS", "first", "last", "max step");
     for (int k = 0; k < JR_CUE_KIND_COUNT; ++k) {
+        char key[40];
+        const char *name;
+        if (k < JR_CUE_EXPRESSION) {
+            name = names[k];
+        } else {
+            int idx = k - JR_CUE_EXPRESSION;
+            snprintf(key, sizeof key, "%s%s",
+                     jr_expression_prefix((ex_style_t)(idx / JR_EX_MOODS)),
+                     jr_expression_mood((ex_mood_t)(idx % JR_EX_MOODS)));
+            name = key;
+        }
         const uint16_t amp = jr_cue_amplitude_permille((jr_cue_kind_t)k, volume);
         const size_t n = jr_cue_render((jr_cue_kind_t)k, amp, pcm, JR_CUE_MAX_SAMPLES);
         if (n == 0u) {
-            fprintf(stderr, "render failed for %s\n", names[k]);
+            fprintf(stderr, "render failed for %s\n", name);
             return 1;
         }
         int peak = 0, step = 0;
@@ -72,12 +83,12 @@ int main(int argc, char **argv)
             if (i > 0u && abs(pcm[i] - pcm[i - 1u]) > step) step = abs(pcm[i] - pcm[i - 1u]);
         }
         char path[512];
-        snprintf(path, sizeof path, "%s/cue-%s.wav", argv[1], names[k]);
+        snprintf(path, sizeof path, "%s/cue-%s.wav", argv[1], name);
         if (write_wav(path, pcm, n) != 0) {
             fprintf(stderr, "cannot write %s\n", path);
             return 1;
         }
-        printf("%-8s %8.1f %8zu %9.2f %6d %6d %9d\n", names[k],
+        printf("%-8s %8.1f %8zu %9.2f %6d %6d %9d\n", name,
                1000.0 * (double)n / (double)JR_CUE_SAMPLE_RATE_HZ, n,
                20.0 * log10((double)peak / 32768.0), pcm[0], pcm[n - 1u], step);
     }

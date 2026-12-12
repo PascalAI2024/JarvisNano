@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * aquarium_gfx.h — 466x466 Procedural OLED "Nano Reef" Virtual Aquarium
- * Renderer & Fixed-Point Physics Engine (pure C11, zero heap, zero libm).
+ * Renderer & Fixed-Point Physics Engine (integer C11, zero libm).
  *
  * 100% strip-invariant across arbitrary [y0, y0 + nrows) slices, strictly
  * clipped inside r <= JR_AQ_R_CLIP (213 < JR_DISPLAY_SHELL_R_MAX 214) so the
@@ -34,13 +34,18 @@ extern "C" {
 #define JR_AQ_MAX_RIPPLES    4
 #define JR_AQ_MAX_BUBBLES   32
 
+/* Render task only. Reserve the simulation on the first eligible frame.
+ * On failure keep the underlying screen visible, without draining input.
+ * Later strips only check readiness. Host builds use static storage. */
+JR_AQ_API bool jr_aquarium_ready(bool first_strip, uint32_t now_ms);
+
 /* Advance simulation by one frame (call ONCE per frame at y1 == 0).
  * tilt_x, tilt_y are shaped IMU lean in [-256..+256] (JR_TILT_FULL). */
 JR_AQ_API void jr_aquarium_step(uint32_t now_ms, int tilt_x, int tilt_y,
                                 const jr_display_aq_state_t *state);
 
-/* Drop 3 golden sinking food pellets and spawn an expanding water ripple ring
- * at (x, y). Clamped smoothly inside the water bowl. */
+/* Drop three pellets and spawn a ripple at (x, y), clamped to the bowl.
+ * Fish chase separate pellets and show a rising heart after each bite. */
 JR_AQ_API void jr_aquarium_tap(uint16_t x, uint16_t y);
 
 /* Spawn +14 burst air bubbles and send fish into a 1.2s playful dart swirl. */

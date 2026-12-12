@@ -143,6 +143,17 @@ size_t jr_gemini_declared_fn_count(const jr_gemini_config_t *cfg)
     return n;
 }
 
+/* Models whose setup must carry NO thinkingConfig. gemini-3.8-live rejects it.
+ * gemini-4-live runs fast when thinkingLevel is absent (or MINIMAL); LOW and
+ * above select its deeper mode, which needs NON_BLOCKING function declarations
+ * this firmware does not make. Omitting the field keeps the voice loop in fast
+ * mode whatever cfg->thinking_level holds. */
+static bool model_omits_thinking_config(const char *model)
+{
+    return strcmp(model, "models/gemini-4-live") == 0 ||
+           strcmp(model, "models/gemini-3.8-live") == 0;
+}
+
 char *jr_gemini_build_setup(const jr_gemini_config_t *cfg)
 {
     cJSON *root = cJSON_CreateObject();
@@ -157,8 +168,7 @@ char *jr_gemini_build_setup(const jr_gemini_config_t *cfg)
     cJSON *gc = cJSON_AddObjectToObject(setup, "generationConfig");
     cJSON *rm = cJSON_AddArrayToObject(gc, "responseModalities");
     cJSON_AddItemToArray(rm, cJSON_CreateString("AUDIO"));
-    /* gemini-3.8-live rejects thinkingConfig; it must be omitted. */
-    if (strcmp(model, "models/gemini-3.8-live") != 0) {
+    if (!model_omits_thinking_config(model)) {
         cJSON *tcfg = cJSON_AddObjectToObject(gc, "thinkingConfig");
         cJSON_AddStringToObject(tcfg, "thinkingLevel",
                                 (cfg && cfg->thinking_level) ? cfg->thinking_level : "low");
@@ -841,9 +851,10 @@ static char *txq_alloc(size_t len)
 
 /* Enqueue a (possibly partial) frame; drop-newest at the bounded depth, on
  * oversize input, or on allocation failure. */
-static void txq_enqueue(jr_gemini_client_t *c, const char *data, size_t len)
+static void txq_enqueue(jr_gemini_client_t *c, const char *data, size_t len,
+                        size_t limit)
 {
-    if (len > JR_GEMINI_TXQ_SLOT || c->depth == JR_GEMINI_TXQ_DEPTH) {
+    if (len > limit || c->depth == JR_GEMINI_TXQ_DEPTH) {
         c->live.tx_drops++;
         return;
     }
@@ -923,7 +934,8 @@ void jr_gemini_reset_tx(jr_gemini_client_t *c)
     c->live.consecutive_tx_failures = 0;
 }
 
-jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t len)
+static jr_err_t send_frame(jr_gemini_client_t *c, const char *json, size_t len,
+                           size_t retry_limit)
 {
     /* Drain anything buffered first so frame ORDER is preserved. */
     jr_err_t fr = jr_gemini_flush(c);
@@ -932,7 +944,7 @@ jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t le
     }
     if (c->depth > 0) {
         /* still blocked — buffer behind the pending frames (drop-newest if full) */
-        txq_enqueue(c, json, len);
+        txq_enqueue(c, json, len, retry_limit);
         feed_tx(c, JR_ERR_WOULD_BLOCK);
         return JR_ERR_WOULD_BLOCK;
     }
@@ -948,16 +960,16 @@ jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t le
             feed_tx(c, JR_ERR_FAIL);
             return JR_ERR_CLOSED;
         }
-        txq_enqueue(c, json + r.sent, len - r.sent);
+        txq_enqueue(c, json + r.sent, len - r.sent, retry_limit);
         feed_tx(c, JR_ERR_WOULD_BLOCK);
         return JR_ERR_WOULD_BLOCK;
     case JR_WS_TX_WOULD_BLOCK:
-        txq_enqueue(c, json, len);
+        txq_enqueue(c, json, len, retry_limit);
         feed_tx(c, JR_ERR_WOULD_BLOCK);
         return JR_ERR_WOULD_BLOCK;
     case JR_WS_TX_SOFT_FAIL:
         /* Preserve transient failures; queue-full/OOM increments tx_drops. */
-        txq_enqueue(c, json, len);
+        txq_enqueue(c, json, len, retry_limit);
         feed_tx(c, JR_ERR_FAIL);
         return JR_ERR_WOULD_BLOCK;
     case JR_WS_TX_CLOSED:
@@ -966,6 +978,28 @@ jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t le
         return JR_ERR_CLOSED;
     }
     return JR_ERR_FAIL;   /* unreachable */
+}
+
+jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t len)
+{
+    return send_frame(c, json, len, JR_GEMINI_TXQ_SLOT);
+}
+
+jr_err_t jr_gemini_send_setup(jr_gemini_client_t *c, const jr_gemini_config_t *cfg)
+{
+    /* Setup must be first on the new connection. Its catalog exceeds one
+     * audio slot. Allow one larger retry, keeping the audio queue bounded. */
+    if (c->depth != 0U) { return JR_ERR_FAIL; }
+    char *setup = jr_gemini_build_setup(cfg);
+    if (!setup) { return JR_ERR_NO_MEM; }
+    size_t len = strlen(setup);
+    jr_err_t r = len <= JR_GEMINI_SETUP_MAX
+        ? send_frame(c, setup, len, JR_GEMINI_SETUP_MAX) : JR_ERR_FAIL;
+    free(setup);
+    if (r == JR_ERR_WOULD_BLOCK) {
+        return c->depth == 1U ? JR_OK : JR_ERR_NO_MEM;
+    }
+    return r;
 }
 
 static void emit_neutral(jr_gemini_client_t *c, const jr_gemini_event_t *ge)
@@ -1101,12 +1135,7 @@ static jr_err_t rvc_connect(void *ctx)
     c->live.socket_open = true;
     /* Setup is a Gemini protocol detail hidden behind the neutral port: the
      * neutral consumer only sees SETUP_COMPLETE later. */
-    char *setup = jr_gemini_build_setup(&c->cfg);
-    if (!setup) { return JR_ERR_NO_MEM; }
-    jr_err_t r = jr_gemini_send_frame(c, setup, strlen(setup));
-    free(setup);
-    /* A would-block on setup is backpressure (buffered) — still success. */
-    return (r == JR_ERR_CLOSED) ? JR_ERR_CLOSED : JR_OK;
+    return jr_gemini_send_setup(c, &c->cfg);
 }
 
 static jr_err_t rvc_send_audio(void *ctx, const jr_pcm_t *frame, size_t samples)

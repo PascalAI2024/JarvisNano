@@ -176,6 +176,13 @@ static jr_command_t mk_diag(const char *reason, jr_event_kind_t et, jr_error_kin
 
 /* ---------------------- ReconnectPolicy (§5.1) --------------------------- */
 
+/* Both the next delay and the count carried into the next attempt must
+ * start fresh after the same healthy session. */
+static uint16_t retry_streak(uint16_t fail_count, uint64_t uptime_ms)
+{
+    return uptime_ms >= JR_HEALTHY_UPTIME_MS ? 0 : fail_count;
+}
+
 jr_reconnect_decision_t jr_reconnect_policy(uint16_t fail_count,
                                             uint64_t last_success_uptime_ms,
                                             jr_error_kind_t error_kind)
@@ -193,10 +200,7 @@ jr_reconnect_decision_t jr_reconnect_policy(uint16_t fail_count,
         return r;
     }
 
-    /* A healthy session (>= 15 s uptime) earns a clean slate: effective 0. */
-    uint16_t effective = (last_success_uptime_ms >= JR_HEALTHY_UPTIME_MS)
-                             ? 0
-                             : fail_count;
+    uint16_t effective = retry_streak(fail_count, last_success_uptime_ms);
     if (effective >= JR_PARK_AFTER) {
         r.delay_ms = 0;                      /* storm -> park for a human tap   */
         r.should_park = true;
@@ -222,7 +226,9 @@ static jr_outcome_t death(jr_session_t s, jr_error_kind_t ek,
     jr_cmd_list_t *L = &o.cmds;
     s.goaway_pending = false;   /* a deferral never survives its session */
 
-    uint64_t uptime = now - s.last_success_ts;
+    /* Until setupComplete, last_success_ts belongs to the previous socket
+     * or is zero. Counting that time keeps failed dials on a 1 s retry loop. */
+    const uint64_t uptime = jr_state_is_live(s.phase) ? now - s.last_success_ts : 0;
     jr_reconnect_decision_t p = jr_reconnect_policy(s.fail_count, uptime, ek);
 
     push(L, mk(JR_CMD_MUTE_DAC_NOW));
@@ -245,7 +251,10 @@ static jr_outcome_t death(jr_session_t s, jr_error_kind_t ek,
     }
     push(L, mk_diag("death", trigger, ek));  /* load-bearing: carries error_kind*/
 
-    s.fail_count = (uint16_t)(s.fail_count + 1);
+    s.fail_count = retry_streak(s.fail_count, uptime);
+    if (s.fail_count < UINT16_MAX) {
+        s.fail_count++;
+    }
     s.ask_call_id = 0;                       /* the ask dies with the session   */
     s.ask_call_id_text = NULL;
     s.ask_tool_name = NULL;

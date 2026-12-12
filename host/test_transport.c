@@ -53,11 +53,43 @@ static void test_setup_model_pinned(void)
     cJSON *model = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "setup"), "model");
     TEST_ASSERT_TRUE(cJSON_IsString(model));
     TEST_ASSERT_EQUAL_STRING(JR_GEMINI_MODEL_PRIMARY, model->valuestring);
-    TEST_ASSERT_EQUAL_STRING("models/gemini-3.8-live", model->valuestring);
-    /* gemini-3.8-live: thinkingConfig must be omitted. */
+    TEST_ASSERT_EQUAL_STRING("models/gemini-4-live", model->valuestring);
+    /* gemini-4-live: thinkingConfig must be omitted (fast mode). */
     cJSON *gc = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "setup"), "generationConfig");
     TEST_ASSERT_NULL(cJSON_GetObjectItem(gc, "thinkingConfig"));
     cJSON_Delete(root);
+    free(j);
+}
+
+/* The fallback is the previous Live model; pinned so a change is deliberate. */
+static void test_model_fallback_pinned(void)
+{
+    TEST_ASSERT_EQUAL_STRING("models/gemini-3.8-live", JR_GEMINI_MODEL_FALLBACK);
+}
+
+/* gemini-4-live and gemini-3.8-live take no thinkingConfig even when the caller
+ * sets thinking_level: LOW and above select 4 Live's deeper mode, and 3.8 Live
+ * rejects the field. A model that predates them keeps the nested "low" default. */
+static void test_setup_thinking_config_by_model(void)
+{
+    static const char *const fast[] = { "models/gemini-4-live", "models/gemini-3.8-live" };
+    for (size_t i = 0; i < sizeof fast / sizeof fast[0]; i++) {
+        jr_gemini_config_t cfg = manual_cfg();
+        cfg.model = fast[i];
+        cfg.thinking_level = "low";
+        char *j = jr_gemini_build_setup(&cfg);
+        TEST_ASSERT_NOT_NULL(j);
+        TEST_ASSERT_NULL(strstr(j, "thinkingConfig"));
+        TEST_ASSERT_NULL(strstr(j, "thinkingLevel"));
+        TEST_ASSERT_NULL(strstr(j, "thinkingBudget"));
+        free(j);
+    }
+
+    jr_gemini_config_t legacy = manual_cfg();
+    legacy.model = "models/gemini-3.1-flash-live-preview";
+    char *j = jr_gemini_build_setup(&legacy);
+    TEST_ASSERT_NOT_NULL(j);
+    TEST_ASSERT_NOT_NULL(strstr(j, "\"thinkingConfig\":{\"thinkingLevel\":\"low\"}"));
     free(j);
 }
 
@@ -634,6 +666,33 @@ static void test_build_tool_response_preserves_original_id(void)
  *  FRAMER — would-block as backpressure (the load-bearing win)          *
  * ===================================================================== */
 
+static void test_large_setup_retained_once(void)
+{
+    fake_ws_t f; fake_ws_init(&f); f.state = JR_WS_OPEN; f.send_mode = FWS_WOULD_BLOCK;
+    jr_gemini_config_t cfg = manual_cfg();
+    char persona[16384];
+    memset(persona, 'x', sizeof persona - 1);
+    persona[sizeof persona - 1] = '\0';
+    cfg.system_instruction = persona;
+    jr_gemini_client_t c;
+    jr_gemini_client_init(&c, fake_ws_make(&f), fake_clock_make(), &cfg);
+    char *expected = jr_gemini_build_setup(&cfg);
+    TEST_ASSERT_NOT_NULL(expected);
+    TEST_ASSERT_TRUE(strlen(expected) > JR_GEMINI_TXQ_SLOT);
+    TEST_ASSERT_EQUAL_INT(JR_OK, jr_gemini_send_setup(&c, &cfg));
+    TEST_ASSERT_EQUAL_INT(JR_ERR_FAIL, jr_gemini_send_setup(&c, &cfg));
+    TEST_ASSERT_EQUAL_UINT32(0, c.live.tx_drops);
+    TEST_ASSERT_EQUAL_INT(JR_ERR_WOULD_BLOCK,
+                          jr_gemini_send_frame(&c, expected, strlen(expected)));
+    TEST_ASSERT_EQUAL_UINT32(1, c.live.tx_drops);
+    TEST_ASSERT_EQUAL_size_t(1, jr_gemini_txq_depth(&c));
+    f.send_mode = FWS_OK;
+    TEST_ASSERT_EQUAL_INT(JR_OK, jr_gemini_flush(&c));
+    TEST_ASSERT_EQUAL_STRING(expected, f.sent_log);
+    free(expected);
+    jr_gemini_client_deinit(&c);
+}
+
 /* A socket that ALWAYS would-blocks: EVERY send is backpressure, the connection
  * NEVER tears down, memory stays bounded, and drop-newest kicks in past cap. */
 static void test_framer_wouldblock_never_aborts(void)
@@ -653,6 +712,7 @@ static void test_framer_wouldblock_never_aborts(void)
     TEST_ASSERT_TRUE(c.live.tx_drops > 0);                    /* drop-newest fired */
     TEST_ASSERT_EQUAL_UINT(0, f.close_calls);                /* NEVER aborted */
     TEST_ASSERT_EQUAL_INT(JR_WS_OPEN, f.state);              /* connection kept */
+    jr_gemini_client_deinit(&c);
 }
 
 /* Bounded, drop-NEWEST, oldest-retained: overfill while blocked, then drain and
@@ -1072,6 +1132,7 @@ static void test_split_brain_uplink_dead_downlink_alive(void)
     TEST_ASSERT_TRUE(jr_dead_uplink_poll(&du).fired);          /* uplink dead */
     TEST_ASSERT_FALSE(jr_keepalive_poll(&ka, jr_clock_now_ms(&clk)).fired); /* downlink alive */
     TEST_ASSERT_EQUAL_UINT(0, f.close_calls);                  /* never torn down here */
+    jr_gemini_client_deinit(&c);
 }
 
 /* ---- registration (called from test_core.c main, inside UNITY_BEGIN/END) ---- */
@@ -1079,6 +1140,8 @@ void transport_tests_run(void)
 {
     /* builders */
     RUN_TEST(test_setup_model_pinned);
+    RUN_TEST(test_model_fallback_pinned);
+    RUN_TEST(test_setup_thinking_config_by_model);
     RUN_TEST(test_setup_thinkingLevel_nested_not_flat);
     RUN_TEST(test_setup_manual_ptt_config);
     RUN_TEST(test_setup_auto_vad_config);
@@ -1095,6 +1158,7 @@ void transport_tests_run(void)
     RUN_TEST(test_ask_snapshot_survives_pump_rx_free);
     RUN_TEST(test_ask_snapshot_rejects_and_flags_truncation);
     /* framer */
+    RUN_TEST(test_large_setup_retained_once);
     RUN_TEST(test_framer_wouldblock_never_aborts);
     RUN_TEST(test_framer_drop_newest_oldest_retained);
     RUN_TEST(test_framer_partial_then_flush_completes);

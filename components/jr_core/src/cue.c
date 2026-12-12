@@ -33,13 +33,23 @@ bool jr_cue_allow(jr_cue_gate_t *gate, const jr_cue_ctx_t *ctx,
                   jr_cue_kind_t kind, jr_cue_source_t source)
 {
     if ((unsigned)kind >= (unsigned)JR_CUE_KIND_COUNT) return false;
-    if (source != JR_CUE_SOURCE_PHYSICAL) return false;
+    if (kind >= JR_CUE_EXPRESSION) {
+        if (source != JR_CUE_SOURCE_COMPANION || ctx->phase != JR_ST_IDLE) return false;
+        if (gate->expression_seen &&
+            (uint32_t)(ctx->now_ms - gate->last_expression_ms) <
+                JR_CUE_EXPRESSION_MIN_GAP_MS) return false;
+    } else if (source != JR_CUE_SOURCE_PHYSICAL) {
+        return false;
+    }
     if (!ctx->ui_sounds) return false;
     if (ctx->owner_muted) return false;
     if (jr_cue_phase_blocks(ctx->phase)) return false;
     if (ctx->mood == JR_MOOD_WHISPER || ctx->mood == JR_MOOD_DREAM) return false;
     if (ctx->ota_active) return false;
-    if (kind == JR_CUE_TICK) {
+    if (kind >= JR_CUE_EXPRESSION) {
+        gate->expression_seen = true;
+        gate->last_expression_ms = ctx->now_ms;
+    } else if (kind == JR_CUE_TICK) {
         if (gate->tick_seen &&
             (uint32_t)(ctx->now_ms - gate->last_tick_ms) <
                 JR_CUE_TICK_MIN_GAP_MS) {
@@ -61,7 +71,7 @@ bool jr_cue_allow(jr_cue_gate_t *gate, const jr_cue_ctx_t *ctx,
 
 uint16_t jr_cue_amplitude_permille(jr_cue_kind_t kind, int owner_volume)
 {
-    static const uint16_t base[JR_CUE_KIND_COUNT] = {
+    static const uint16_t base[JR_CUE_EXPRESSION] = {
         [JR_CUE_TICK]     = 24,
         [JR_CUE_CONFIRM]  = 42,
         [JR_CUE_DISMISS]  = 36,
@@ -77,13 +87,57 @@ uint16_t jr_cue_amplitude_permille(jr_cue_kind_t kind, int owner_volume)
     /* 55 % of the base at volume 10 up to the full base at 100. The codec's
      * own volume applies on top, so the owner's setting is felt twice: a cue
      * is always the quietest thing the device does. */
-    uint32_t scaled = (uint32_t)base[kind] * (uint32_t)(50 + owner_volume / 2) / 100u;
+    const uint32_t level = kind >= JR_CUE_EXPRESSION ? 44u : base[kind];
+    uint32_t scaled = level * (uint32_t)(50 + owner_volume / 2) / 100u;
     if (scaled > JR_CUE_MAX_PERMILLE) scaled = JR_CUE_MAX_PERMILLE;
     return (uint16_t)scaled;
 }
 
+/* A score is at most three overlapping notes. Each note specifies its
+ * starting and ending pitch in Hz, offset and length in milliseconds.
+ * Keeping the pitches here rather than pre-rendered PCM costs 288 bytes. */
+typedef struct {
+    uint16_t from, to;
+    uint8_t at, len;
+} motif_note_t;
+
+static const motif_note_t motifs[JR_EX_MOODS][3] = {
+    [EX_HELLO]     = {{587, 659, 0, 86}, {880, 880, 58, 129}},
+    [EX_CURIOUS]   = {{659, 587, 0, 65}, {740, 1109, 81, 113}},
+    [EX_THINKING]  = {{554, 554, 0, 67}, {659, 659, 82, 68}, {554, 587, 156, 80}},
+    [EX_HAPPY]     = {{587, 587, 0, 90}, {740, 740, 49, 98}, {880, 988, 99, 116}},
+    [EX_PROUD]     = {{440, 440, 0, 128}, {659, 659, 55, 144}, {880, 880, 118, 136}},
+    [EX_OOPS]      = {{880, 659, 0, 74}, {554, 330, 65, 128}},
+    [EX_SLEEPY]    = {{494, 440, 0, 135}, {370, 294, 100, 160}},
+    [EX_LOVE]      = {{440, 440, 0, 165}, {659, 659, 38, 168}, {740, 740, 105, 148}},
+    [EX_LISTENING] = {{587, 587, 0, 94}, {880, 880, 25, 103}},
+    [EX_SCANNING]  = {{932, 1397, 0, 72}, {1397, 932, 100, 72}},
+    [EX_WINK]      = {{988, 1480, 0, 48}, {1319, 1319, 39, 76}},
+    [EX_LAUGHING]  = {{880, 659, 0, 56}, {988, 740, 65, 56}, {880, 587, 132, 79}},
+    [EX_ALERT]     = {{784, 784, 0, 71}, {932, 932, 94, 95}},
+    [EX_WORKING]   = {{440, 392, 0, 56}, {659, 587, 71, 56}, {440, 392, 142, 56}},
+    [EX_SUCCESS]   = {{587, 587, 0, 98}, {880, 880, 53, 102}, {1175, 1175, 105, 150}},
+    [EX_PARTY]     = {{740, 880, 0, 75}, {1109, 988, 62, 80}, {1175, 1480, 121, 134}},
+};
+
+jr_cue_kind_t jr_cue_expression(const char *name)
+{
+    const int index = jr_expression_index(name);
+    return index < 0 ? JR_CUE_KIND_COUNT : (jr_cue_kind_t)(JR_CUE_EXPRESSION + index);
+}
+
 size_t jr_cue_samples(jr_cue_kind_t kind)
 {
+    if ((unsigned)kind >= JR_CUE_KIND_COUNT) return 0;
+    if (kind >= JR_CUE_EXPRESSION) {
+        const motif_note_t *notes = motifs[(kind - JR_CUE_EXPRESSION) % JR_EX_MOODS];
+        unsigned end = 0;
+        for (int i = 0; i < 3; ++i) {
+            const unsigned stop = notes[i].at + notes[i].len;
+            if (stop > end) end = stop;
+        }
+        return ms_to_samples(end);
+    }
     switch (kind) {
     case JR_CUE_TICK:     return ms_to_samples(22);
     case JR_CUE_CONFIRM:  return ms_to_samples(90);
@@ -114,6 +168,8 @@ typedef struct {
     float tau_ms;
     float gain;
     float phase;
+    float octave_offset;
+    float vibrato;
 } cue_voice_t;
 
 static void render_voices(int16_t *out, size_t total,
@@ -138,7 +194,11 @@ static void render_voices(int16_t *out, size_t total,
             }
             const size_t k = i - vc->start;
             const size_t n = vc->len;
-            const float f = vc->f0 + (vc->f1 - vc->f0) * ((float)k / (float)n);
+            float f = vc->f0 + (vc->f1 - vc->f0) * ((float)k / (float)n);
+            /* Use the phrase clock so overlapping notes breathe together. */
+            if (vc->vibrato != 0.0f) {
+                f *= 1.0f + vc->vibrato * sinf((float)i * (2.0f * (float)M_PI * 6.25f / RATE));
+            }
 
             float env = 1.0f;
             if (k < vc->attack) {
@@ -152,13 +212,14 @@ static void render_voices(int16_t *out, size_t total,
             }
 
             const float w1 = vc->h1;
-            const float w2 = (2.0f * f < RATE * 0.48f) ? vc->h2 : 0.0f;
+            const float octave = 2.0f + vc->octave_offset;
+            const float w2 = (octave * f < RATE * 0.48f) ? vc->h2 : 0.0f;
             const float w3 = (3.0f * f < RATE * 0.48f) ? vc->h3 : 0.0f;
             const float wsum = fabsf(w1) + fabsf(w2) + fabsf(w3);
             const float inv = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
             const float p = vc->phase;
             float wave = w1 * sinf(p);
-            if (w2 != 0.0f) wave += w2 * sinf(2.0f * p);
+            if (w2 != 0.0f) wave += w2 * sinf(octave * p);
             if (w3 != 0.0f) wave += w3 * sinf(3.0f * p);
             mix += vc->gain * env * wave * inv;
 
@@ -172,6 +233,49 @@ static void render_voices(int16_t *out, size_t total,
     out[total - 1u] = 0;
 }
 
+static void render_motif(int index, int16_t *out, size_t total, float amp)
+{
+    /* Nova glides into a stretched octave. Ruby leans on beat one with
+     * two lighter answers and a shared vibrato. Vega drops one octave
+     * with a short attack and strong upper partials for the small speaker.
+     * Iris pairs a straight, high tone with a softer perfect fifth, then
+     * accents the answering note. All voices keep the score's timing. */
+    static const struct {
+        float pitch, scoop, h2, h3, decay;
+        uint8_t attack, release;
+        float accent[3];
+        float octave_offset, vibrato;
+    } voices[JR_EX_STYLES] = {
+        [EX_CYBER]   = {1.00f, 1.00f, 0.13f, 0.045f, 74,  4, 30, {0.68f, 0.57f, 0.57f}, 0, 0},
+        [EX_VINTAGE] = {0.75f, 0.90f, 0.09f, 0.33f, 115,  9, 25, {0.68f, 0.57f, 0.57f}, 0, 0},
+        [EX_CLAY]    = {0.60f, 1.26f, 0.32f, 0.04f,  34,  3, 36, {0.68f, 0.57f, 0.57f}, 0, 0},
+        [EX_NOVA]    = {1.25f, 0.86f, 0.29f, 0.11f,  96,  6, 33, {0.56f, 0.60f, 0.67f}, 0.018f, 0},
+        [EX_RUBY]    = {0.84f, 0.96f, 0.25f, 0.18f, 132, 11, 26, {0.74f, 0.39f, 0.46f}, 0, 0.021f},
+        [EX_VEGA]    = {0.50f, 1.09f, 0.40f, 0.22f,  39,  2, 18, {0.83f, 0.47f, 0.62f}, 0, 0},
+        [EX_IRIS]    = {1.333333f, 1.00f, 0.27f, 0.065f, 82, 4, 42, {0.52f, 0.74f, 0.46f}, -0.5f, 0},
+    };
+    const int s = index / JR_EX_MOODS;
+    const motif_note_t *notes = motifs[index % JR_EX_MOODS];
+    cue_voice_t v[3];
+    size_t count = 0;
+    for (; count < 3 && notes[count].len; ++count) {
+        const motif_note_t n = notes[count];
+        v[count] = (cue_voice_t){
+            .start = ms_to_samples(n.at), .len = ms_to_samples(n.len),
+            .f0 = n.from * voices[s].pitch * voices[s].scoop,
+            .f1 = n.to * voices[s].pitch,
+            .h1 = 1.0f, .h2 = voices[s].h2, .h3 = voices[s].h3,
+            .attack = ms_to_samples(voices[s].attack),
+            .release = ms_to_samples(voices[s].release),
+            .tau_ms = voices[s].decay,
+            .gain = voices[s].accent[count],
+            .octave_offset = voices[s].octave_offset,
+            .vibrato = voices[s].vibrato,
+        };
+    }
+    render_voices(out, total, v, count, amp);
+}
+
 size_t jr_cue_render(jr_cue_kind_t kind, uint16_t amp_permille,
                      int16_t *out, size_t cap)
 {
@@ -179,6 +283,11 @@ size_t jr_cue_render(jr_cue_kind_t kind, uint16_t amp_permille,
     if (total == 0u || out == NULL || cap < total) return 0u;
     if (amp_permille > JR_CUE_MAX_PERMILLE) amp_permille = JR_CUE_MAX_PERMILLE;
     const float amp = 32767.0f * (float)amp_permille / 1000.0f;
+
+    if (kind >= JR_CUE_EXPRESSION) {
+        render_motif(kind - JR_CUE_EXPRESSION, out, total, amp);
+        return total;
+    }
 
     switch (kind) {
     case JR_CUE_TICK: {

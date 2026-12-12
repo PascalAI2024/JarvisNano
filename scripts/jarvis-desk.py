@@ -11,12 +11,14 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
@@ -48,6 +50,9 @@ MAX_ACTIONS = 3
 MIN_TTL_SECONDS = 1
 MAX_TTL_SECONDS = 600
 SURFACE_KINDS = ("notice", "progress", "result", "choice", "consent")
+EXPRESSIONS = ("hello", "curious", "thinking", "happy", "proud", "oops", "sleepy", "love",
+               "listening", "scanning", "wink", "laughing", "alert", "working", "success", "party")
+EXPRESSION_STYLES = ("cyber", "vintage", "clay", "nova", "ruby", "vega", "iris")
 
 SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 SENSITIVE_FIELD_PARTS = (
@@ -534,11 +539,8 @@ class MacOSKeychain:
         return value or None
 
     def load(self, account: str) -> str | None:
-        # No keychain on this platform is "nothing stored", not an error:
-        # resolve_token() then falls through to the host-bound environment
-        # token, which is the only store Windows and Linux get. Raising here
-        # made every Desk command on Windows die in the keychain before the
-        # env fallback was even consulted (2026-09-05).
+        # Platforms without a native store fall through to the host-bound
+        # environment token in resolve_token().
         if self._runner is None:
             if sys.platform == "win32":
                 return windows_store_load(account)
@@ -1117,6 +1119,211 @@ def command_doctor(
         "repair_action": repair_action,
     }
 
+class _NoDemoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise DeskError("redirect", "the paired device redirected the request")
+
+
+def _codex_ttl(value: str) -> int:
+    number = bounded_nonnegative(value)
+    if not 2 <= number <= 30:
+        raise argparse.ArgumentTypeError("display lifetime must be 2-30 seconds")
+    return number
+
+
+def _demo_snapshot(client: DeviceClient, token: str) -> tuple[int, int]:
+    health = client.get("/api/device/health", token=token)
+    ota = health.get("ota")
+    if (health.get("operator") is not False or not isinstance(ota, dict)
+            or ota.get("active") is not False or ota.get("state") not in ("valid", "undefined")
+            or health.get("phase") not in ("Idle", "Listening")):
+        raise DeskError("busy", "wait for voice, operator or update activity to finish")
+    if client.get("/api/agent/link", token=token).get("active") is not False:
+        raise DeskError("busy", "an agent task already owns Desk")
+    display, memory = health.get("display"), health.get("memory")
+    fps = display.get("fps") if isinstance(display, dict) else None
+    free = memory.get("free_psram") if isinstance(memory, dict) else None
+    if (type(fps) is not int or not 0 <= fps <= 999
+            or type(free) is not int or not 0 <= free <= 2**31):
+        raise DeskError("invalid_response", "missing or invalid display and PSRAM readings")
+    return fps, free // 1024
+
+
+def _demo_state(client: DeviceClient, token: str) -> dict[str, Any]:
+    # Only request the current surface, without reading previous actions.
+    return validate_outbox(client.get(outbox_path(MAX_CURSOR), token=token),
+                           require_inbox_seq=True)
+
+
+def _codex_display(client: DeviceClient, token: str) -> dict[str, Any]:
+    cockpit = client.get("/api/cockpit", token=token)
+    display = cockpit.get("display")
+    if not isinstance(display, dict) or type(display.get("canvas_active")) is not bool:
+        raise DeskError("unsupported", "firmware does not report canvas ownership")
+    touch = cockpit.get("touch")
+    if (display.get("init", "ready") != "ready" or display.get("choices_active") or display.get("gist_active")
+            or (isinstance(touch, dict) and touch.get("shade_open"))):
+        raise DeskError("busy", "wait for the current interaction to finish")
+    return display
+
+
+def _codex_idle(client: DeviceClient, token: str, *, legacy: bool = False) -> dict[str, Any]:
+    state = _demo_state(client, token)
+    surface = state.get("surface")
+    if not isinstance(surface, dict) or surface.get("active") is not False:
+        raise DeskError("busy", "a card is already on screen or its owner is unknown")
+    if state.get("expressions") is True:
+        display = _codex_display(client, token)
+        if display["canvas_active"] or display.get("canvas_ttl_ms") != 0:
+            raise DeskError("busy", "an image is already on screen")
+    elif not legacy:
+        raise DeskError("unsupported", "update the firmware for Codex reactions and images")
+    return state
+
+
+def _codex_present(client: DeviceClient, token: str, session: str, seq: int,
+                   frame: dict[str, str], ttl_ms: int, *, surface_id: str, update: bool = False) -> None:
+    # Never retry a stale sequence or use an unconditional dismissal. Either
+    # may overwrite another client's work after a lost acknowledgement.
+    envelope = {
+        "v": 1, "session": session, "id": surface_id,
+        "seq": seq, "type": "surface.update" if update else "surface.present",
+        "ttl_ms": ttl_ms, "payload": {**frame, "actions": []},
+    }
+    reply = client.post("/api/brain/inbox", envelope, token=token)
+    if (reply.get("ok") is not True or reply.get("accepted") is not True
+            or reply.get("next_inbox_seq") != seq + 1):
+        raise DeskError("unconfirmed", "the device did not acknowledge this card")
+    state = _demo_state(client, token)
+    card = state.get("surface")
+    if (state["next_inbox_seq"] != seq + 1 or not isinstance(card, dict)
+            or card.get("active") is not True or card.get("session") != session
+            or card.get("id") != envelope["id"]
+            or any(card.get(key) != value for key, value in frame.items())):
+        raise DeskError("unconfirmed", "Desk card changed or was dismissed")
+
+
+def _expression_title(style: str, mood: str) -> str:
+    """Cyber keeps the original bare mood key on the wire."""
+    return mood if style == "cyber" else f"{style}.{mood}"
+
+
+def command_codex_demo(args: argparse.Namespace, client: DeviceClient,
+                       keychain: MacOSKeychain, env: Mapping[str, str]) -> dict[str, Any]:
+    """Use one disposable Desk card. Never acquire or release an operator lease."""
+    if args.preview:
+        fps, free = 18, 4096
+        expressions = True
+    else:
+        token = resolve_token(keychain, keychain_account(client.base_url), env, client.base_url)
+        fps, free = _demo_snapshot(client, token)
+        session = "codex-" + secrets.token_hex(8)
+        state = _codex_idle(client, token, legacy=args.style == "cyber")
+        expressions = state.get("expressions") is True
+        seq = state["next_inbox_seq"]
+
+    shown = []
+    for index in range(4):
+        if index and not args.preview:
+            time.sleep(1.8)
+            fps, free = _demo_snapshot(client, token)
+        stages = (
+            ("expression", "hello", "Oh, hello Codex!"),
+            ("expression", "curious", "Can you see me?"),
+            ("expression", "thinking", f"{free} KiB free to think..."),
+            ("expression", "proud", "Linked! What shall we build?"),
+        ) if expressions else (
+            ("progress", "Codex link", "25%  Access verified"),
+            ("progress", "Codex link", f"50%  Display {fps} FPS"),
+            ("progress", "Codex link", f"75%  {free} KiB free"),
+            ("result", "Codex connected", f"{fps} FPS / {free} KiB PSRAM free"),
+        )
+        kind, title, body = stages[index]
+        if expressions:
+            title = _expression_title(args.style, title)
+        frame = {"kind": kind, "title": title, "body": body}
+        if not args.preview:
+            _codex_present(client, token, session, seq, frame,
+                           10000 if index == 3 else 8000, surface_id="link-check", update=index > 0)
+            seq += 1
+        shown.append(frame)
+        if not args.json:
+            prefix = "Offline preview" if args.preview else "Confirmed"
+            print(f"{prefix}  {title}  |  {body}", flush=True)
+    return {"ok": True, "command": "codex demo", "preview": args.preview,
+            "verified": not args.preview, "frames": shown,
+            # The renderer averages 100 frames, which can include idle time.
+            "readings": {"fps_100_frames": fps, "free_psram_kib": free}}
+
+
+def command_codex_express(args: argparse.Namespace, client: DeviceClient,
+                          keychain: MacOSKeychain, env: Mapping[str, str]) -> dict[str, Any]:
+    caption = bounded_text(args.caption, "caption", 32, allow_empty=True)
+    if not re.fullmatch(r"[-A-Za-z0-9_.:/?!+,'()&% ]*", caption):
+        raise DeskError("invalid_input", "caption contains characters the panel cannot draw")
+    title = _expression_title(args.style, args.mood)
+    frame = {"kind": "expression", "title": title, "body": caption}
+    ttl_ms = args.ttl * 1000
+    if not args.preview:
+        token = resolve_token(keychain, keychain_account(client.base_url), env, client.base_url)
+        _demo_snapshot(client, token)
+        state = _codex_idle(client, token)
+        _codex_present(client, token, "codex-" + secrets.token_hex(8), state["next_inbox_seq"],
+                       frame, ttl_ms, surface_id="reaction")
+    if not args.json:
+        label = "Offline preview" if args.preview else "Confirmed"
+        print(f"{label}  {title}  {caption}  ({args.ttl}s)")
+    return {"ok": True, "command": "codex express", "preview": args.preview,
+            "verified": not args.preview, "ttl_ms": ttl_ms, **frame}
+
+
+def command_codex_image(args: argparse.Namespace, client: DeviceClient,
+                        keychain: MacOSKeychain, env: Mapping[str, str]) -> dict[str, Any]:
+    import jarvis_image
+
+    if args.save_preview is not None and not args.preview:
+        raise DeskError("usage", "add --preview to save a local PNG without sending")
+    try:
+        frame = jarvis_image.load_photo(args.image)
+        if args.save_preview is not None:
+            jarvis_image.save_preview(args.save_preview, frame)
+    except ImportError:
+        raise DeskError("missing_dependency", "install Pillow with python -m pip install pillow") from None
+    except FileExistsError:
+        raise DeskError("invalid_input", "preview file already exists, choose a new path") from None
+    except (OSError, ValueError) as exc:
+        message = str(exc) if isinstance(exc, ValueError) else "cannot read image or write preview"
+        raise DeskError("invalid_input", message) from None
+
+    ttl_ms = args.ttl * 1000
+    crc = f"{zlib.crc32(frame):08x}"
+    if not args.preview:
+        token = resolve_token(keychain, keychain_account(client.base_url), env, client.base_url)
+        _demo_snapshot(client, token)
+        state = _codex_idle(client, token)
+        reply = client.post_binary(f"/api/display/canvas?ttl={ttl_ms}&idle=1",
+                                   frame, token=token, timeout=30)
+        ttl = reply.get("ttl_ms")
+        if (reply.get("ok") is not True or reply.get("crc32") != crc
+                or type(ttl) is not int or not 0 < ttl <= ttl_ms):
+            raise DeskError("unconfirmed", "device did not confirm the image checksum and lifetime")
+        display = _codex_display(client, token)
+        remaining = display.get("canvas_ttl_ms")
+        after = _demo_state(client, token)
+        surface = after.get("surface")
+        if (not display["canvas_active"] or type(remaining) is not int or not 0 < remaining <= ttl
+                or after["next_inbox_seq"] != state["next_inbox_seq"]
+                or not isinstance(surface, dict) or surface.get("active") is not False):
+            raise DeskError("unconfirmed", "image expired or another interaction took the screen")
+    if not args.json:
+        label = "Offline preview" if args.preview else "Confirmed"
+        print(f"{label}  466 x 466 RGB565  CRC32 {crc}  ({args.ttl}s)")
+        if args.save_preview:
+            print(f"Saved {args.save_preview}")
+    return {"ok": True, "command": "codex image", "preview": args.preview,
+            "verified": not args.preview, "ttl_ms": ttl_ms, "bytes": len(frame), "crc32": crc}
+
+
 def build_parser(env: Mapping[str, str] | None = None) -> JsonArgumentParser:
     environment = os.environ if env is None else env
     parser = JsonArgumentParser(description=__doc__)
@@ -1132,6 +1339,26 @@ def build_parser(env: Mapping[str, str] | None = None) -> JsonArgumentParser:
         help="HTTP timeout in seconds (0.25-30)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    codex = subparsers.add_parser("codex", help="paired reactions, images and link check",
+                                  description="Show temporary artwork on a free Desk.")
+    actions = codex.add_subparsers(dest="action", required=True)
+    demo = actions.add_parser("demo", help="animate a four-stage live display and memory check")
+    express = actions.add_parser("express", help="animate a reaction with an optional caption")
+    express.add_argument("mood", choices=EXPRESSIONS)
+    express.add_argument("caption", nargs="?", default="", help="up to 32 displayable ASCII characters")
+    photo = actions.add_parser("image", help="send a local photo to the round screen")
+    photo.add_argument("image", metavar="path", help="still PNG, JPEG or WebP (requires Pillow)")
+    photo.add_argument("--save-preview", metavar="FILE.png", help="with --preview, create a round PNG")
+    for action in (demo, express):
+        action.add_argument("--style", choices=EXPRESSION_STYLES, default="cyber",
+                            help="expression artwork (default %(default)s)")
+    for action in (demo, express, photo):
+        action.add_argument("--preview", action="store_true", help="offline, no device or credentials")
+        action.add_argument("--json", action="store_true", help="return one JSON object")
+    for action, default in ((express, 6), (photo, 10)):
+        action.add_argument("--ttl", type=_codex_ttl, default=default, metavar="SECONDS",
+                            help="display for 2-30 seconds (default %(default)s)")
 
     pair = subparsers.add_parser(
         "pair", help="claim a displayed physical pairing code and store in Keychain"
@@ -1272,6 +1499,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     env = os.environ
     try:
         args = build_parser(env).parse_args(argv)
+        if args.command == "codex":
+            # Do not forward the device credential through redirects or a system proxy.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoDemoRedirect())
+            client = DeviceClient(DEFAULT_DEVICE_HOST if args.preview else args.host,
+                                  args.timeout, opener=opener.open)
+            try:
+                command = {"demo": command_codex_demo, "express": command_codex_express,
+                           "image": command_codex_image}[args.action]
+                result = command(args, client, MacOSKeychain(), env)
+            except KeyboardInterrupt:
+                print("Stopped. Any temporary image or card will expire automatically.", file=sys.stderr)
+                return 130
+            if args.json:
+                emit_json(result, sys.stdout)
+            elif not args.preview and args.action == "demo":
+                print("Tap the result to dismiss it, or wait 10 seconds.")
+            return 0
         base_url = normalize_base_url(args.host)
         client = DeviceClient(base_url, args.timeout)
         keychain = MacOSKeychain()

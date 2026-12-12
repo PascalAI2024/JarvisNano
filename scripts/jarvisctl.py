@@ -31,6 +31,9 @@ Core Operations:
     jarvisctl reboot                     # watchdog reset via esptool (USB)
 
 Codex Mode 2.0:
+    jarvisctl codex demo [--style cyber|vintage|clay|nova|ruby|vega|iris] [--preview] [--json]
+    jarvisctl codex express happy "All green!" [--style cyber|vintage|clay|nova|ruby|vega|iris] [--ttl 6] [--preview] [--json]
+    jarvisctl codex image photo.jpg [--ttl 10] [--preview --save-preview round.png] [--json]
     jarvisctl ask "<title>" [--body "..."] [--choices "A,B,C"] [--consent]
                             [--ttl 120] [--wait] [--json]
     jarvisctl run [--title NAME] [--takeover] [--no-result] -- <cmd...>
@@ -901,7 +904,7 @@ def _run_addr2line(elf_path: str, addrs: list[str]) -> tuple[int, str, str]:
         elf_abs = os.path.abspath(elf_path)
         elf_dir = os.path.dirname(elf_abs)
         elf_name = os.path.basename(elf_abs)
-        image = os.environ.get("IDF_DOCKER_IMAGE", "espressif/idf:v5.5.4")
+        image = os.environ.get("IDF_DOCKER_IMAGE", "espressif/idf:v5.5.6")
         env = dict(os.environ, MSYS_NO_PATHCONV="1")
         proc = subprocess.run(
             [
@@ -1018,11 +1021,12 @@ def cmd_desk(argv: list[str]) -> int:
         print("desk requires present|dismiss|events|status|doctor|levels",
               file=sys.stderr)
         return 2
+    offline = argv[0] == "codex" and any(
+        option in argv for option in ("--preview", "--help", "-h"))
     return subprocess.call([
         sys.executable,
         os.path.join(HERE, "jarvis-desk.py"),
-        "--host",
-        host(),
+        *([] if offline else ["--host", host()]),
         *argv,
     ])
 
@@ -1061,12 +1065,7 @@ def cmd_reboot() -> int:
 
 def _parse_ask_choices(choices_str: str | None, consent: bool) -> list[dict[str, str]]:
     if consent:
-        if choices_str:
-            raw_items = [c.strip() for c in choices_str.split(",") if c.strip()][:2]
-        else:
-            raw_items = ["deny=Deny", "allow=Allow"]
-        if len(raw_items) < 2:
-            raw_items = ["deny=Deny", "allow=Allow"]
+        raw_items = ["deny=Deny", "allow=Allow"]
     else:
         if choices_str:
             raw_items = [c.strip() for c in choices_str.split(",") if c.strip()][:3]
@@ -1102,12 +1101,12 @@ def cmd_ask(argv: list[str]) -> int:
     ap.add_argument("title", help="card title (auto-sanitized & truncated to <=24 safe ASCII)")
     ap.add_argument("--body", default="", help="card body (<=48 safe ASCII)")
     ap.add_argument("--choices", default=None,
-                    help="comma-separated choices (up to 3; or 2 for --consent, e.g. 'Deny,Allow')")
+                    help="up to 3 comma-separated choices. Consent always uses Deny,Allow.")
     ap.add_argument(
         "--consent",
         action="store_true",
         help=(
-            "present as 2-choice consent card (default Deny,Allow; exits 1 on deny). "
+            "present as a consent card (fixed Deny,Allow, exits 1 on deny). "
             "On Glass 3.7 DENY is 1-tap while ALLOW requires a deliberate 0.8 s hold "
             "with leaf-green rim fill"
         ),
@@ -1121,7 +1120,11 @@ def cmd_ask(argv: list[str]) -> int:
     ttl_s = max(1, min(600, args.ttl))
     kind = "consent" if args.consent else "choice"
     title = sanitize_glass_text(args.title, 24, fallback="Question")
-    default_body = "Tap glass to confirm" if args.consent else "Tap glass to answer"
+    if args.consent and args.choices is not None:
+        pair = [item.strip().lower() for item in args.choices.split(",")]
+        if pair not in (["deny", "allow"], ["deny=deny", "allow=allow"]):
+            ap.error("consent requires Deny,Allow in that order. Omit --consent for custom choices.")
+    default_body = "Tap Deny or hold Allow" if args.consent else "Tap glass to answer"
     body = sanitize_glass_text(args.body or default_body, 48, fallback=default_body)
     actions = _parse_ask_choices(args.choices, args.consent)
 
@@ -2881,6 +2884,8 @@ def main() -> int:
     if cmd == "desk":
         return cmd_desk(rest)
     # Codex Mode 2.0
+    if cmd == "codex":
+        return cmd_desk(["codex", *(rest or ["--help"])])
     if cmd == "ask":
         return cmd_ask(rest)
     if cmd == "run":

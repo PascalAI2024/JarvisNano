@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROBE_DIR="$ROOT/experiments/waveshare_bsp_probe"
-IDF_IMAGE="${IDF_IMAGE:-espressif/idf:v5.5.4}"
+IDF_IMAGE="${IDF_IMAGE:-espressif/idf:v5.5.6}"
 BSP_PROBE_JOBS="${BSP_PROBE_JOBS:-1}"
 
 usage() {
@@ -14,7 +14,7 @@ Usage:
   scripts/bsp-probe.sh monitor -p /dev/cu.usbmodemXXXX
   scripts/bsp-probe.sh erase -p /dev/cu.usbmodemXXXX
 
-The build uses espressif/idf:v5.5.4 in Docker. Flash/monitor use local
+The build uses espressif/idf:v5.5.6 in Docker. Flash/monitor use local
 esptool/pyserial because macOS serial passthrough through Docker is unreliable.
 USAGE
 }
@@ -71,7 +71,7 @@ case "$cmd" in
             -w /project \
             -e BSP_PROBE_JOBS="$BSP_PROBE_JOBS" \
             "$IDF_IMAGE" \
-            bash -lc 'set -e; pip install --quiet "idf-component-manager==2.4.10"; rm -rf build sdkconfig sdkconfig.old; idf.py set-target esp32s3; ninja -C build -j "$BSP_PROBE_JOBS"'
+            bash -lc 'set -e; pip install --quiet "idf-component-manager==2.5.3"; rm -rf build sdkconfig sdkconfig.old; idf.py set-target esp32s3; ninja -C build -j "$BSP_PROBE_JOBS"'
         ;;
     flash)
         port="$(parse_port "$@")"

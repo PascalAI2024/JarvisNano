@@ -11,7 +11,7 @@ Organized reference pages for JarvisNano’s primary 1.75C firmware and labeled 
 | Page | What it covers |
 |------|---------------|
 | [board-manager.md](./board-manager.md) | `esp_board_manager` device handle API, the double-deref gotcha, generated code files |
-| [build-toolchain.md](./build-toolchain.md) | IDF v5.5.4 Docker image, `idf-component-manager==2.4.10` pin, `esp-bmgr-assist==0.5.0` pin, sdkconfig regeneration. Live recipe is `docs/BUILD.md` (`build-v5.sh`). |
+| [build-toolchain.md](./build-toolchain.md) | IDF v5.5.6 Docker image, `idf-component-manager==2.5.3` pin, `esp-bmgr-assist==0.6.0` pin, sdkconfig regeneration. Live recipe is `docs/BUILD.md` (`build-v5.sh`). |
 | [waveshare-amoled-175.md](./waveshare-amoled-175.md) | Original 16 MB board compatibility reference |
 | [board-175c.md](./board-175c.md) | **Current 1.75C delta:** 32 MB DIO, revised reset/MCLK pins, removed expander/RTC/SD, live PKEY, and safe provisioning boundary |
 | [audio-es8311-es7210.md](./audio-es8311-es7210.md) | Codec chain, `esp_codec_dev` volume curve (0 dB ceiling), soft-knee limiter, choppy-audio PSRAM frame queue, 16kHz/24kHz I/O rates |
@@ -42,8 +42,8 @@ New pages: copy [_TEMPLATE.md](./_TEMPLATE.md) and follow the structure: What / 
 The most expensive lessons learned, with page links:
 
 - **Double-deref crash** on `esp_board_manager_get_device_handle` → [board-manager.md](./board-manager.md)
-- **`esp-bmgr-assist` must be pinned to `==0.5.0`** → [build-toolchain.md](./build-toolchain.md)
-- **`idf-component-manager` must be pinned to `==2.4.10`** → [build-toolchain.md](./build-toolchain.md)
+- **`esp-bmgr-assist` must be pinned to `==0.6.0`** → [build-toolchain.md](./build-toolchain.md)
+- **`idf-component-manager` must be pinned to `==2.5.3`** → [build-toolchain.md](./build-toolchain.md)
 - **Delete `sdkconfig` before enabling a new board device** → [build-toolchain.md](./build-toolchain.md)
 - **`llm_profile` is a protocol enum** — setting it to a vendor name causes a boot loop → [llm-config.md](./llm-config.md)
 - **NVS recovery: `esptool.py erase_region 0x9000 0x6000`** → [llm-config.md](./llm-config.md)

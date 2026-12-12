@@ -12,12 +12,15 @@ float jr_dsp_rms(const int16_t *samples, size_t n)
     if (samples == NULL || n == 0) {
         return 0.0f;
     }
-    double acc = 0.0;
+    /* PCM16 squares fit signed 32 bits, including (-32768)^2. Even a
+     * full-scale 512-sample frame needs only 40 bits in the sum. Keep
+     * double arithmetic out of the per-sample loop on the ESP32-S3. */
+    uint64_t acc = 0;
     for (size_t i = 0; i < n; ++i) {
-        const double s = (double)samples[i];
-        acc += s * s;
+        const int32_t s = samples[i];
+        acc += (uint32_t)(s * s);
     }
-    return (float)sqrt(acc / (double)n);
+    return (float)sqrt((double)acc / (double)n);
 }
 
 /* ------------------------- playback jitter stepper ---------------------- */

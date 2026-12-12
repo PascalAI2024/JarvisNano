@@ -1,0 +1,281 @@
+
+<style>
+#kBtn, #pBar, #pairBtn, #tok, #tlKy {display:none!important}
+#sample{background:#132439;color:#a8e9fd;text-align:center;font:500 12px/1.5 var(--sa);padding:7px 12px}
+#sample .fx{justify-content:center}
+#sample b{color:var(--mn);font:700 11px var(--mo);letter-spacing:1.4px}
+#sampleTours{display:grid;grid-template-columns:repeat(4,auto);gap:8px}
+#sample [data-tour]{display:inline-flex;align-items:center;justify-content:center;gap:7px;border-radius:20px;font:600 12px var(--sa);border-color:#345872}
+#sample [data-tour]::before{content:"";border:5px solid transparent;border-right:0;border-left:7px solid var(--cy)}
+#sample [data-tour]:hover{border-color:var(--cy)}
+@media(max-width:512px){
+ #sampleTours{grid-template-columns:repeat(2,minmax(0,1fr));width:min(100%,320px);gap:6px}
+ #sample [data-tour]{gap:5px;padding-inline:8px}
+}
+#practice{display:block;color:var(--tx);font-size:14px;margin-top:5px}
+#practice:empty{display:none}
+#practice button{margin:3px 4px}
+#tour{color:var(--tx);background:var(--p);border:1px solid var(--lnh);border-radius:22px;box-shadow:var(--bs);width:min(410px,94vw);padding:0}
+#tour::backdrop{background:#03080ee6}
+#tour>div{padding:18px}
+#tour .bz{margin:16px auto;width:min(100%,342px,54vh)}
+#tour img{display:block;width:100%;aspect-ratio:1;border-radius:50%;background:black}
+#tour.wide{width:min(920px,94vw,calc(71vh + 38px))}
+#tour.wide .bz{width:min(100%,71vh);border-radius:18px;padding:6px;margin:12px auto}
+#tour.wide img{object-fit:contain;border-radius:12px}
+@media(max-width:600px){#tour.wide>div{padding:10px}}
+#tour p{margin:0;text-align:center;font:14px/1.5 var(--sa);color:var(--mu);text-wrap:balance}
+#tour small{display:block;color:var(--mn);font:600 11px var(--mo);margin-top:5px}
+#tour.apps .bz{margin:12px auto;width:min(100%,342px,43vh)}
+#tour.apps #tourSummary{color:var(--tx)}
+#tour:not(.apps) #appGestures{display:none}
+#appGestures dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:12px 0;padding:12px 0;border-block:1px solid var(--ln);font:13px/1.35 var(--sa)}
+#appGestures dt{color:var(--cy);font-weight:600}
+#appGestures dd{margin:0;text-align:right}
+#tour #appGestures p{font-size:13px}
+@media(max-height:660px){
+ #tour.apps>div{padding:12px}
+ #tour.apps .bz{margin:8px auto;width:min(100%,39vh)}
+ #appGestures dl{margin:8px 0;padding:8px 0;row-gap:4px}
+}
+@media(max-height:540px) and (min-width:560px){
+ #tour:is(.apps,.wide){width:min(760px,94vw)}
+ #tour:is(.apps,.wide)>div{display:grid;grid-template-columns:43% 1fr;gap:8px 16px;align-items:center}
+ #tour:is(.apps,.wide) .bz{grid-area:1/1/3/2;margin:auto;width:min(100%,74vh)}
+}
+</style>
+<div id="sample">
+ <div class="fx">
+  <b>OFFLINE PREVIEW</b>
+  <span>Sample readings · Try an expression or frame a photo in Studio. Everything stays in this tab.</span>
+  <div id="sampleTours">
+   <button type="button" data-tour="voice" aria-haspopup="dialog" aria-controls="tour">Voice tour</button>
+   <button type="button" data-tour="apps" aria-haspopup="dialog" aria-controls="tour">Apps tour</button>
+   <button type="button" data-tour="update" aria-haspopup="dialog" aria-controls="tour">Update tour</button>
+   <button type="button" data-tour="reactions" aria-haspopup="dialog" aria-controls="tour">Expressions</button>
+  </div>
+ </div>
+ <span id="practice" aria-live="polite"></span>
+</div>
+<dialog id="tour" aria-labelledby="tourTitle" aria-describedby="tourTime tourCaption">
+ <div>
+  <div class="mb">
+   <div><h2 id="tourTitle"></h2><small id="tourTime"></small></div>
+   <button type="button" autofocus>Close</button>
+  </div>
+  <div class="bz"><img alt="" decoding="async"></div>
+  <div id="tourCaption">
+   <p id="tourSummary"></p>
+   <div id="appGestures">
+    <dl>
+     <dt>Swipe up</dt><dd>Next page</dd>
+     <dt>Swipe down</dt><dd>Previous page</dd>
+     <dt>Tap a row</dt><dd>Open the app</dd>
+     <dt>Swipe left or right</dt><dd>Close the menu</dd>
+    </dl>
+    <p>Tilt left or right to turn a page. Return to neutral between tilts. Only a tap opens an app.</p>
+   </div>
+  </div>
+ </div>
+</dialog>
+<script>
+(()=>{
+ // Auditions use the actual firmware samples. No autoplay or device requests.
+ const cues=__CUES__;
+ if(Object.keys(cues).length)document.addEventListener('DOMContentLoaded',()=>{
+   const b=document.createElement('button'), sound=new Audio();
+   b.id='cxListen';b.type='button';b.textContent='\u25b6  Preview sound';
+   document.getElementById('cxExpressions').append(b);
+   const done=()=>{b.disabled=false;b.textContent='\u25b6  Preview sound'};
+   sound.onended=done;
+   b.onclick=async()=>{
+     const key=cxKey(cxStyle,cxMood);
+     if(!cues[key]){b.textContent='No sample for '+CX_FACES.get(key).label;return}
+     b.disabled=true;b.textContent='Playing '+CX_FACES.get(key).label;
+     sound.src='data:audio/wav;base64,'+cues[key];
+     try{await sound.play()}catch{done();b.textContent='Sound unavailable \u00b7 retry'}
+   };
+ },{once:true});
+ const tours={
+   voice:{gif:'__PRESENCE__',seconds:13,caption:'Watch the voice wave as Jarvis listens, thinks, speaks and returns to mute.'},
+   apps:{gif:'__APPS__',seconds:7,caption:'Tap APPS on your Nano’s Home screen.'},
+   update:{gif:'__UPDATE__',seconds:6,caption:'The ring tracks a firmware upload through verification, restart and the startup check. Nothing is installed.'},
+   reactions:{gif:'__REACTIONS__',seconds:21,caption:'16 expressions across three themes and four characters. Cyber, Vintage, Clay, Nova, Ruby, Vega and Iris each play for 3 seconds.'}
+ };
+ const tour=document.getElementById('tour'), reel=tour.querySelector('img');
+ for(const button of document.querySelectorAll('#sample [data-tour]')){
+   button.addEventListener('click',()=>{
+     const {gif,seconds,caption}=tours[button.dataset.tour];
+     tour.classList.toggle('wide',button.dataset.tour==='reactions');
+     tour.classList.toggle('apps',button.dataset.tour==='apps');
+     document.getElementById('tourTitle').textContent=button.textContent;
+     document.getElementById('tourTime').textContent='Silent simulation · '+seconds+' s loop';
+     document.getElementById('tourSummary').textContent=caption;
+     tour.showModal();syncReef();
+     reel.src='data:image/gif;base64,'+gif;
+   });
+ }
+ tour.querySelector('button').addEventListener('click',()=>tour.close());
+ tour.addEventListener('click',event=>{if(event.target===tour)tour.close()});
+ // Native Escape and the close button both release the animation.
+ tour.addEventListener('close',()=>{reel.removeAttribute('src');syncReef()});
+ const shots=__SHOTS__;
+ const consult={auto:true,busy:false,attempts:0,successes:0,failures:0,latency_ms:0,wait_ms:0};
+ let screen='watch',style='orrery',shade=false,feedUntil=0,bubbleUntil=0,seq=0;
+ let next=1, cursor=0, until=0, leaseEnd=0, surface=null, events=[];
+ let canvasFrame=null,canvasEnd=0,canvasId=0,expressionFrame=null;
+ // The upload is RGB565 LE. Mirroring uses the panel's high byte first.
+ function panelOrder(raw){
+   const bytes=new Uint8Array(raw.length);
+   for(let i=0;i<bytes.length;i+=2){bytes[i]=raw[i+1];bytes[i+1]=raw[i]}
+   return bytes;
+ }
+ function expression(card){
+   const face=cxFace(card.title,true,!!card.body);
+   if(card.body){
+     const x=face.getContext('2d');
+     x.resetTransform();x.shadowColor='transparent';
+     x.fillStyle=CX_FACES.get(card.title).s===1?'#211814':'#eefaff';
+     x.textAlign='center';x.font='650 21px system-ui';
+     const rows=card.body.length>21?[card.body.slice(0,16),card.body.slice(16)]:[card.body];
+     rows.forEach((row,i)=>x.fillText(row,233,350+26*i,302));
+   }
+   return panelOrder(c565(face));
+ }
+ const practice=document.getElementById('practice');
+ function clearCard(){
+   surface=null;expressionFrame=null;
+   practice.replaceChildren();
+ }
+ function showCard(){
+   const card=surface;
+   expressionFrame=card.kind==='expression'?expression(card):null;
+   const label=card.kind==='expression'?CX_FACES.get(card.title).label:card.title;
+   practice.replaceChildren('Simulated panel · '+label+(card.body?' · '+card.body:'')+' ');
+   // Local sample choices only. Never synthesize a consent decision.
+   if(card.kind!=='choice')return;
+   for(const action of card.actions){
+     const button=document.createElement('button');
+     button.textContent=action.label;
+     button.addEventListener('click',()=>{
+        if(card!==surface||performance.now()>=until)return;
+        events.push({type:'surface.action',session:card.session,id:card.id,
+          seq:++cursor,payload:{action_id:action.id,ts_ms:Math.round(performance.now())}});
+        events=events.slice(-10);
+        clearCard();syncReef();
+     });
+     practice.append(button);
+   }
+ }
+ const tank={ok:true,active:false,biome:'reef',algae:6,coral_level:5,coral_xp:48,pearls:34,total_feeds:18,fish:['clownfish','blue_tang','neon_tetra','golden_koi','jellyfish','manta_ray'].map((species,i)=>({id:i+1,species,xp:45+i*10,age_hours:168+i*12,name:['Pip','Blue','Flash','Ember','Luna','Atlas'][i],stage:'adult',hunger:28+4*i}))};
+ const notes=[{id:1,text:'Check the watch dials',done:true,tag:'work'},{id:2,text:'Feed the reef',done:false,tag:'life'}];
+ const levels={volume:45,brightness:60};
+ const desk={mode:'normal'};
+ let fish,raf=null,last=0,inView=true;
+ try{fish=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('__WASM__'),c=>c.charCodeAt(0))),{}).exports}catch{}
+ const aquariumFrame=()=>{
+   const ptr=fish.step(Math.floor(performance.now()),['reef','abyss','koi'].indexOf(tank.biome),tank.algae);
+   return new Uint8Array(fish.memory.buffer,ptr,434312);
+ };
+ // Suspend the WASM renderer completely while the tank is out of sight.
+ function syncReef(){
+   const run=fish&&tank.active&&!document.hidden&&inView&&!tour.open&&!shade&&!surface&&!canvasFrame;
+   if(run&&raf===null)raf=requestAnimationFrame(animate);
+   if(!run&&raf!==null){cancelAnimationFrame(raf);raf=null}
+ }
+ function animate(t){
+   raf=null;
+   syncReef();
+   if(raf!==null&&t-last>=41&&typeof paint565==='function'&&
+      (typeof IntersectionObserver!=='undefined'||document.getElementById('scr')?.offsetWidth)){
+     last=t;paint565(aquariumFrame());
+   }
+ }
+ document.addEventListener('visibilitychange',syncReef);
+ document.addEventListener('DOMContentLoaded',()=>{
+   if(typeof IntersectionObserver!=='undefined')new IntersectionObserver(entries=>{
+     inView=entries[entries.length-1].isIntersecting;
+     syncReef();
+   }).observe(document.getElementById('scr'));
+ });
+ function data(o){
+   syncReef();
+   return new Response(JSON.stringify(o),{headers:{'Content-Type':'application/json'}});
+ }
+ const unavailable=()=>new Response(JSON.stringify({error:'Device-only control · Offline preview'}),{status:409});
+ window.fetch=async (path,opts={})=>{
+  const {pathname:p,searchParams:q}=new URL(path,'https://preview.invalid');
+  const action=q.get('action'), post=opts.method==='POST', now=performance.now();
+  if(surface&&now>=until)clearCard();
+  if(canvasFrame&&now>=canvasEnd)canvasFrame=null;
+  const operator={active:now<leaseEnd,mode:now<leaseEnd?'codex':'none',ttl_ms:Math.max(0,leaseEnd-now)};
+  if(p==='/api/operator/lease'){
+    if(!post)return data(operator);
+    const release=q.get('release')==='1';
+    leaseEnd=release?0:now+300000;
+    if(release){clearCard();canvasFrame=null}
+    return data({ok:true,leased:!release,ttl_s:release?0:300});
+  }
+  if(p==='/api/brain/outbox'){
+    return data({next_after:cursor,next_inbox_seq:next,
+      surface:surface?{...surface,active:true,ttl_ms:until-now}:{active:false},
+      events:events.filter(ev=>ev.seq>Number(q.get('after')||0))});
+  }
+  if(p==='/api/brain/inbox'&&post){
+    const {seq:incoming,session,id,type,ttl_ms,payload}=JSON.parse(opts.body);
+    if(incoming!==next||(surface?(surface.session!==session||surface.id!==id):type!=='surface.present'))return unavailable();
+    if(type==='surface.dismiss')clearCard();
+    else{
+      if(payload.kind==='expression'&&(!Number.isInteger(ttl_ms)||
+          ttl_ms<2000||ttl_ms>30000||cxCheck(payload)))return unavailable();
+      surface={session,id,...payload};
+      until=now+ttl_ms;
+      showCard();
+    }
+    return data({ok:true,accepted:true,next_inbox_seq:++next});
+  }
+  if(p==='/api/display/canvas'&&post){
+    if(q.get('clear')==='1'){
+      if(!canvasFrame||q.get('canvas_id')!==String(canvasId))return unavailable();
+      canvasFrame=null;return data({ok:true,cleared:true})
+    }
+    const ttl=+q.get('ttl');
+    if(surface||(canvasFrame&&q.get('idle')==='1')||opts.body?.length!==434312||!Number.isInteger(ttl)||ttl<1000||ttl>300000)return unavailable();
+    canvasFrame=panelOrder(opts.body);canvasEnd=now+ttl;
+    return data({ok:true,canvas_id:++canvasId});
+  }
+  if(p==='/api/display/snapshot.rgb565'){
+    const foreground=expressionFrame||(!surface&&canvasFrame);
+    if(foreground)return new Response(foreground,{headers:{'X-Jarvis-Display-Frame':String(++seq)}});
+    if(fish&&tank.active&&!shade)return new Response(aquariumFrame().slice(),{headers:{'X-Jarvis-Display-Frame':String(++seq)}});
+    const key=shade?'shade':tank.active?(now<feedUntil&&tank.biome==='reef'?'bite':now<bubbleUntil&&tank.biome==='reef'?'bubbles':tank.biome):screen==='watch'?'watch-'+style:screen;
+    const bytes=Uint8Array.from(atob(shots[key]||shots.jarvis),c=>c.charCodeAt(0));
+    return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')),{headers:{'X-Jarvis-Display-Frame':String(++seq)}});
+  }
+  if(p==='/api/voice/depth'&&post){consult.auto=q.get('mode')==='auto';return data({ok:true,auto:consult.auto});}
+  if(p==='/api/cockpit')return data({uptime_ms:987345,voice:{consult,phase:'idle',privacy_paused:true,model:'models/gemini-4-live',setups:0},display:{canvas_active:!!canvasFrame,canvas_ttl_ms:canvasFrame?canvasEnd-now:0,space:screen,watch_style:style,actual_fps:24,glass3_mode:'auto',te_sync:true,te_waits:1530,render_frame_us:8400,transition:'shutter',aquarium_active:tank.active,aquarium_visible:tank.active&&!shade&&!surface&&!canvasFrame&&desk.mode==='normal',holo:true,hud:true},operator,brain:{surface_active:!!surface,surface_kind:surface?.kind,surface_title:surface?.title,surface_ttl_ms:surface?until-now:0,event_cursor:cursor,next_inbox_seq:next},network:{rssi:-52},power:{percent:74,charging:true,usb:true,cpu_mhz:240,chip_c:41},weather:{ok:true,temp_f:72,cond:'Clear',hi_f:76,lo_f:64,rain_pct:4},memory:{free_internal:98304,largest_internal_block:40960,free_psram:4404019},touch:{shade_open:shade},desk,notes:{items:notes}});
+  if(p==='/api/glass'){
+    screen=q.get('screen')||screen;style=q.get('style')||style;
+    if(q.has('screen'))shade=false;
+    return data({ok:true,screen,watch_style:style});
+  }
+  if(p==='/api/ui/shade'){shade=action==='open';return data({ok:true,shade_open:shade})}
+  if(p==='/api/device/levels'){for(const k of Object.keys(levels))if(q.has(k))levels[k]=+q.get(k);return data(levels)}
+  if(p==='/api/aquarium'){
+    if(action==='open'||action==='close'){
+      tank.active=action==='open';
+      if(tank.active)shade=false;
+    }
+    else if(action==='feed'){if(shade&&q.has('x'))return unavailable();fish?.tap(q.has('x')?+q.get('x'):233,q.has('y')?+q.get('y'):180);feedUntil=now+2800;tank.total_feeds++;tank.fish.forEach(f=>f.hunger=Math.max(0,f.hunger-10))}
+    else if(action==='clean')tank.algae=0;
+    else if(action==='biome')tank.biome=q.get('biome');
+    else if(action==='shake'){fish?.shake();bubbleUntil=now+2500;}
+    else if(post)return unavailable();
+    return data(tank);
+  }
+  if(p==='/api/notes'&&!post)return data({items:notes});
+  if(p==='/api/logs')return new Response('Offline preview');
+  return post?unavailable():data({});
+ };
+})();
+</script>

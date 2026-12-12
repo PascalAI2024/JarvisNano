@@ -1,0 +1,173 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* The real POST and guard functions run against host HTTP, pairing and tank ports. */
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include "jr_core/aquarium.h"
+#include "request_timing.h"
+
+typedef int esp_err_t;
+enum { HTTP_GET, HTTP_POST };
+enum { ESP_OK = 0, ESP_FAIL = -1, HTTPD_400_BAD_REQUEST = 400, HTTPD_404_NOT_FOUND = 404 };
+#define JR_CFG_PAIRING_TOKEN_CAP 65U
+static struct { atomic_bool consent_active; } s_tool_diag;
+typedef struct {
+    const char *uri, *query, *type, *body;
+    int status, method;
+    unsigned queries, responses, snapshots;
+} httpd_req_t;
+static const char *pairing = "fixture", *control = "1";
+static bool active, visible, busy;
+static struct { unsigned calls; uint16_t x, y; bool targeted; } feed;
+
+static void http_note_activity(void) {}
+static void secure_zero(void *buf, size_t n) { memset(buf, 0, n); }
+static esp_err_t jr_net_pairing_token_verify(const char *value, bool *ok)
+{ *ok = strcmp(value, "fixture") == 0; return ESP_OK; }
+static const char *header(const char *key)
+{
+    if (!strcmp(key, "X-JarvisNano-Token")) return pairing;
+    if (!strcmp(key, "X-JarvisNano-Control")) return control;
+    return "";
+}
+static size_t httpd_req_get_hdr_value_len(httpd_req_t *r, const char *key)
+{ (void)r; return strlen(header(key)); }
+static esp_err_t copy_value(char *out, size_t cap, const char *s, size_t n)
+{
+    if (n >= cap) return ESP_FAIL;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return ESP_OK;
+}
+static esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *r, const char *key, char *out, size_t cap)
+{ (void)r; return copy_value(out, cap, header(key), strlen(header(key))); }
+static esp_err_t httpd_req_get_url_query_str(httpd_req_t *r, char *out, size_t cap)
+{ ++r->queries; return copy_value(out, cap, r->query, strlen(r->query)); }
+static esp_err_t httpd_query_key_value(const char *q, const char *key, char *out, size_t cap)
+{
+    const size_t n = strlen(key);
+    while (*q) {
+        const size_t len = strcspn(q, "&");
+        if (len > n && q[n] == '=' && !strncasecmp(q, key, n))
+            return copy_value(out, cap, q + n + 1, len - n - 1);
+        q += len;
+        if (*q) ++q;
+    }
+    return ESP_FAIL;
+}
+static void httpd_resp_set_status(httpd_req_t *r, const char *status) { r->status = atoi(status); }
+static void httpd_resp_set_type(httpd_req_t *r, const char *type) { r->type = type; }
+static void httpd_resp_set_hdr(httpd_req_t *r, const char *key, const char *value)
+{ (void)r; (void)key; (void)value; }
+static void httpd_resp_sendstr(httpd_req_t *r, const char *body)
+{ r->body = body; ++r->responses; }
+static void httpd_resp_send_err(httpd_req_t *r, int status, const char *body)
+{ r->status = status; httpd_resp_sendstr(r, body); }
+static esp_err_t aquarium_send_json(httpd_req_t *r)
+{ ++r->snapshots; ++r->responses; return ESP_OK; }
+static bool app_aquarium_is_active(void) { return active; }
+static bool jr_display_aquarium_visible(void) { return visible; }
+static int app_aquarium_feed(uint16_t x, uint16_t y, bool targeted)
+{
+    ++feed.calls;
+    feed.x = x;
+    feed.y = y;
+    feed.targeted = targeted;
+    return busy ? -1 : 1;
+}
+/* Feeding should never dispatch a different mutation. */
+static void app_aquarium_set_active(bool b) { (void)b; abort(); }
+static void app_aquarium_clean(void) { abort(); }
+static void app_aquarium_shake(void) { abort(); }
+static void app_aquarium_set_biome(jr_aq_biome_t b) { (void)b; abort(); }
+static int app_aquarium_add(jr_aq_species_t sp, const char *s) { (void)sp; (void)s; abort(); }
+static bool app_aquarium_remove(uint8_t i) { (void)i; abort(); }
+static bool app_aquarium_remove_by_name(const char *s) { (void)s; abort(); }
+
+__PRODUCTION_HANDLER__
+
+static unsigned checks;
+#define CHECK(expr) do { ++checks; if (!(expr)) { \
+    fprintf(stderr, "FAIL line %d query '%s' expected %d got %d: %s\n", \
+            __LINE__, query, status, req.status, #expr); exit(1); } } while (0)
+
+static void post(const char *query, int status, uint16_t x, uint16_t y, bool targeted)
+{
+    httpd_req_t req = { .method = HTTP_POST, .uri = "/api/aquarium", .query = query, .status = 200 };
+    memset(&feed, 0, sizeof feed);
+    CHECK(aquarium_post_handler(&req) == ESP_OK);
+    CHECK(req.status == status);
+    CHECK(req.responses == 1);
+    CHECK(req.queries == (unsigned)(status != 401 && status != 403 && status != 423));
+    CHECK(req.snapshots == (unsigned)(status == 200));
+    CHECK(feed.calls == (unsigned)(status == 200 || status == 503));
+    if (status == 200) {
+        CHECK(feed.x == x && feed.y == y);
+        CHECK(feed.targeted == targeted);
+    } else if (status == 409) {
+        CHECK(req.type && !strcmp(req.type, "application/json"));
+        CHECK(req.body && strstr(req.body, "\"ok\":false") && strstr(req.body, "not visible"));
+    }
+}
+
+int main(void)
+{
+    const char *tap = "action=feed&x=136&y=290";
+    active = visible = true;
+    pairing = "";
+    post(tap, 401, 0, 0, false);
+    pairing = "invalid";
+    post(tap, 403, 0, 0, false);
+    pairing = "fixture";
+    control = "";
+    post(tap, 403, 0, 0, false);
+    control = "0";
+    post(tap, 403, 0, 0, false);
+    control = "1";
+    atomic_store(&s_tool_diag.consent_active, true);
+    post(tap, 423, 0, 0, false);
+    atomic_store(&s_tool_diag.consent_active, false);
+
+    busy = true;
+    post(tap, 503, 0, 0, false);
+    busy = false;
+    active = false;
+    post(tap, 409, 0, 0, false);
+    active = true;
+    visible = false;
+    post(tap, 409, 0, 0, false);
+    active = false;
+    post("action=feed", 200, 233, 180, false); /* legacy CLI works with the tank closed */
+
+    active = visible = true;
+    post(tap, 200, 136, 290, true);
+    post("action=feed", 200, 233, 180, false);
+    post("y=180&action=FEED&x=233", 200, 233, 180, true);
+    post("action=f%65ed&X=0&Y=218", 200, 0, 218, true);
+    post("action=feed&y=247&x=465", 200, 465, 247, true);
+    post("action=feed&x=232&y=0", 200, 232, 0, true);
+    post("action=feed&x=233&y=465", 200, 233, 465, true);
+
+    const char *invalid[] = {
+        "", "action=f%zzed", "x=100&y=200", "action=feed&x=100", "action=feed&y=200",
+        "action=feed&x&y=233", "action=feed&x=233&y=", "action=feed&x=-1&y=233",
+        "action=feed&x=233&y=+9", "action=feed&x=233&y=2.0", "action=feed&x=23a&y=233",
+        "action=feed&x=233&y=%31", "action=feed&x=0001&y=233", "action=feed&x=466&y=233",
+        "action=feed&x=233&y=466", "action=feed&x=233&x=233&y=180",
+        "action=feed&y=233&x=180&y=234", "action=feed&x=233&X=234&y=180",
+        "action=feed&x=0&y=0", "action=feed&x=465&y=465",
+        "action=feed&x=0&y=217", "action=feed&x=465&y=248",
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)
+        post(invalid[i], 400, 0, 0, false);
+
+    /* A truncated query could otherwise turn a tap into a default feed. */
+    char too_long[300] = "action=feed&x=233&y=";
+    memset(too_long + strlen(too_long), '9', sizeof too_long - strlen(too_long) - 1);
+    post(too_long, 400, 0, 0, false);
+
+    printf("aquarium HTTP passed (%u checks)\n", checks);
+    return 0;
+}

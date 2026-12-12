@@ -11,13 +11,15 @@ __PRODUCTION_SOURCE__
 _Atomic bool s_voice_privacy_paused;
 _Atomic bool s_ota_active;
 static _Atomic uint32_t lease_until_ms;
+static bool phone_pending;
+bool phone_request_pending(void) { return phone_pending; }
 static unsigned brain_lock_token;
 SemaphoreHandle_t s_brain_lock = &brain_lock_token;
 enum { CACHE = 1, TIMER, CAPTION, PANEL_OFF, PANEL_ON, AUDIO, IMU_STOP,
        IMU_ARM, GPIO, EXT0, EXT1, PD, TIMER_CANCEL, SLEEP };
 enum { CLAIM_NONE, CLAIM_CAPTION, CLAIM_PANEL_WAIT, CLAIM_AUDIO, CLAIM_IMU,
        CLAIM_RECOVERY };
-enum { CLAIM_OTA = 1, CLAIM_LEASE };
+enum { CLAIM_OTA = 1, CLAIM_LEASE, CLAIM_PHONE };
 static unsigned checks, scenarios;
 #define CHECK(test) do { ++checks; if (!(test)) { \
     fprintf(stderr, "FAIL scenario=%u line=%d: %s\n", scenarios, __LINE__, #test); \
@@ -66,6 +68,7 @@ static void reset(bool privacy)
     fake.now_ms = 10000U;
     s_brain_lock = &brain_lock_token;
     atomic_store(&s_ota_active, false);
+    phone_pending = false;
     atomic_store(&lease_until_ms, 0U);
     s_rtc_sleep_magic = prior_magic;
     s_rtc_sleeps = prior_count;
@@ -105,6 +108,7 @@ static void attempt_claim(unsigned stage)
     if (xSemaphoreTake(s_brain_lock, 100U) != pdTRUE) return;
     ++fake.claims_accepted;
     if (fake.claim_kind == CLAIM_OTA) atomic_store(&s_ota_active, true);
+    else if (fake.claim_kind == CLAIM_PHONE) phone_pending = true;
     else atomic_store(&lease_until_ms, fake.now_ms + 180000U);
     xSemaphoreGive(s_brain_lock);
 }
@@ -268,9 +272,12 @@ int main(void)
             atomic_store(&s_ota_active, true);
             refused(0, 0, 0, 0, 0);
             reset(privacy); atomic_store(&s_sleep_force, forced);
+            phone_pending = true;
+            refused(0, 0, 0, 0, 0);
+            reset(privacy); atomic_store(&s_sleep_force, forced);
             atomic_store(&lease_until_ms, fake.now_ms + 1U);
             refused(0, 0, 0, 0, 0);
-            for (unsigned kind = CLAIM_OTA; kind <= CLAIM_LEASE; ++kind)
+            for (unsigned kind = CLAIM_OTA; kind <= CLAIM_PHONE; ++kind)
             for (unsigned stage = CLAIM_CAPTION; stage <= CLAIM_PANEL_WAIT; ++stage) {
                 reset(privacy); atomic_store(&s_sleep_force, forced);
                 fake.claim_kind = kind; fake.claim_stage = stage;
@@ -284,7 +291,7 @@ int main(void)
         refused(1, 1, 1, 1, 0); CHECK(fake.lock_takes == 0U);
         reset(privacy); fake.lock_busy = true;
         refused(1, 1, 1, 1, 0); CHECK(fake.lock_takes == 1U);
-        for (unsigned kind = CLAIM_OTA; kind <= CLAIM_LEASE; ++kind)
+        for (unsigned kind = CLAIM_OTA; kind <= CLAIM_PHONE; ++kind)
         for (unsigned stage = CLAIM_AUDIO; stage <= CLAIM_IMU; ++stage) {
             reset(privacy); fake.claim_kind = kind; fake.claim_stage = stage;
             succeeded(300U, SLEEP_ARMED_TIMER | SLEEP_ARMED_LIFT | SLEEP_ARMED_TOUCH);

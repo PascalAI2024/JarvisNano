@@ -1,58 +1,71 @@
-# Gemini Live API — v5 Transport Verification (2026-07-07)
+# Gemini Live transport in v5
 
-**Status** — current v5 protocol reference. External API findings were
-source-verified on 2026-07-07 and reconciled with the live firmware on
-2026-08-28. The older [`gemini-live-api.md`](./gemini-live-api.md) is retained
-only as a v4 history record.
+## Firmware configuration
 
-**How we use it here** — `components/jr_transport` owns
-`BidiGenerateContent` framing, setup, server VAD events, audio parsing, tool
-calls, and bounded session state. `main/main.c` supplies policy and
-`components/jr_audio` supplies a 16 kHz AEC-clean uplink; native downlink is
-24 kHz. The primary model constant is
-`models/gemini-3.1-flash-live-preview`, with
-`models/gemini-2.5-flash-native-audio-preview-12-2025` as fallback.
+Reviewed 2026-12-12.
 
-**2026-11-27:** the primary model is now `models/gemini-3.8-live` (setup omits `thinkingConfig` for it); the fallback is unchanged.
+**Gemini 4 Live in fast mode** is the primary voice model. The
+[voice task](../../main/main.c#L6964) selects `JR_GEMINI_MODEL_PRIMARY`,
+currently `models/gemini-4-live`. The
+[model constants](../../components/jr_transport/include/jr_transport/gemini_live.h#L47)
+also define `JR_GEMINI_MODEL_FALLBACK` as `models/gemini-3.8-live`.
+**3.8 is a manual pin only.** The firmware does not switch models on
+connection failures.
 
-Model availability is provider-controlled. Recheck the official catalog before
-a release rather than treating this dated research pass as an availability
-guarantee.
+The [primary setup builder](../../components/jr_transport/src/gemini_live.c#L146)
+omits `thinkingConfig` for both pins. For Gemini 4 Live, leaving the
+thinking level unset selects fast mode. The
+[WebSocket setup](../../main/main.c#L6937) sends the API key in the
+`x-goog-api-key` upgrade header and keeps the URL free of credentials.
+Audio uses mono PCM16 at 16 kHz upstream and 24 kHz downstream.
 
----
+With [adaptive voice](../ADAPTIVE_VOICE.md) set to **Auto**, a separate
+Gemini 4 Live session can answer a text question at `MEDIUM`. The primary
+connection stays fast and retains its synchronous tools. The **Fast**
+override disables new consultations for this boot.
 
-## VERDICT — the three things that matter most
+### Check what the firmware received
 
-1. **Model ID: retire `models/gemini-2.5-flash-native-audio-latest`.** It does
-   not appear in the current model catalog, deprecations table, or any
-   fetch-verified page — treat it as unconfirmed/unverifiable, not "known
-   good." Also retire `gemini-2.5-flash-native-audio-preview-09-2025`
-   (confirmed 404). **Use `models/gemini-3.1-flash-live-preview`** as the
-   primary v5 model (current flagship Live/native-audio preview, release date
-   March 11 2026 per Google's own deprecations table, used in the current
-   official get-started code samples), with **`models/gemini-2.5-flash-native-audio-preview-12-2025`**
-   as a fallback/alternate. See the open discrepancy flagged below re: this
-   repo's earlier 404 on the 3.1 string.
-2. **`thinkingLevel` moved (or was always) nested**: it lives at
-   `generationConfig.thinkingConfig.thinkingLevel`, not flat under
-   `generationConfig` and not top-level in `setup`. v4's setup code should be
-   checked against this — if it's setting a flat field, the server is likely
-   silently ignoring it.
-3. **Session resilience has three hard edges v5 must handle**: the raw
-   WebSocket connection caps at **~10 minutes regardless of session type**
-   (separate from the 15-min audio-only / 2-min audio+video session caps);
-   `goAway.timeLeft` is a **protobuf `Duration` type, not a raw number of
-   seconds**; and a `sessionResumptionUpdate` handle is only usable when
-   `resumable: true` — a handle captured mid-generation or mid-function-call
-   comes back empty and unusable. Also: **never send `audioStreamEnd` in
-   manual/push-to-talk mode** — it is documented as valid only under
-   automatic (server-side) VAD, which explains v4's prior PTT bug where
-   `audioStreamEnd` left the session stuck in `THINKING`.
+Read [`/api/cockpit`](../../main/http_routes.c#L4712) on the paired device.
+Each field answers a different question.
 
-Endpoint and core setup-field shapes are otherwise **unchanged** from the v4
-baseline — this is a narrower delta than "gemini-3.x 404" made it sound.
+| Field | Meaning |
+| --- | --- |
+| `voice.model` | Model string selected for setup. |
+| `voice.setups` | Number of primary voice `setupComplete` acknowledgements [received since boot](../../main/main.c#L2665). |
+| `voice.ws_connected` | Whether the WebSocket is currently connected. |
+| `voice.consult` | Separate second-opinion controls, timing and attempt counters. |
 
----
+The [device health route](../../main/http_routes.c#L1650) also reports
+`transport.model` and `transport.setups`. A positive setup count survives
+a disconnect. To verify a fresh session, look for an increase after
+reconnecting. Test a spoken turn separately to check the microphone and
+speaker path.
+
+### Why fast mode
+
+On 2026-12-09, three tool turns per setting yielded a median of **766 ms**
+from the end of speech to the first post-tool audio with the level omitted,
+versus **3,125 ms** with `low`. With `low`, the model also spoke before
+calling the tool. These were local measurements.
+
+The [Live API thinking guide](https://ai.google.dev/gemini-api/docs/live-api/thinking)
+as read on 2026-12-09 described `LOW`, `MEDIUM` and `HIGH` as background
+reasoning modes requiring `NON_BLOCKING` function declarations. The firmware
+leaves `behavior` unset. Recheck provider availability and requirements
+before changing the model pin.
+
+## Historical API research
+
+<details>
+<summary>July 2026 protocol notes and September 2026 pacing measurements</summary>
+
+The July 7 research compared the [v4 baseline](./gemini-live-api.md) with
+the API at the time. The team reconciled the notes with firmware on August
+28 and measured server pacing on September 1. Gemini 3.8 Live replaced the
+older model on November 27, followed by Gemini 4 Live on December 9.
+The model advice and query-string authentication examples below are
+historical. Use the firmware settings above for current builds.
 
 ## 1. Endpoint + auth (fetch-verified 2026-07-07)
 
@@ -72,14 +85,17 @@ baseline — this is a narrower delta than "gemini-3.x 404" made it sound.
   but not required for baseline functionality.
   [Ephemeral tokens](https://ai.google.dev/gemini-api/docs/live-api/ephemeral-tokens) — HIGH, fetch-verified.
 
-## 2. Model IDs (fetch-verified 2026-07-07)
+## 2. Historical model IDs (2026-07-07)
+
+These entries record the July catalog. For the active model pin, see
+[firmware configuration](#firmware-configuration).
 
 | Model string | Status | Notes |
 |---|---|---|
-| `gemini-3.1-flash-live-preview` | **Current flagship, Preview** | Release date March 11 2026 per official deprecations table; used in current official get-started-websocket sample; audio-to-audio, barge-in support. **RECOMMENDED for v5.** |
-| `gemini-2.5-flash-native-audio-preview-12-2025` | Valid, Preview | Released Dec 12 2025, no shutdown date announced. Successor to the `-09-2025` string. **Recommended fallback.** A Google AI Developers Forum thread (WebSearch snippet only, not independently fetched — LOW confidence, single source) reports this model returning WS close code `1011` mid-turn at ~80% rate starting 2026-05-27 — worth a smoke test before committing to it as primary fallback. |
+| `gemini-3.1-flash-live-preview` | Former primary | The July sample used this preview, dated March 11, 2026 in the deprecations table. |
+| `gemini-2.5-flash-native-audio-preview-12-2025` | Former alternate | Released Dec 12, 2025. A forum search snippet reported mid-turn WebSocket close code `1011` in May 2026. That report was never independently verified. |
 | `gemini-2.5-flash-native-audio-preview-09-2025` | **Confirmed dead — 404** | Direct fetch of its model page returns HTTP 404; absent from the deprecations table (likely pruned post-shutdown). |
-| `gemini-2.5-flash-native-audio-latest` | **Unconfirmed / unverifiable** | This is the repo's CURRENT `GEMINI_LIVE_MODEL` constant (`cap_gemini_live.c:117`). Not present in the models catalog, deprecations table, or any direct hit. Google does use `-latest` aliases elsewhere but nothing ties this specific alias to a live model right now. Do not treat as safe. |
+| `gemini-2.5-flash-native-audio-latest` | Unconfirmed | The v4 `GEMINI_LIVE_MODEL` constant (`cap_gemini_live.c:117`) had no matching entry in the July catalog or deprecations table. |
 | `gemini-2.0-flash-live-001` | Shutdown 2025-12-09 | Confirmed, matches prior baseline. |
 | `gemini-live-2.5-flash-preview` | Shutdown 2025-12-09 | Released June 17 2025 — a different string from anything in the v4 baseline docs. |
 | `gemini-live-2.5-flash-preview-native-audio-09-2025` / `gemini-live-2.5-flash-native-audio` | **Do not use** | Referenced only in a low-confidence WebSearch snippet claiming a March 19 2026 deprecation/migration; neither string is present in the official deprecations table on direct fetch, and the `gemini-live-2.5-flash-native-audio` model page 404s. Likely stale/paraphrased third-party content. |
@@ -89,9 +105,7 @@ got a live 404 testing `gemini-3.1-flash-live-preview`, yet the model's own
 official page states a release date of **March 11, 2026** — over two months
 before that 404 was observed. Possible explanations: a staged/allowlisted
 rollout ahead of full public doc publication, or the exact string tested
-differed subtly from the current canonical one. State this as unresolved; if
-v5 hits a 404 on this string, that history is why — retest carefully rather
-than assuming the string is simply wrong.
+differed subtly from the documented one. The cause remained unresolved.
 
 No `gemini-3.0` or other `3.x` live/native-audio variant besides `3.1-flash-live-preview`
 was found in the catalog (MEDIUM confidence — negative result).
@@ -323,8 +337,8 @@ No fields were found renamed or removed relative to the v4 baseline's known set.
 
 | Area | v4 baseline | Verified 2026-07-07 |
 |---|---|---|
-| Model | `gemini-2.5-flash-native-audio-latest` | **Unverifiable — retire.** Use `gemini-3.1-flash-live-preview` (primary) or `gemini-2.5-flash-native-audio-preview-12-2025` (fallback). |
-| `gemini-3.1-flash-live-preview` | Believed non-existent (404 on 2026-05-23) | **Real, current flagship preview**, per official model page + deprecations table (release March 11 2026). Open discrepancy on the earlier 404 — unresolved, retest before relying on it. |
+| Model | `gemini-2.5-flash-native-audio-latest` | July's review could not verify this alias. |
+| `gemini-3.1-flash-live-preview` | HTTP 404 on 2026-05-23 | Listed as a March 11 preview in July's review. The earlier 404 remained unexplained. |
 | `thinkingLevel` location | Ambiguous ("generationConfig? top-level?") | **Resolved: `generationConfig.thinkingConfig.thinkingLevel`** — nested, not flat. |
 | `thinkingBudget` vs `thinkingLevel` | Not distinguished | `thinkingBudget` = Gemini 2.5-series param; `thinkingLevel` = Gemini 3.x param. 2.5-native-audio's actual handling of `thinkingLevel` unconfirmed by docs — test, don't assume. |
 | `realtimeInputConfig` | `automaticActivityDetection` + `activityHandling` only | **New sibling field `turnCoverage`** added. |
@@ -387,13 +401,12 @@ below that, one hole of 81–407 ms per reply survived. A WebSocket receive
 queue of 24 frames overflowed on the post-stall burst and dropped speech
 before parsing; 96 does not.
 
-## Open questions
+## Open questions from the July review
 
 - Why did `gemini-3.1-flash-live-preview` 404 on 2026-05-23 when its official release
-  date is March 11 2026? Retest directly before committing v5 to this model.
+  date is March 11 2026?
 - Does `gemini-2.5-flash-native-audio-preview-12-2025` actually have the WS-close-1011
-  instability reported in the single forum thread found? Worth a direct fetch of that
-  thread and/or a live smoke test before relying on it as the fallback model.
+  instability reported in the single forum thread found?
 - Does `gemini-2.5-flash-native-audio-preview-12-2025` actually use `thinkingLevel` or
   does it require `thinkingBudget` — the model page doesn't say, and v4's "acceptance"
   evidence (setupComplete returned) doesn't rule out the field being silently ignored.
@@ -403,9 +416,10 @@ before parsing; 96 does not.
 - What is the actual current per-key concurrent-session limit for the raw Gemini API
   (not Firebase AI Logic)? The official `ai.google.dev/gemini-api/docs/rate-limits` page
   defers to the account-specific AI Studio dashboard rather than publishing a number.
-- No official backoff/retry-timing guidance exists for reconnects after a session drop
-  — v5 will need to pick its own strategy (exponential backoff is the sane default, but
-  it's not Google-prescribed).
+- The July review found no provider guidance on reconnect timing after a
+  dropped session.
+
+</details>
 
 ---
 

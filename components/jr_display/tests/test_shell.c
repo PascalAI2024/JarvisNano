@@ -20,12 +20,9 @@
  *      matrix over a poisoned frame and checking that every pixel outside the
  *      circle is untouched.
  *
- *   2. The firmware update ring at r140-154 is drawn on EVERY space, clears
- *      every space's headline beneath it and JR_DISPLAY_SAFE_R above it, and
- *      is the one thing that may appear on JARVIS at rest. Those are
- *      arithmetic claims about glyph corners and a gating claim about the
- *      shell, so test_ota_ring_band and its neighbours measure the actual
- *      drawn pixels instead of trusting the comment.
+ *   2. An update owns the complete frame. Its illuminated pixels fit the
+ *      shell circle and its underlying face cannot show through, including
+ *      across an update publication between strips.
  *
  * Strip invariance gets the same treatment as hud_render: the presenter blits
  * 12-row strips (466 = 38*12 + 10, ragged tail), so any y-dependent state that
@@ -253,6 +250,43 @@ static void test_transition_publishes_a_new_serial(void)
     CHECK((after & NAV_FORWARD_BIT) != 0U, "direction recorded");
 }
 
+static void test_apps_navigation(void)
+{
+    reset_nav();
+    jr_display_watch_style_set(JR_WATCH_STYLE_REACTOR);  /* uses the top style bit */
+    jr_display_nav_next();
+    jr_display_nav_home();
+    const uint32_t home = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
+    jr_display_nav_shade(true);
+    jr_display_nav_apps(99);
+    CHECK(jr_display_apps_page() == 2 && jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_APPS &&
+          !sp_shade_open(), "opening the last page replaces the shade");
+    const uint32_t word = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
+    CHECK((word & ~(NAV_OVL_MASK | (3u << 21))) == home && ((word >> 21) & 3u) == 2u,
+          "page bits 21..22 must preserve style, space, previous space, direction and serial");
+    const unsigned wakes = s_stub_notifies;
+    jr_display_nav_apps(2);
+    jr_display_nav_shade(false);
+    CHECK(s_stub_notifies == wakes && jr_display_apps_page() == 2,
+          "same page or stale shade dismissal neither restarts nor closes Apps");
+    jr_display_nav_apps(-1);
+    CHECK(__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) == home, "close clears both page bits");
+    jr_display_nav_apps(1);
+    jr_display_nav_up();
+    jr_display_nav_apps(-1);
+    CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_DETAIL && jr_display_apps_page() == -1,
+          "a later detail sheet survives stale Apps dismissal");
+    jr_display_nav_apps(1);
+    jr_display_nav_shade(true);
+    CHECK(sp_shade_open() && jr_display_apps_page() == -1, "shade replaces Apps");
+    jr_display_nav_apps(2);
+    jr_display_nav_set(JR_DISPLAY_SPACE_WEATHER);
+    CHECK(jr_display_nav_space() == JR_DISPLAY_SPACE_WEATHER && jr_display_apps_page() == -1 &&
+          jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE &&
+          jr_display_watch_style() == JR_WATCH_STYLE_REACTOR, "opening Weather releases Apps");
+    reset_nav();
+}
+
 static void test_legacy_shade_bit_still_opens_the_shade(void)
 {
     /* An existing caller that tracks its own shade flag keeps working while
@@ -300,45 +334,17 @@ static void test_ota_word_clamps_everything(void)
     CHECK((ota_word() & 0xFu) == JR_DISPLAY_OTA_IDLE, "bad state -> idle");
 }
 
-static void test_ota_arc_semantics(void)
-{
-    /* A half-filled ring must never appear for a state that is not making
-     * progress: only RECEIVING is a measurement. */
-    CHECK(sp_ota_fill(JR_DISPLAY_OTA_RECEIVING, 42) == 42, "receiving tracks");
-    CHECK(sp_ota_fill(JR_DISPLAY_OTA_RECEIVING, 250) == 100, "clamped high");
-    CHECK(sp_ota_fill(JR_DISPLAY_OTA_RECEIVING, -3) == 0, "clamped low");
-    CHECK(sp_ota_fill(JR_DISPLAY_OTA_PREFLIGHT, 70) == 0, "preflight is a track");
-    CHECK(sp_ota_fill(JR_DISPLAY_OTA_PROBATION, 0) == 100, "probation is full");
-    CHECK(sp_ota_fill(JR_DISPLAY_OTA_ROLLED_BACK, 0) == 100, "rollback is full");
-    CHECK(sp_ota_fill(JR_DISPLAY_OTA_FAILED, 0) == 100, "failure is full");
-
-    /* The two healthy resting states leave the dial quiet. */
-    CHECK(!sp_ota_ringing(JR_DISPLAY_OTA_IDLE), "idle is quiet");
-    CHECK(!sp_ota_ringing(JR_DISPLAY_OTA_VALID), "valid is quiet");
-    CHECK(sp_ota_ringing(JR_DISPLAY_OTA_PREFLIGHT), "preflight rings");
-    CHECK(sp_ota_ringing(JR_DISPLAY_OTA_BLOCKED), "blocked rings");
-    CHECK(sp_ota_ringing(JR_DISPLAY_OTA_PROBATION), "probation rings");
-
-    /* Gold is privacy's alone; an update must never borrow it. */
-    for (int s = 0; s <= JR_DISPLAY_OTA_ROLLED_BACK; ++s) {
-        CHECK(sp_ota_native((jr_display_ota_state_t)s) != SP_C_GOLD,
-              "state %d is not gold", s);
-    }
-}
-
 static void test_ota_names_fit_their_column(void)
 {
     /* A state change must not be able to truncate the value column. */
-    for (int s = 0; s <= JR_DISPLAY_OTA_ROLLED_BACK; ++s) {
+    for (int s = 0; s <= JR_DISPLAY_OTA_REBOOTING; ++s) {
         const char *n = sp_ota_name((jr_display_ota_state_t)s);
         CHECK(strlen(n) < (size_t)SP_COL_MAX, "%s fits the column", n);
         CHECK(strlen(n) < (size_t)SP_LABEL_CAP, "%s fits the headline", n);
     }
 }
 
-/* Stage POWER, fully presented, with the given OTA state. POWER is where the
- * update's UPDATE and SLOT rows live now that SETTINGS is gone; the ring
- * itself belongs to no space, and stage_ring_at_rest below stages each one. */
+/* Stage POWER, fully presented, with the given OTA state. */
 static void stage_power(jr_display_ota_state_t st, uint8_t pct, int overlay)
 {
     reset_nav();
@@ -527,6 +533,14 @@ static void test_status_headline_says_the_worst_thing_first(void)
     jr_display_jarvis_set_session(false, 0U, 600U);
     h = sp_headline(JR_DISPLAY_SPACE_STATUS);
     CHECK(strcmp(h, "UP 10M") == 0, "minutes alone, got '%s'", h);
+    const uint32_t revision = atomic_load(&s_data_rev);
+    jr_display_jarvis_set_session(false, 0U, 659U);
+    CHECK(atomic_load(&s_data_rev) == revision && s_jarvis_secs == 659U,
+          "elapsed seconds remain available without dirtying a minute-only headline");
+    jr_display_jarvis_set_session(false, 0U, 660U);
+    CHECK(atomic_load(&s_data_rev) != revision &&
+          strcmp(sp_headline(JR_DISPLAY_SPACE_STATUS), "UP 11M") == 0,
+          "uptime minute advances even between wall clock minutes");
     jr_display_jarvis_set_session(false, 0U, 2U * 86400U + 14U * 3600U + 59U);
     h = sp_headline(JR_DISPLAY_SPACE_STATUS);
     CHECK(strcmp(h, "UP 2D 14H") == 0, "days and hours, got '%s'", h);
@@ -773,7 +787,7 @@ static void test_render_clock_counts_frames_and_latches_a_second(void)
 
 /* The four stats under the ring: WIFI, LINK, TOOLS, CHIP. Label over value,
  * a value in ink when it is up and dim (grey at about a third) when it is not.
- * While an update rings the stats are not drawn at all: they cross its band. */
+ */
 static int stat_cx(int i)
 {
     static const int k_dx[4] = { -78, -26, 26, 78 };
@@ -846,27 +860,6 @@ static void test_status_face_follows_the_links(void)
     CHECK(down_ink == 0, "no wifi is dim: %zu ink pixels", down_ink);
     CHECK(down > 30, "DOWN is written, dim: %zu pixels", down);
 
-    /* An update rings across the stats' rows, so they are not drawn: every
-     * pixel in the stat boxes is either the update ring's or untouched. */
-    links(true, -34, "198.51.100.7", true, 2U, false, false);
-    stage_ring_at_rest(JR_DISPLAY_SPACE_STATUS, JR_DISPLAY_OTA_RECEIVING, 42U);
-    s_space_veil = 0;         /* the veil would dim the poison too */
-    fb = render_frame();
-    if (!fb) {
-        return;
-    }
-    size_t leaked = 0;
-    for (int y = SG_STAT_LABEL_Y - 2; y < SG_STAT_VALUE_Y + 18; ++y) {
-        for (int x = SP_CX - 100; x < SP_CX + 100; ++x) {
-            const int dx = x - SP_CX, dy = y - SP_CY;
-            const int r = sp_isqrt(dx * dx + dy * dy);
-            if (r < SP_OTA_IN - 1 || r > SP_OTA_OUT + 1) {
-                leaked += fb[(size_t)y * HUD_W + x] != POISON && r < SP_ORB_TRACK_IN - 1;
-            }
-        }
-    }
-    free(fb);
-    CHECK(leaked == 0, "%zu stat pixels drawn while the update ring is up", leaked);
 }
 
 /* The shade's two readouts are where volume and light are read now that the
@@ -901,12 +894,11 @@ static uint16_t *render_frame(void)
     for (size_t i = 0; i < px; ++i) {
         fb[i] = POISON;
     }
-    /* The presenter's order, minus the clock (which has its own test): the
-     * shell first, then the update ring above it. */
+    /* Exercise the shell in isolation. The opaque foreground owns its own
+     * scan, including the black pixels outside the shell. */
     for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
         const int y2 = y + STRIP_ROWS > HUD_H ? HUD_H : y + STRIP_ROWS;
         apply_space_overlay(&s_display, y, y2, fb + (size_t)y * HUD_W);
-        apply_ota_ring(&s_display, y, y2, fb + (size_t)y * HUD_W);
     }
     return fb;
 }
@@ -929,6 +921,7 @@ static void test_never_leaves_shell_radius(void)
         JR_DISPLAY_OTA_BLOCKED,   JR_DISPLAY_OTA_RECEIVING,
         JR_DISPLAY_OTA_PROBATION, JR_DISPLAY_OTA_VALID,
         JR_DISPLAY_OTA_FAILED,    JR_DISPLAY_OTA_ROLLED_BACK,
+        JR_DISPLAY_OTA_VERIFYING, JR_DISPLAY_OTA_REBOOTING,
     };
     static const int overlays[] = {
         JR_DISPLAY_OVERLAY_NONE, JR_DISPLAY_OVERLAY_DETAIL,
@@ -999,92 +992,94 @@ static void test_never_leaves_shell_radius(void)
           worst);
 }
 
-/* The update ring's two neighbours are the headline inside it and the safe
- * area outside it. Measure the pixels actually drawn rather than trust the
- * arithmetic in the comment — on EVERY space, because the ring belongs to
- * none of them: a firmware update must be visible wherever the glass is,
- * including the face at rest, where the shell itself draws nothing. */
-static void test_ota_ring_band(void)
+static void test_operator_cards(void)
 {
-    for (int space = 0; space < (int)JR_DISPLAY_SPACE_COUNT; ++space) {
-        /* Pin the headline so the OTA state change cannot move it: a caller
-         * label outranks the composed one, which leaves the ring as the only
-         * difference between the two frames. JARVIS has no headline. */
-        stage_ring_at_rest(space, JR_DISPLAY_OTA_IDLE, 0U);
-        if (space != JR_DISPLAY_SPACE_JARVIS) {
-            jr_display_space_set_label((jr_display_space_t)space, "PINNED",
-                                       NULL);
-            sp_compose();
-        }
-        uint16_t *quiet = render_frame();
-        stage_ring_at_rest(space, JR_DISPLAY_OTA_RECEIVING, 63U);
-        uint16_t *ringing = render_frame();
-        if (!quiet || !ringing) {
-            printf("FAIL %s: allocation failed\n", __func__);
-            g_failures++;
-            free(quiet);
-            free(ringing);
-            return;
-        }
+    CHECK(surface_parse_pct_one("0%") == 0 && surface_parse_pct_one("build 100%") == 100 &&
+          surface_parse_pct_one("101% 1000% 1.5% -5%") == -1 &&
+          surface_parse_pct_one("101% then 25%") == 25, "only real integer readings drive the dial");
+    const size_t pixels = (size_t)HUD_W * HUD_H;
+    uint16_t *a = malloc(pixels * sizeof *a), *b = malloc(pixels * sizeof *b);
+    CHECK(a && b, "card frame allocation");
+    if (!a || !b) { free(a); free(b); return; }
+    const uint32_t clock = s_fade_prev_ms;
+    const bool swap = s_display.board.swap_color_bytes;
+    s_display.board.swap_color_bytes = false;
+    s_fade_prev_ms = 128;
+    jr_display_surface_t card = { .kind = JR_DISPLAY_SURFACE_PROGRESS,
+        .title = "Firmware build", .body = "25% Compiling" };
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "progress presents");
+    memset(a, 0, pixels * sizeof *a);
+    memset(b, 0, pixels * sizeof *b);
+    apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, a);
+    CHECK(a[233 * HUD_W + 434] == 0xFFFFu && a[233 * HUD_W + 32] == 0x2128u,
+          "25 percent ends at three o'clock and leaves nine unfilled");
+    strcpy(card.body, "Compiling");
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "indeterminate presents");
+    apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, a);
+    s_fade_prev_ms += 512;
+    apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, b);
+    CHECK(memcmp(a, b, pixels * sizeof *a) != 0, "waiting sweeps with the frame clock");
 
-        int lo = 9999, hi = -1, changed = 0;
-        for (size_t i = 0; i < (size_t)HUD_W * HUD_H; ++i) {
-            if (quiet[i] == ringing[i]) {
-                continue;
-            }
-            const int r = radius_of((int)i);
-            /* STATUS's stats and WEATHER's age line cross the ring's band, so
-             * they give way while it rings: that is a change, by design,
-             * everywhere in their rows but the band itself. */
-            const int y = (int)(i / HUD_W);
-            if ((space == JR_DISPLAY_SPACE_STATUS || space == JR_DISPLAY_SPACE_WEATHER) &&
-                y >= SG_STAT_LABEL_Y - 2 && y < SG_STAT_VALUE_Y + 18 &&
-                (r < SP_OTA_IN - 1 || r > SP_OTA_OUT + 1)) {
-                continue;
-            }
-            if (r < lo) {
-                lo = r;
-            }
-            if (r > hi) {
-                hi = r;
-            }
-            ++changed;
-        }
-
-        CHECK(changed > 0, "space %d: the ring drew something", space);
-        CHECK(lo >= SP_OTA_IN - 1, "space %d: inner edge at r=%d, expected >= %d",
-              space, lo, SP_OTA_IN - 1);
-        CHECK(hi <= SP_OTA_OUT + 1, "space %d: outer edge at r=%d, expected <= %d",
-              space, hi, SP_OTA_OUT + 1);
-        CHECK(hi <= JR_DISPLAY_SAFE_R,
-              "space %d: readable content stays in the safe area", space);
-        CHECK(hi < 215,
-              "space %d: clears the battery rim, the privacy ring and the arcs",
-              space);
-
-        /* IDLE and VALID are both quiet, so moving between them must change
-         * nothing at all on the glass. */
-        free(ringing);
-        stage_ring_at_rest(space, JR_DISPLAY_OTA_VALID, 100U);
-        ringing = render_frame();
-        if (ringing) {
-            CHECK(memcmp(quiet, ringing,
-                         (size_t)HUD_W * HUD_H * sizeof *quiet) == 0,
-                  "space %d: VALID draws no ring", space);
-        }
-        if (space != JR_DISPLAY_SPACE_JARVIS) {
-            jr_display_space_set_label((jr_display_space_t)space, NULL, NULL);
-        }
-        free(quiet);
-        free(ringing);
+    card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_CONSENT, .title = "Apply changes?",
+        .body = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        .action_count = 2, .action_labels = {"Deny", "Allow"} };
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "consent presents");
+    const uint32_t press_ms = (uint32_t)(s_fake_us / 1000);
+    CHECK(!jr_display_consent_token(press_ms), "cannot hold before consent is drawn");
+    CHECK(jr_display_surface_hit_test(70, 300) == 0 && jr_display_surface_hit_test(233, 327) == -1 &&
+          jr_display_surface_hit_test(396, 354) == 1 && jr_display_surface_hit_test(315, 355) == -1,
+          "consent touch targets keep their edges and dead zone");
+    for (size_t i = 0; i < pixels; ++i) a[i] = b[i] = POISON;
+    jr_display_surface_hold_set(65);
+    apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, a);
+    const uint32_t token = jr_display_consent_token(press_ms);
+    CHECK(token && !jr_display_consent_token(press_ms - 1), "reject taps queued before first scan");
+    s_display.board.swap_color_bytes = true;
+    for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
+        if (y == STRIP_ROWS) jr_display_surface_hold_set(90);
+        const int end = y + STRIP_ROWS < HUD_H ? y + STRIP_ROWS : HUD_H;
+        apply_surface_overlay(&s_display, 0, y, HUD_W, end, b + y * HUD_W);
     }
+    int leaked = 0, mismatched = 0;
+    for (size_t i = 0; i < pixels; ++i) {
+        const int dx = (int)(i % HUD_W) - HUD_W / 2, dy = (int)(i / HUD_W) - HUD_H / 2;
+        if (dx * dx + dy * dy > JR_DISPLAY_SHELL_R_MAX * JR_DISPLAY_SHELL_R_MAX) {
+            leaked += a[i] != POISON || b[i] != POISON;
+        } else {
+            mismatched += a[i] != glass_bswap(b[i]);
+        }
+    }
+    CHECK(!leaked && !mismatched, "hold strips leaked %d pixels and tore %d", leaked, mismatched);
+    apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, b);
+    CHECK(a[233 * HUD_W + 28] != glass_bswap(b[233 * HUD_W + 28]), "hold advances on the next scan");
+    surface_text_t lines;
+    surface_layout(&lines, card.body, 233, 248, 312, 3, GLASS_FONT_TEXT);
+    CHECK(lines.n == 3 && lines.len[0] + lines.len[1] + lines.len[2] == 48,
+          "wide consent details remain complete");
+    surface_layout(&lines, "WWWWWWWWWWWW", 122, 327, 91, 2, GLASS_FONT_LABEL);
+    CHECK(lines.n == 2 && lines.len[0] + lines.len[1] == 12,
+          "wide action labels wrap inside the smallest target");
+    CHECK(jr_display_consent_token(press_ms) == token, "hold survives ordinary redraws");
+    foreground_without_card(true);
+    CHECK(!jr_display_consent_token(press_ms) && jr_display_canvas_visible(), "photo interrupts a hold");
+    foreground_without_card(false);
+    apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, a);
+    const uint32_t resumed = jr_display_consent_token(press_ms);
+    CHECK(resumed && resumed != token, "uncovering the card requires a fresh hold");
+    CHECK(jr_display_surface_present(&card) == ESP_OK && !jr_display_consent_token(press_ms),
+          "replacement cancels a hold even for identical text");
+    apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, a);
+    CHECK(jr_display_consent_token(press_ms) != resumed, "hold cannot cross prompts");
+    jr_display_surface_dismiss();
+    CHECK(!jr_display_consent_token(press_ms), "dismiss invalidates consent");
+    s_fade_prev_ms = clock;
+    s_display.board.swap_color_bytes = swap;
+    free(a);
+    free(b);
 }
 
-/* The ring sits outside the headline's worst-case glyph corner, on every
- * space that has a headline. Find that corner by diffing against a headline
- * of maximum width: an update in flight must never be crossed by the words
- * under the focal object. */
-static void test_ota_ring_clears_the_headline(void)
+/* Key text remains inside the safe circle at its maximum width. */
+static void test_headlines_stay_readable(void)
 {
     for (int space = JR_DISPLAY_SPACE_JARVIS + 1;
          space < (int)JR_DISPLAY_SPACE_COUNT; ++space) {
@@ -1112,8 +1107,6 @@ static void test_ota_ring_clears_the_headline(void)
             }
         }
         CHECK(hi > 0, "space %d: the headline drew something", space);
-        CHECK(hi < SP_OTA_IN, "space %d: headline reaches r=%d, ring starts at r=%d",
-              space, hi, SP_OTA_IN);
         CHECK(hi <= JR_DISPLAY_SAFE_R, "space %d: headline stays readable",
               space);
 
@@ -1163,11 +1156,9 @@ static void test_strip_invariance(void)
     }
 
     apply_space_overlay(&s_display, 0, HUD_H, whole);
-    apply_ota_ring(&s_display, 0, HUD_H, whole);
     for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
         const int y2 = y + STRIP_ROWS > HUD_H ? HUD_H : y + STRIP_ROWS;
         apply_space_overlay(&s_display, y, y2, strips + (size_t)y * HUD_W);
-        apply_ota_ring(&s_display, y, y2, strips + (size_t)y * HUD_W);
     }
 
     size_t diff = 0;
@@ -1205,89 +1196,71 @@ static void test_jarvis_at_rest_draws_nothing(void)
     free(fb);
 }
 
-/* The ONE exception to that contract. A firmware update used to be visible
- * only on SETTINGS, so the updater navigated the glass there to show it;
- * with that screen gone, the ring must reach the face at rest on its own —
- * the shell is OFF here (no veil, no orbit, no headline), and the update
- * word alone lights the band. Mutation: gating the ring on s_space_on fails
- * this test and nothing else. */
-static void test_jarvis_at_rest_still_shows_the_update(void)
+/* An update must replace even a fully painted dial, not merely obscure
+ * its centre. The same reference applies on the shell-free resting face. */
+static void test_update_replaces_every_space(void)
 {
-    stage_ring_at_rest(JR_DISPLAY_SPACE_JARVIS, JR_DISPLAY_OTA_RECEIVING, 63U);
-
-    uint16_t *fb = render_frame();
-    if (!fb) {
-        printf("FAIL %s: allocation failed\n", __func__);
-        g_failures++;
-        return;
+    const size_t pixels = (size_t)HUD_W * HUD_H;
+    uint16_t *ref = calloc(pixels, sizeof *ref);
+    CHECK(ref != NULL, "update reference allocation");
+    if (!ref) return;
+    jr_display_clock_set(true, 10, 8, 30);
+    jr_display_timer_set(true, false, 185, 75, "PASTA");
+    for (int space = 0; space < JR_DISPLAY_SPACE_COUNT; ++space) {
+        stage_ring_at_rest(space, JR_DISPLAY_OTA_IDLE, 0U);
+        uint16_t *fb = render_frame();
+        CHECK(fb != NULL, "space %d allocation", space);
+        if (!fb) break;
+        const bool watch = space == JR_DISPLAY_SPACE_WATCH;
+        s_clock_ease = s_watch_s = watch ? 256 : 0;
+        if (watch) apply_clock_overlay(&s_display, 0, HUD_H, fb);
+        apply_timer_overlay(&s_display, 0, HUD_H, fb, 1000u, watch);
+        jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, 63U, 0U, 1U, true);
+        sp_fade_tick(1000u, 42u, 8);
+        if (space == 0) apply_ota_overlay(&s_display, 0, HUD_H, ref, ota_word());
+        CHECK(apply_foreground_screen(&s_display, 0, HUD_H, fb) &&
+              !memcmp(ref, fb, pixels * sizeof *fb), "space %d leaked into upload", space);
+        jr_display_ota_set(JR_DISPLAY_OTA_VALID, 100U, 0U, 1U, true);
+        sp_fade_tick(1042u, 42u, 8);
+        CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, fb) &&
+              !memcmp(ref, fb, pixels * sizeof *fb), "space %d VALID must release the glass", space);
+        free(fb);
     }
-    size_t touched = 0, outside = 0;
-    for (size_t i = 0; i < (size_t)HUD_W * HUD_H; ++i) {
-        if (fb[i] == POISON) {
-            continue;
-        }
-        ++touched;
-        const int r = radius_of((int)i);
-        if (r < SP_OTA_IN - 1 || r > SP_OTA_OUT + 1) {
-            ++outside;
-        }
-    }
-    /* A full track at r140-154 is ~13k pixels; demand most of it so a single
-     * stray write cannot pass as "the ring". */
-    CHECK(touched > 10000, "only %zu pixels: the update ring did not reach "
-          "JARVIS at rest", touched);
-    CHECK(outside == 0, "%zu pixels outside the ring band: the shell woke up "
-          "for an update", outside);
-    free(fb);
+    s_clock_ease = s_watch_s = 0;
+    jr_display_timer_set(false, false, 0, 0, NULL);
+    jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0U, 0U, 1U, true);
+    free(ref);
 }
 
-/* On WATCH the clock keeps its dial clean by clearing the disc AFTER the
- * shell has drawn, so a ring drawn as shell furniture was wiped on precisely
- * the screen an owner glances at. The ring is therefore drawn above the
- * watch. Compose the presenter's real order and demand the band survives.
- * Mutation: moving apply_ota_ring before the clock fails this. */
-static void test_update_ring_outlives_the_watch_clear(void)
+/* Read the real 270-degree gauge. At half transfer the tip is at noon,
+ * with a lit left shoulder and an unfilled right shoulder. */
+static void test_ota_transfer_geometry(void)
 {
-    stage_ring_at_rest(JR_DISPLAY_SPACE_WATCH, JR_DISPLAY_OTA_RECEIVING, 63U);
-    jr_display_clock_set(true, 10, 8, 30);
-    s_clock_ease = 256;
-    s_watch_s = 256;
-    sp_compose();
-
-    const size_t px = (size_t)HUD_W * HUD_H;
-    uint16_t *fb = malloc(px * sizeof *fb);
-    if (!fb) {
-        printf("FAIL %s: allocation failed\n", __func__);
-        g_failures++;
-        return;
+    const size_t pixels = (size_t)HUD_W * HUD_H;
+    uint16_t *zero = calloc(pixels, sizeof *zero), *fb = calloc(pixels, sizeof *fb);
+    CHECK(zero && fb, "OTA transfer allocation");
+    if (!zero || !fb) { free(zero); free(fb); return; }
+    s_display.board.swap_color_bytes = false;
+    const int left = SP_CY * HUD_W + SP_CX - 189;
+    const int right = SP_CY * HUD_W + SP_CX + 189;
+    const int noon = (SP_CY - 189) * HUD_W + SP_CX;
+    const uint32_t receiving = JR_DISPLAY_OTA_RECEIVING | (1u << 20);
+    apply_ota_overlay(&s_display, 0, HUD_H, zero, receiving);
+    CHECK(zero[left] && zero[left] == zero[right] && zero[left] == zero[noon],
+          "0 percent must draw an unfilled track");
+    apply_ota_overlay(&s_display, 0, HUD_H, fb, receiving | (50u << 8));
+    CHECK(fb[left] != zero[left] && fb[noon] == 0xFFFFu && fb[right] == zero[right],
+          "50 percent must point to noon");
+    apply_ota_overlay(&s_display, 0, HUD_H, fb, receiving | (100u << 8));
+    CHECK(fb[left] != zero[left] && fb[right] != zero[right], "100 percent fills both shoulders");
+    size_t changed = 0;
+    for (size_t p = 0; p < pixels; ++p) {
+        if (fb[p] != zero[p] && radius_of((int)p) >= 180) ++changed;
     }
-    for (size_t i = 0; i < px; ++i) {
-        fb[i] = POISON;
-    }
-    for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
-        const int y2 = y + STRIP_ROWS > HUD_H ? HUD_H : y + STRIP_ROWS;
-        uint16_t *strip = fb + (size_t)y * HUD_W;
-        apply_space_overlay(&s_display, y, y2, strip);
-        apply_clock_overlay(&s_display, y, y2, strip);
-        apply_ota_ring(&s_display, y, y2, strip);
-    }
-
-    size_t band = 0, lit = 0;
-    for (size_t i = 0; i < px; ++i) {
-        const int r = radius_of((int)i);
-        if (r < SP_OTA_IN || r > SP_OTA_OUT) {
-            continue;
-        }
-        ++band;
-        if (fb[i] != 0U && fb[i] != POISON) {
-            ++lit;
-        }
-    }
-    CHECK(band > 10000, "band is %zu pixels — test is vacuous", band);
-    CHECK(lit * 10 >= band * 8,
-          "%zu of %zu band pixels lit on WATCH: the clock clear ate the update",
-          lit, band);
-    s_clock_ease = 0;
+    CHECK(changed > 10000, "full sweep changed only %zu pixels", changed);
+    apply_ota_overlay(&s_display, 0, HUD_H, zero, receiving | (255u << 8));
+    CHECK(!memcmp(zero, fb, pixels * sizeof *fb), "oversized progress clamps to 100");
+    free(zero);
     free(fb);
 }
 
@@ -1617,9 +1590,8 @@ static void test_shade_hits_resolve_to_controls(void)
     reset_nav();
     jr_display_nav_down();
 
-    /* The volume arc is the left rim and fills upward: above the middle is
-     * louder, below it quieter. The right rim is the brightness arc, which has
-     * no touch action, so a tap there closes the shade like any other. */
+    /* Classic keeps its original read-only brightness arc. */
+    jr_display_glass3_set(JR_GLASS3_CLASSIC);
     CHECK(jr_display_hit(SP_CX - 190, SP_CY - 60) == JR_DISPLAY_ACT_VOLUME_UP,
           "volume up: upper left rim");
     CHECK(jr_display_hit(SP_CX - 190, SP_CY + 60) == JR_DISPLAY_ACT_VOLUME_DOWN,
@@ -1668,6 +1640,34 @@ static void test_shade_hits_resolve_to_controls(void)
     jr_display_glass3_set(JR_GLASS3_AUTO);
     CHECK(jr_display_hit(SP_CX, SG_SH_REEF_CY) == JR_DISPLAY_ACT_AQUARIUM,
           "glass3 shade reef pill hits ACT_AQUARIUM");
+    CHECK(jr_display_hit(SP_CX + 180, SP_CY - 60) == JR_DISPLAY_ACT_BRIGHTNESS_UP,
+          "upper right increases brightness");
+    CHECK(jr_display_hit(SP_CX + 180, SP_CY + 60) == JR_DISPLAY_ACT_BRIGHTNESS_DOWN,
+          "lower right decreases brightness");
+    CHECK(jr_display_hit(SP_CX - 67, 365) == JR_DISPLAY_ACT_START_FOCUS,
+          "lower left pill starts focus");
+    CHECK(jr_display_hit(SP_CX + 67, 365) == JR_DISPLAY_ACT_START_BREATHE,
+          "lower right pill starts breathing");
+    CHECK(jr_display_hit(SP_CX, 365) == JR_DISPLAY_ACT_DISMISS,
+          "gap between presets does not start a session");
+    CHECK(jr_display_hit(SP_CX, SP_BTN_CY) == JR_DISPLAY_ACT_PRIVACY_TOGGLE,
+          "only mic disc toggles privacy");
+    jr_display_desk_mode_set(1U, 300U, 0U, 0U, 0U, 0U, 4U, false, "");
+    CHECK(jr_display_hit(SP_CX - 67, 365) == JR_DISPLAY_ACT_DISMISS &&
+          jr_display_hit(SP_CX, SG_SH_REEF_CY) == JR_DISPLAY_ACT_DISMISS,
+          "shortcuts cannot replace a desk session");
+    jr_display_desk_mode_set(0U, 0U, 0U, 0U, 0U, 0U, 4U, false, "");
+    jr_display_nav_shade(false);
+    const jr_display_aq_state_t tank = { .active = true };
+    jr_display_aquarium_set(&tank);
+    CHECK(!jr_display_aquarium_visible(), "no tap until first tank frame");
+    atomic_store(&s_aq_visible, true);
+    CHECK(jr_display_aquarium_visible(), "visible aquarium accepts a mirror tap");
+    jr_display_nav_shade(true);
+    CHECK(!jr_display_aquarium_visible(), "opening controls immediately blocks feeding");
+    jr_display_aquarium_set(NULL);
+    jr_display_nav_shade(false);
+    CHECK(!jr_display_aquarium_visible(), "closed tank stays hidden");
     jr_display_glass3_set(JR_GLASS3_CLASSIC);
     reset_nav();
 }
@@ -1982,28 +1982,28 @@ static void render_watch_frame(uint16_t *fb, int style, jr_face_t shown)
     render_watch_frame_at(fb, style, shown, 6, 30, 15);
 }
 
-/* Read FUTURE's weather line back off the glass: the top line of the cell is
- * `want` exactly when every cyan pixel in the line's rows sits where the
- * shell's own glyph sampler puts `want` at the cell's centre, and nowhere
- * else. A different string lands on different pixels (the run is centred on
- * its own length), so this is "the cell reads X", not "something is lit". */
+/* Recreate just the expected glyph coverage on a clean strip. Compare
+ * every fully covered pixel plus its inverse, independent of the dial art. */
 static bool future_wx_line_reads(const uint16_t *fb, const char *want,
                                  size_t *ink_out)
 {
-    const int n = (int)strlen(want);
-    const int x0 = HUD_WATCH_CELL_WX_CX - (6 * 2 * n) / 2;
+    char line[32];
+    const char *star = strchr(want, '*');
+    if (!star) return false;
+    int n = snprintf(line, sizeof line, "%.*s\xC2\xB0%s", (int)(star - want), want, star + 1);
+    const int x0 = HUD_WATCH_CELL_WX_CX - glass_text_width(GLASS_FONT_TEXT, line, n, 1) / 2;
     const int y0 = HUD_WATCH_CELL_WX_CY - 16;
-    const uint16_t cyan = sp_tint(&s_display, 0x073F, 255);
+    const uint16_t white = sp_tint(&s_display, 0xF7FF, 255);
     uint16_t ref[HUD_W];
     size_t ink = 0, wrong = 0;
-    for (int y = y0; y < y0 + TEXT_H; ++y) {
+    for (int y = y0; y < y0 + 16; ++y) {
         memset(ref, 0, sizeof ref);
-        sp_text_row(ref, y, want, n, x0, y0, 2, 0xFFFF);
-        for (int x = HUD_WATCH_CELL_WX_X0 + 1; x < HUD_WATCH_CELL_WX_X1 - 1; ++x) {
-            const bool lit = fb[(size_t)y * HUD_W + x] == cyan;
-            const bool exp = ref[x] != 0;
-            if (exp) ink++;
-            if (lit != exp) wrong++;
+        glass_text_row(ref, y, 139, 327, GLASS_FONT_TEXT, line, n, x0, y0, 1,
+                       0xF7FF, 255, s_display.board.swap_color_bytes);
+        for (int x = 139; x <= 327; ++x) {
+            const bool lit = fb[(size_t)y * HUD_W + x] == white;
+            if (ref[x]) ink++;
+            if ((lit && ref[x] == 0) || (!lit && ref[x] == white)) wrong++;
         }
     }
     *ink_out = ink;
@@ -2017,8 +2017,7 @@ static bool future_wx_line_reads(const uint16_t *fb, const char *want,
  * a small fixed vocabulary (CLEAR, CLOUDY, RAIN, SNOW, FOG, STORM), so it never
  * holds a cut word and never ends in a stop; a condition with no word here
  * leaves the temperature alone. The WEATHER screen's headline still fits by the
- * old rule (a word, or a marked cut). 10:10:00 keeps every hand out of the cell
- * below centre; the cyan the hands are drawn in is the cell's own cyan. */
+ * old rule (a word, or a marked cut). */
 static void test_future_weather_cell_shortens_instead_of_cutting(void)
 {
     const size_t px = (size_t)HUD_W * HUD_H;
@@ -3861,7 +3860,7 @@ static void test_dream_never_hides_foreground_or_ota(void)
     s_canvas_until_ms = 2000U;
     CHECK(!dream_eligible(&s_display), "canvas remains visible");
     jr_display_canvas_clear();
-    for (int state = JR_DISPLAY_OTA_PREFLIGHT; state <= JR_DISPLAY_OTA_ROLLED_BACK; ++state) {
+    for (int state = JR_DISPLAY_OTA_PREFLIGHT; state <= JR_DISPLAY_OTA_REBOOTING; ++state) {
         jr_display_ota_set((jr_display_ota_state_t)state, 25U, 0U, 1U, true);
         CHECK(dream_eligible(&s_display) == (state == JR_DISPLAY_OTA_VALID),
               "OTA state %d keeps its correct foreground", state);
@@ -5759,6 +5758,59 @@ static void test_resting_dial_is_redrawn_only_when_the_minute_changes(void)
     reset_nav();
 }
 
+static void test_still_complications_and_failed_strip_retries(void)
+{
+    dream_fixture();
+    uint32_t word = s_display.requested_word;
+    CHECK(presenter_dream_tick(&s_display, &word), "DREAM before strip failure");
+    const unsigned before = s_stub_refreshes;
+    s_stub_draw_error = ESP_FAIL;
+    flush_test_strip(0);
+    s_stub_draw_error = ESP_OK;
+    s_stub_lock_failures = 1U;
+    presenter_dream_tick(&s_display, &word);
+    CHECK(s_stub_refreshes == before, "DREAM lock failure keeps the strip retry pending");
+    presenter_dream_tick(&s_display, &word);
+    presenter_dream_tick(&s_display, &word);
+    CHECK(s_stub_refreshes == before + 1U, "DREAM retries a dropped strip once without a clock change");
+
+    stage_rest_on_watch(JR_DISPLAY_SPACE_WATCH, JR_DISPLAY_REST_NIGHTSTAND, false, true);
+    s_rest_day = true;
+    s_still_key = UINT32_MAX;
+    links(true, -64, "", false, 0, false, false);
+    CHECK(presenter_ticks_the_glass(), "resting dial enters");
+    links(true, -78, "", true, 0, false, false);
+    set_weather(true, 75, 81, 66, JR_DISPLAY_SKY_RAIN, "RAIN", 0U);
+    CHECK(!presenter_ticks_the_glass(), "ordinary still dial ignores radio and weather");
+    jr_display_watch_style_set(JR_WATCH_FUTURE);
+    CHECK(presenter_ticks_the_glass() && !presenter_ticks_the_glass(), "FUTURE settles");
+    links(true, -80, "", false, 0, false, true);
+    CHECK(!presenter_ticks_the_glass(), "muted FUTURE ignores hidden link, CPU and same-bar RSSI");
+    links(true, -63, "", false, 0, false, true);
+    CHECK(presenter_ticks_the_glass() && !presenter_ticks_the_glass(), "bar tier redraws once");
+    jr_display_set_hud_env(53, false, false, 0, 0);
+    CHECK(presenter_ticks_the_glass(), "unmute reveals link");
+    links(true, -62, "", true, 0, false, true);
+    CHECK(presenter_ticks_the_glass() && !presenter_ticks_the_glass(), "IDLE to LIVE redraws once");
+    set_weather(true, 76, 81, 66, JR_DISPLAY_SKY_RAIN, "RAIN", 0U);
+    set_weather(true, 77, 81, 66, JR_DISPLAY_SKY_RAIN, "RAIN", 0U);
+    CHECK(presenter_ticks_the_glass() && !presenter_ticks_the_glass(),
+          "two weather updates reusing a slot still redraw once");
+
+    const unsigned rest = s_stub_refreshes;
+    s_stub_draw_error = ESP_FAIL;
+    flush_test_strip(12);
+    s_stub_draw_error = ESP_OK;
+    s_stub_lock_failures = 1U;
+    presenter_glass_tick(&s_display);
+    CHECK(s_stub_refreshes == rest, "still lock failure submits nothing");
+    presenter_glass_tick(&s_display);
+    presenter_glass_tick(&s_display);
+    CHECK(s_stub_refreshes == rest + 1U, "still retries the failed transfer then stops");
+    s_rest_day = false;
+    reset_nav();
+}
+
 /* The pixels of a resting dial do not move with the seconds, on a dial drawn by us (JARVIS) and
  * on baked art with a seconds hand of ours (DIVER); an awake one does. */
 static void test_resting_dial_has_no_seconds_hand(void)
@@ -5791,12 +5843,15 @@ static void test_resting_dial_has_no_seconds_hand(void)
         s_watch_still = true;
         render_watch_frame_at(a, dials[i].style, dials[i].face, 10, 8, 3);
         s_watch_still = false;
-        render_watch_frame_at(b, dials[i].style, dials[i].face, 10, 8, 0);
+        /* The digital dial has an empty sweep at :00. At :30 the awake
+         * arc must be visible and the resting version must hide it. */
+        render_watch_frame_at(b, dials[i].style, dials[i].face, 10, 8,
+                              dials[i].style == JR_WATCH_FUTURE ? 30 : 0);
         moved = 0;
         for (size_t k = 0; k < px; ++k) moved += a[k] != b[k];
         /* (DRESS's and MINIMAL's hand lies under their own markings at :00: no ink to tell apart) */
         if (dials[i].style != JR_WATCH_DRESS && dials[i].style != JR_WATCH_MINIMAL) {
-            CHECK(moved > 30, "%s at rest draws no seconds hand (%zu px differ from awake at :00)",
+            CHECK(moved > 30, "%s must hide the seconds indicator at rest (%zu px differ from awake)",
                   jr_display_watch_style_name((jr_watch_style_t)dials[i].style), moved);
         }
     }
@@ -6309,6 +6364,95 @@ static void test_quiet_home_one_frame_and_sparse_facts(void)
           "stopped quiet face still services recovery");
 }
 
+static void test_rest_ignores_hidden_telemetry(void)
+{
+    dream_fixture();
+    jr_display_power_info_set(false, false, -1, 0, 32);
+    uint32_t word = s_display.requested_word;
+    CHECK(presenter_dream_tick(&s_display, &word), "DREAM enters minute rest");
+    unsigned before = s_stub_refreshes;
+    jr_display_power_info_set(false, false, -1, -15, 33);
+    CHECK(presenter_dream_tick(&s_display, &word) && s_stub_refreshes == before,
+          "DREAM ignores PMIC temperature and discharge rate");
+    s_power_word |= 1u << 24;
+    jr_display_set_hud_env(74, true, true, 0, 0);
+    jr_display_rest_set(JR_DISPLAY_REST_NIGHTSTAND, true, false);
+    jr_display_power_info_set(true, false, 31, 100, 33);
+    CHECK(presenter_dream_tick(&s_display, &word), "Nightstand enters charging rest");
+    before = s_stub_refreshes;
+    jr_display_power_info_set(true, false, 31, 101, 34);
+    CHECK(presenter_dream_tick(&s_display, &word) && s_stub_refreshes == before,
+          "an unchanged ETA stays still through PMIC noise");
+    jr_display_power_info_set(true, false, 30, 101, 34);
+    CHECK(presenter_dream_tick(&s_display, &word) && s_stub_refreshes == before + 1,
+          "the displayed ETA changed");
+    jr_display_power_info_set(true, true, 30, 101, 34);
+    CHECK(presenter_dream_tick(&s_display, &word) && s_stub_refreshes == before + 2,
+          "CARE HOLD replaces the ETA");
+    jr_display_power_info_set(true, true, 29, 99, 35);
+    CHECK(presenter_dream_tick(&s_display, &word) && s_stub_refreshes == before + 2,
+          "CARE HOLD hides the changing ETA");
+    jr_display_power_info_set(false, false, -1, 0, -128);
+    CHECK(presenter_dream_tick(&s_display, &word) && s_stub_refreshes == before + 3,
+          "CARE HOLD clears when normal charging resumes");
+}
+
+static void test_quiet_home_live_publishers(void)
+{
+    for (unsigned muted = 0; muted <= 1; ++muted) {
+        quiet_fixture();
+        jr_display_glass3_set(JR_GLASS3_AUTO);
+        jr_display_holo_set(true);
+        jr_display_set_hud_env(74, false, muted, 0, 0);
+        jr_display_links_t link = { .wifi_up = true, .rssi_dbm = -60 };
+        jr_display_links_set(&link);
+        jr_display_inbox_set(NULL, 0, 0);
+        jr_display_jarvis_set_session(false, 0, 0);
+        jr_display_desk_mode_set(0, 0, 0, 0, 0, 0, 0, false, NULL);
+        jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0, 0, 1, true);
+        uint32_t word = s_display.requested_word;
+        CHECK(presenter_quiet_tick(&s_display, &word), "Glass Home settles muted=%u", muted);
+        for (unsigned i = 1; i <= 60; ++i) {
+            s_fake_us += 1000000;
+            jr_display_jarvis_set_session(false, 0, i);
+            link.rssi_dbm = -60 - (int)(i & 1U);
+            link.cpu_mhz = (i & 1U) ? 160 : 80;
+            jr_display_links_set(&link);
+            jr_display_power_set(74, 3860 + (i & 1U), false, false);
+            jr_display_power_info_set(false, false, -1, -20, 32 + (i & 1U));
+            const unsigned wakes = s_stub_notifies;
+            jr_display_inbox_set(NULL, 0, 0);
+            jr_display_desk_mode_set(0, 0, 0, 0, 0, 0, 0, false, NULL);
+            jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0, 0, 1, true);
+            CHECK(s_stub_notifies == wakes, "unchanged inbox, desk and OTA do not wake the presenter");
+            CHECK(presenter_quiet_tick(&s_display, &word), "Home stays settled at %us", i);
+        }
+        CHECK(s_stub_refreshes == 0 && s_stub_segments == 1 && s_jarvis_secs == 60,
+              "60 telemetry publishes with no wall minute change caused %u refreshes (muted=%u)",
+              s_stub_refreshes, muted);
+        link.rssi_dbm = -66;
+        jr_display_links_set(&link);
+        CHECK(presenter_quiet_tick(&s_display, &word) && s_stub_refreshes == 1,
+              "signal bars change at -66 dBm");
+        link.wifi_up = false;
+        jr_display_links_set(&link);
+        CHECK(presenter_quiet_tick(&s_display, &word) && s_stub_refreshes == 2,
+              "Wi-Fi loss reaches Home");
+        jr_display_stopwatch_set(true, false, 1234, 1);
+        CHECK(presenter_quiet_tick(&s_display, &word) && s_stub_refreshes == 3,
+              "a paused stopwatch replaces Apps");
+        jr_display_stopwatch_set(false, false, 0, 0);
+        CHECK(presenter_quiet_tick(&s_display, &word) && s_stub_refreshes == 4,
+              "removing a paused stopwatch restores Apps");
+        const unsigned wakes = s_stub_notifies;
+        jr_display_holo_set(false);
+        CHECK(s_stub_notifies == wakes + 1 && presenter_quiet_tick(&s_display, &word) &&
+              s_stub_refreshes == 5,
+              "the voice wave setting redraws a settled Home");
+        jr_display_glass3_set(JR_GLASS3_CLASSIC);
+    }
+}
+
 static void test_quiet_refuses_dynamic_owners_and_unfinished_fades(void)
 {
     for (unsigned guard = 0; guard < 30U; ++guard) {
@@ -6444,6 +6588,7 @@ static void quiet_task_step(void)
 {
     if (++s_quiet_task_passes > 721U) { longjmp(s_quiet_task_done, 1); }
     s_fake_us += 1000000;
+    jr_display_jarvis_set_session(false, 0, s_quiet_task_passes);
 }
 static void test_actual_presenter_runs_quiet_not_repeat(void)
 {
@@ -6913,6 +7058,41 @@ static void test_a_label_is_up_for_its_hold_after_settle_and_then_fades(void)
     pk_reset();
 }
 
+static bool caption_draws_on(int space)
+{
+    static uint16_t band[HUD_W * (HUD_H - 340)];
+    memset(band, 0, sizeof band);
+    s_space_from = s_space_to = (uint8_t)space;
+    apply_caption_overlay(&s_display, 340, HUD_H, band);
+    for (size_t i = 0; i < sizeof band / sizeof band[0]; ++i) {
+        if (band[i] != 0) return true;
+    }
+    return false;
+}
+
+static void test_idle_caption_belongs_to_home(void)
+{
+    pk_reset();
+    s_fade_prev_ms = (uint32_t)(s_fake_us / 1000);
+    mt_settle();
+    jr_display_caption_set("MUTED - HOLD TO LISTEN");
+    mt_settle();
+    CHECK(caption_draws_on(JR_DISPLAY_SPACE_JARVIS), "Home keeps its mute hint");
+    for (int space = JR_DISPLAY_SPACE_WATCH; space < JR_DISPLAY_SPACE_COUNT; ++space) {
+        CHECK(!caption_draws_on(space), "space %d has no trailing Home hint", space);
+    }
+    atomic_store(&s_caption_pinned, true);
+    CHECK(caption_draws_on(JR_DISPLAY_SPACE_ACTIVITY), "pin wins over idle suppression");
+    atomic_store(&s_caption_pinned, false);
+    jr_display_caption_set("WIFI LOST");
+    for (int i = 0; i < 8; ++i) mt_frame();
+    CHECK(caption_draws_on(JR_DISPLAY_SPACE_DESK), "Desk retains actual alerts");
+    jr_display_caption_label("WATCH - DRESS", JR_DISPLAY_LABEL_WATCH_STYLE);
+    for (int i = 0; i < 12; ++i) mt_frame();
+    CHECK(caption_draws_on(JR_DISPLAY_SPACE_WATCH), "style selection still has feedback");
+    pk_reset();
+}
+
 static void test_no_caption_is_drawn_while_a_sheet_is_open(void)
 {
     pk_reset();
@@ -7190,14 +7370,22 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
     s_display.snapshot_rgb565 = other;
     s_display.snapshot_initialized = 1U;
     s_display.snapshot_consumer_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    s_display.snapshot_frame_dropped = 0U;
-    s_display.snapshot_next_y = 0U;
+    s_display.snapshot_valid = false;
+    s_display.snapshot_armed = 1U;
+    s_display.snapshot_frame_dropped = 1U;
+    s_display.snapshot_next_y = H - STRIP;
+    snapshot_record_flush(&s_display, 0, H - STRIP, W, H, strip, false);
+    CHECK(!s_display.snapshot_valid && mirror[(H - 1) * W] == 0x1234,
+          "a partial frame cannot satisfy a new mirror request");
     for (int y = 0; y < H; y += STRIP) {
         const int y2 = y + STRIP < H ? y + STRIP : H;
-        snapshot_record_flush(&s_display, 0, y, W, y2, strip);
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, false);
     }
     CHECK(s_display.snapshot_valid && s_display.snapshot_rgb565 == mirror,
           "the full frame was published");
+    snapshot_record_flush(&s_display, 0, 0, W, STRIP, strip, false);
+    CHECK(!s_display.snapshot_armed && other[W / 2] == 0x1234,
+          "mirror stops copying immediately after a full frame");
     int wrong = 0, lit = 0;
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
@@ -7211,64 +7399,42 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
     CHECK(wrong == 0 && lit > 0, "outside the glass radius the mirror is black, inside it is the strip");
     CHECK(mirror[0] == 0 && mirror[W - 1] == 0 && mirror[(size_t)(H - 1) * W] == 0 &&
           mirror[(size_t)H * W - 1] == 0, "the four corner pixels are black");
+    /* Synthetic test value. Pairing appears only at the DMA boundary.
+     * A claim racing the mirror copy cannot unmask an already drawn strip. */
+    reset_nav();
+    jr_display_glass3_set(JR_GLASS3_AUTO);
+    jr_display_nav_shade(true);
+    s_shade_ease = 256;
+    jr_display_pairing_code_set(123456U);
+    CHECK(!shade_shortcuts(), "pairing replaces shortcut hit targets");
+    s_display.snapshot_armed = 1U;
+    int changed = 0, private_rows = 0;
+    for (int y = 0; y < H; y += STRIP) {
+        const int y2 = y + STRIP < H ? y + STRIP : H;
+        memset(strip, 0, (size_t)W * STRIP * sizeof *strip);
+        const bool secret = pairing_panel_strip(false, y, y2, strip);
+        if (secret) {
+            for (int i = 0; i < W * (y2 - y); ++i) changed += strip[i] != 0;
+            if (y2 >= PAIR_BOTTOM) jr_display_pairing_code_set(0U);
+        }
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, secret);
+    }
+    for (int i = W * PAIR_TOP; i < W * PAIR_BOTTOM; ++i) {
+        private_rows += s_display.snapshot_rgb565[i] != 0;
+    }
+    CHECK(changed > 100 && private_rows == 0 && s_display.snapshot_rgb565 == other,
+          "only the physical panel gets the pairing plate");
+    CHECK(shade_shortcuts() && !pairing_panel_strip(false, 360, 372, strip),
+          "pairing expiry restores the shortcuts and clears the code");
+    jr_display_glass3_set(JR_GLASS3_CLASSIC);
+    reset_nav();
     free(mirror); free(other); free(strip);
     s_display = saved;
 }
 
-/* N9.11: OTA probation uses emerald-mint SP_C_MINT — distinct from violet
- * companion rim and never gold (privacy-only) — and renders cleanly in the
- * anti-aliased OTA ring band with 12-row strip invariance. */
-static void test_ota_probation_is_mint_not_violet_or_gold(void)
-{
-    const uint16_t prob = sp_ota_native(JR_DISPLAY_OTA_PROBATION);
-    CHECK(prob == SP_C_MINT, "probation hue is SP_C_MINT (got 0x%04x)", prob);
-    CHECK(prob != SP_C_VIOLET, "probation hue must not collide with SP_C_VIOLET");
-    CHECK(prob != SP_C_GOLD, "probation hue must not be SP_C_GOLD");
-
-    stage_ring_at_rest(JR_DISPLAY_SPACE_JARVIS, JR_DISPLAY_OTA_PROBATION, 0U);
-    jr_display_ctx_t ctx = {0};
-    ctx.board.width = HUD_W;
-    ctx.board.height = HUD_H;
-    ctx.board.swap_color_bytes = false;
-
-    const size_t px = (size_t)HUD_W * HUD_H;
-    uint16_t *whole = calloc(px, sizeof *whole);
-    uint16_t *strips = calloc(px, sizeof *strips);
-    if (!whole || !strips) {
-        printf("FAIL %s: alloc\n", __func__); g_failures++;
-        free(whole); free(strips); return;
-    }
-    apply_ota_ring(&ctx, 0, HUD_H, whole);
-    for (int y = 0; y < HUD_H; y += 12) {
-        int y2 = y + 12 > HUD_H ? HUD_H : y + 12;
-        apply_ota_ring(&ctx, y, y2, strips + (size_t)y * HUD_W);
-    }
-    CHECK(memcmp(whole, strips, px * sizeof *whole) == 0,
-          "AA OTA probation ring strips differ from whole frame");
-
-    size_t mint_px = 0, violet_px = 0, gold_px = 0, out_band = 0;
-    for (size_t i = 0; i < px; ++i) {
-        const uint16_t v = whole[i];
-        if (v == 0u) continue;
-        const int r = radius_of((int)i);
-        if (r < SP_OTA_IN - 1 || r > SP_OTA_OUT + 1) out_band++;
-        if (v == SP_C_MINT) mint_px++;
-        if (v == SP_C_VIOLET) violet_px++;
-        if (v == SP_C_GOLD) gold_px++;
-    }
-    CHECK(mint_px > 500, "probation ring painted %zu core mint pixels", mint_px);
-    CHECK(violet_px == 0, "probation ring painted %zu violet pixels", violet_px);
-    CHECK(gold_px == 0, "probation ring painted %zu gold pixels", gold_px);
-    CHECK(out_band == 0, "probation ring painted %zu px outside OTA band", out_band);
-
-    jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0U, 0U, 0xFFU, true);
-    free(whole);
-    free(strips);
-}
-
 /* N16.4 Timer Overlay: idle=0px, running cyan arc in r201..208 + haloed MM:SS
  * inside SAFE_R, <60s amber (never gold), ringing pulse + awake guard, OTA
- * outranks on non-WATCH, detail sheet TIMER row, 1 Hz resting watch tick,
+ * replaces both timer and watch, detail sheet TIMER row, 1 Hz resting watch tick,
  * and 12-row strip invariance. */
 static void test_timer_overlay(void)
 {
@@ -7339,19 +7505,7 @@ static void test_timer_overlay(void)
           "WATCH detail TIMER row (rows=%d, %s=%s)",
           s_detail_rows, s_detail_label[3], s_detail_value[3]);
 
-    /* 4. OTA outranks timer on non-WATCH, WATCH keeps timer */
-    jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, 50U, 0U, 1U, true);
-    memset(whole, 0, px * sizeof *whole);
-    apply_timer_overlay(&ctx, 0, HUD_H, whole, 1000u, false);
-    painted = 0;
-    for (size_t i = 0; i < px; ++i) if (whole[i] != 0u) painted++;
-    CHECK(painted == 0, "OTA must outrank timer on non-WATCH (painted %zu px)", painted);
-    apply_timer_overlay(&ctx, 0, HUD_H, whole, 1000u, true);
-    painted = 0;
-    for (size_t i = 0; i < px; ++i) if (whole[i] != 0u) painted++;
-    CHECK(painted > 500, "WATCH keeps timer visible under OTA (painted %zu px)", painted);
-    jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0U, 0U, 0xFFU, true);
-
+    /* OTA priority on both watch and home is checked in test_update_replaces_every_space. */
     /* 5. Ringing: pulses over time, strip invariant, keeps rest/quiet awake */
     jr_display_timer_set(true, true, 0, 0, "TEA");
     memset(whole, 0, px * sizeof *whole);
@@ -7419,10 +7573,11 @@ static void test_rim_level_arc(void)
     /* Volume: left rim cyan */
     s_fake_us = 10000000LL; /* 10,000 ms */
     jr_display_rim_level_show(false, 70U);
-    apply_rim_level_overlay(&ctx, 0, HUD_H, whole, 10100u);
+    const rim_level_frame_t volume = rim_level_frame(10100u);
+    apply_rim_level_overlay(&ctx, 0, HUD_H, whole, volume);
     for (int y = 0; y < HUD_H; y += 12) {
         int y2 = y + 12 > HUD_H ? HUD_H : y + 12;
-        apply_rim_level_overlay(&ctx, y, y2, strips + (size_t)y * HUD_W, 10100u);
+        apply_rim_level_overlay(&ctx, y, y2, strips + (size_t)y * HUD_W, volume);
     }
     CHECK(memcmp(whole, strips, px * sizeof *whole) == 0,
           "rim level volume strips differ from whole frame");
@@ -7446,11 +7601,11 @@ static void test_rim_level_arc(void)
 
     /* Fade at 1100 ms (< full), self-cleared at 1200 ms (0 px) */
     memset(strips, 0, px * sizeof *strips);
-    apply_rim_level_overlay(&ctx, 0, HUD_H, strips, 11100u);
+    apply_rim_level_overlay(&ctx, 0, HUD_H, strips, rim_level_frame(11100u));
     CHECK(memcmp(whole, strips, px * sizeof *whole) != 0,
           "rim level did not fade at 1100 ms");
     memset(strips, 0, px * sizeof *strips);
-    apply_rim_level_overlay(&ctx, 0, HUD_H, strips, 11200u);
+    apply_rim_level_overlay(&ctx, 0, HUD_H, strips, rim_level_frame(11200u));
     size_t expired_px = 0;
     for (size_t i = 0; i < px; ++i) if (strips[i] != 0u) expired_px++;
     CHECK(expired_px == 0, "rim level painted %zu px after 1200 ms TTL", expired_px);
@@ -7459,7 +7614,7 @@ static void test_rim_level_arc(void)
     s_fake_us = 20000000LL;
     jr_display_rim_level_show(true, 80U);
     memset(whole, 0, px * sizeof *whole);
-    apply_rim_level_overlay(&ctx, 0, HUD_H, whole, 20100u);
+    apply_rim_level_overlay(&ctx, 0, HUD_H, whole, rim_level_frame(20100u));
     left_px = right_px = priv_hit = out_band = 0;
     size_t amber_px = 0, gold_px = 0;
     for (int y = 0; y < HUD_H; ++y) {
@@ -7483,11 +7638,63 @@ static void test_rim_level_arc(void)
     /* Yields to shade */
     s_shade_ease = 128;
     memset(strips, 0, px * sizeof *strips);
-    apply_rim_level_overlay(&ctx, 0, HUD_H, strips, 20100u);
+    apply_rim_level_overlay(&ctx, 0, HUD_H, strips, rim_level_frame(20100u));
     size_t yield_px = 0;
     for (size_t i = 0; i < px; ++i) if (strips[i] != 0u) yield_px++;
     CHECK(yield_px == 0, "rim level must yield to control shade (%zu px)", yield_px);
     s_shade_ease = 0;
+
+    /* Glass 3 crosses twelve o'clock. At 50% the jewel straddles two DMA
+     * strips. Compare the actual composited bezel to the isolated dial while
+     * a second finger update arrives in the middle of the scan. */
+    reset_nav();
+    stage_space(JR_DISPLAY_SPACE_JARVIS);
+    s_watch_s = s_clock_ease = 0;
+    s_space_on = false;
+    const uint32_t saved_clock = s_clock_word;
+    s_clock_word = (1u << 16) | (12u << 8) | 34U;
+    for (int i = 0; i < 2; ++i) {
+        jr_display_glass3_set(i ? JR_GLASS3_AETHERIUM : JR_GLASS3_CHRONO);
+        ctx.board.swap_color_bytes = i != 0;
+        ctx.applied_face = i ? JR_FACE_SPEAKING : JR_FACE_IDLE;
+        s_fake_us = 30000000LL;
+        jr_display_rim_level_show(i != 0, 50U);
+        const rim_level_frame_t half = rim_level_frame(30000u);
+        memset(whole, 0, px * sizeof *whole);
+        memset(strips, 0, px * sizeof *strips);
+        apply_rim_level_overlay(&ctx, 0, HUD_H, whole, half);
+        for (int y = 0; y < HUD_H; y += 12) {
+            const int y2 = y + 12 > HUD_H ? HUD_H : y + 12;
+            apply_rim_level_overlay(&ctx, y, y2, strips + (size_t)y * HUD_W, half);
+        }
+        CHECK(memcmp(whole, strips, px * sizeof *whole) == 0 &&
+              strips[14 * HUD_W + SP_CX] != 0u, "Glass 3 scrub lost its top jewel (%d)", i);
+        memset(strips, 0, px * sizeof *strips);
+        for (int y = 0; y < HUD_H; y += 12) {
+            const int y2 = y + 12 > HUD_H ? HUD_H : y + 12;
+            if (y == 12) {
+                s_fake_us += 1000LL;
+                jr_display_rim_level_show(i != 0, 85U);
+            }
+            /* Jump across expiry where the clock and readout would overlap. */
+            if (y == 96) s_fake_us += 1200000LL;
+            apply_hud_overlay(&ctx, 0, y, HUD_W, y2, strips + (size_t)y * HUD_W);
+        }
+        size_t mismatch = 0;
+        for (size_t p = 0; p < px; ++p) {
+            if (radius_of((int)p) >= 204 && whole[p] != strips[p]) ++mismatch;
+        }
+        CHECK(mismatch == 0, "Glass 3 scrub mixed home bezel or values (%d, %zu px)", i, mismatch);
+        CHECK(memcmp(whole + 89 * HUD_W, strips + 89 * HUD_W, 44 * HUD_W * sizeof *whole) == 0,
+              "Glass 3 scrub readout or time changed mid-frame (%d)", i);
+        memset(strips, 0, px * sizeof *strips);
+        apply_hud_overlay(&ctx, 0, 0, HUD_W, HUD_H, strips);
+        CHECK(memcmp(whole, strips, 36 * HUD_W * sizeof *whole) != 0,
+              "Glass 3 held the scrub bezel after expiry (%d)", i);
+    }
+    s_clock_word = saved_clock;
+    jr_display_glass3_set(JR_GLASS3_CLASSIC);
+    reset_nav();
 
     /* Expire cleanly so later tests see clean state */
     atomic_store_explicit(&s_rim_level_word, 0u, memory_order_release);
@@ -7982,7 +8189,7 @@ static void test_wave4_showpiece_shell_integration(void)
         apply_hud_overlay(&s_display, 0, y, HUD_W, y2, strips + (size_t)y * HUD_W);
     }
     CHECK(memcmp(whole, strips, px * sizeof *whole) == 0,
-          "JARVIS Home + 3D Holo Core strip invariance failed");
+          "JARVIS Home + voice wave strip invariance failed");
     size_t core_lit = 0;
     for (int y = 232 - 92; y <= 233 + 92; ++y) {
         const int dy2 = 2 * y - 465;
@@ -7993,7 +8200,7 @@ static void test_wave4_showpiece_shell_integration(void)
             }
         }
     }
-    CHECK(core_lit > 1200u, "JARVIS Home 3D Holo drew only %zu px inside r<=92", core_lit);
+    CHECK(core_lit > 1200u, "JARVIS Home voice wave drew only %zu px inside r<=92", core_lit);
 
     /* Muted JARVIS Home renders warm gold inside r<=92 */
     jr_display_set_hud_env(80, false, true, 0.f, 0.f);
@@ -8012,7 +8219,7 @@ static void test_wave4_showpiece_shell_integration(void)
             }
         }
     }
-    CHECK(rsum > bsum * 2u, "JARVIS Home muted 3D Holo should be gold (R=%llu, B=%llu)",
+    CHECK(rsum > bsum * 2u, "JARVIS Home muted voice wave should be gold (R=%llu, B=%llu)",
           (unsigned long long)rsum, (unsigned long long)bsum);
 
     /* 3. WATCH:ORRERY + WATCH:REACTOR through full apply_hud_overlay path */
@@ -8045,8 +8252,250 @@ static void test_wave4_showpiece_shell_integration(void)
     free(strips);
 }
 
+/* Compare the selected screen alone on black with the production selector
+ * over a dirty frame. A publication after the tick, even before row zero,
+ * must not change the owner or its content until the next scan. */
+static void test_foreground_owns_scan(void)
+{
+    const size_t pixels = (size_t)HUD_W * HUD_H;
+    uint16_t *clean = calloc(pixels, sizeof *clean), *scan = malloc(pixels * sizeof *scan);
+    CHECK(clean && scan, "foreground frame allocation");
+    if (!clean || !scan) { free(clean); free(scan); return; }
+    dream_fixture();
+    jr_display_dream_set(false);
+    jr_display_set_hud_env(74U, false, false, 0, 0);
+    s_fade_prev_ms = (uint32_t)(s_fake_us / 1000);
+    const jr_display_gist_t gist = { .hero = "12", .detail = "Minutes remaining" };
+    const jr_display_surface_t card = { .kind = JR_DISPLAY_SURFACE_PROGRESS,
+        .title = "Compiling", .body = "25%" };
+    jr_display_gist_show(&gist);
+    CHECK(jr_display_surface_present(&card) == ESP_OK, "card over gist");
+
+    static const jr_display_ota_state_t stages[] = {
+        JR_DISPLAY_OTA_PREFLIGHT, JR_DISPLAY_OTA_RECEIVING, JR_DISPLAY_OTA_VERIFYING,
+        JR_DISPLAY_OTA_REBOOTING, JR_DISPLAY_OTA_PROBATION, JR_DISPLAY_OTA_BLOCKED,
+        JR_DISPLAY_OTA_FAILED, JR_DISPLAY_OTA_ROLLED_BACK,
+        JR_DISPLAY_OTA_VALID, /* releases to the card */
+        JR_DISPLAY_OTA_IDLE   /* the card was dismissed, revealing the gist */
+    };
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
+        const jr_display_ota_state_t state = stages[i];
+        const bool update = state != JR_DISPLAY_OTA_IDLE && state != JR_DISPLAY_OTA_VALID;
+        jr_display_ota_set(state, 42U, 0U, 1U, true);
+        sp_fade_tick(s_fade_prev_ms, 42U, 8);
+        CHECK(jr_display_update_visible() == update, "stage %d visibility after tick", state);
+        s_display.board.swap_color_bytes = false;
+        memset(clean, 0, pixels * sizeof *clean);
+        if (update) apply_ota_overlay(&s_display, 0, HUD_H, clean, ota_word());
+        else if (state == JR_DISPLAY_OTA_VALID) apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, clean);
+        else apply_gist_overlay(&s_display, 0, 0, HUD_W, HUD_H, clean);
+
+        if (update) {
+            size_t outside = 0, gold = 0, mint = 0, violet = 0;
+            for (size_t p = 0; p < pixels; ++p) {
+                if (!clean[p]) continue;
+                outside += radius_of((int)p) > JR_DISPLAY_SHELL_R_MAX;
+                gold += clean[p] == SP_C_GOLD;
+                mint += clean[p] == SP_C_MINT;
+                violet += clean[p] == SP_C_VIOLET;
+            }
+            CHECK(!outside && !gold, "stage %d outside shell %zu, privacy gold %zu", state, outside, gold);
+            if (state == JR_DISPLAY_OTA_PROBATION)
+                CHECK(mint > 500 && !violet, "startup checks mint %zu, violet %zu", mint, violet);
+            apply_ota_overlay(&s_display, 0, HUD_H, scan, ota_word() & ~(0xffu << 8));
+            CHECK((memcmp(clean, scan, pixels * sizeof *scan) != 0) == (state == JR_DISPLAY_OTA_RECEIVING),
+                  "stage %d only a measured transfer can show progress", state);
+        }
+        /* The task published a new percentage or began the next upload. */
+        jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, 87U, 0U, 1U, true);
+        CHECK(jr_display_update_visible() == update, "stage %d visibility held", state);
+        memset(scan, 0x5A, pixels * sizeof *scan);
+        apply_surface_overlay(&s_display, 0, 0, HUD_W, HUD_H, scan);
+        CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) &&
+              !memcmp(clean, scan, pixels * sizeof *scan),
+              "stage %d must replace the entire loaded frame", state);
+
+        for (size_t p = 0; p < pixels; ++p) scan[p] = POISON;
+        s_display.board.swap_color_bytes = true;
+        for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
+            if (y == STRIP_ROWS) {
+                jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0U, 0U, 1U, true);
+                if (state == JR_DISPLAY_OTA_VALID) jr_display_surface_dismiss();
+                if (state == JR_DISPLAY_OTA_IDLE) jr_display_gist_dismiss();
+            }
+            const int end = y + STRIP_ROWS < HUD_H ? y + STRIP_ROWS : HUD_H;
+            CHECK(apply_foreground_screen(&s_display, y, end, scan + y * HUD_W),
+                  "stage %d lost ownership at row %d", state, y);
+        }
+        size_t mismatch = 0, lit = 0;
+        for (size_t p = 0; p < pixels; ++p) {
+            mismatch += clean[p] != glass_bswap(scan[p]);
+            lit += clean[p] != 0u;
+        }
+        CHECK(lit > 0 && !mismatch, "stage %d lit %zu, tore or leaked %zu", state, lit, mismatch);
+    }
+    sp_fade_tick(s_fade_prev_ms, 42U, 8);
+    s_display.board.swap_color_bytes = false;
+    scan[0] = POISON;
+    CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, scan) && scan[0] == POISON,
+          "dismissal releases the next scan to the base screen");
+    free(clean);
+    free(scan);
+}
+
+/* Render the same instant in both wire orders. A dirty strip (including the
+ * 10-line tail) must contain only launcher pixels, even if navigation changes
+ * below the first strip. */
+static void check_apps_scan(uint16_t *whole, uint16_t *scan, bool dismiss)
+{
+    const size_t px = (size_t)HUD_W * HUD_H;
+    memset(whole, 0, px * sizeof *whole);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, whole), "Apps owns the frame");
+    s_display.board.swap_color_bytes = true;
+    for (size_t p = 0; p < px; ++p) scan[p] = POISON;
+    bool owned = true;
+    for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
+        if (dismiss && y == STRIP_ROWS) jr_display_nav_apps(-1);
+        const int end = y + STRIP_ROWS < HUD_H ? y + STRIP_ROWS : HUD_H;
+        owned &= apply_foreground_screen(&s_display, y, end, scan + y * HUD_W);
+    }
+    s_display.board.swap_color_bytes = false;
+    size_t mismatch = 0, lit = 0, outside = 0;
+    for (size_t p = 0; p < px; ++p) {
+        mismatch += glass_bswap(scan[p]) != whole[p];
+        lit += whole[p] != 0;
+        outside += whole[p] && radius_of((int)p) > JR_DISPLAY_SHELL_R_MAX;
+    }
+    CHECK(owned && !mismatch && !outside && lit > 1000,
+          "Apps ownership %d, %zu torn pixels, %zu outside shell, %zu lit", owned, mismatch, outside, lit);
+}
+
+static void test_apps_render_and_hits(void)
+{
+    const size_t bytes = (size_t)HUD_W * HUD_H * sizeof(uint16_t);
+    uint16_t *whole = malloc(bytes), *scan = malloc(bytes), *last = malloc(bytes);
+    CHECK(whole && scan && last, "Apps frame allocation");
+    if (!whole || !scan || !last) { free(whole); free(scan); free(last); return; }
+    dream_fixture();
+    jr_display_dream_set(false);
+    stage_space(JR_DISPLAY_SPACE_JARVIS);
+    s_space_on = false;
+    s_clock_ease = s_watch_s = 0;
+    s_fade_prev_ms = (uint32_t)(s_fake_us / 1000);
+    jr_display_holo_set(true);
+    s_display.applied_face = JR_FACE_LISTENING;
+    jr_display_rest_voice_busy_set(false);
+    memset(whole, 0, bytes);
+    apply_hud_overlay(&s_display, 0, 0, HUD_W, HUD_H, whole);
+    CHECK(jr_display_apps_button_hit(SP_CX, 327), "Apps available between turns");
+    jr_display_rest_voice_busy_set(true);
+    apply_hud_overlay(&s_display, 0, 0, HUD_W, HUD_H, whole);
+    CHECK(!jr_display_apps_button_hit(SP_CX, 327), "no launcher target during voice input");
+    jr_display_rest_voice_busy_set(false);
+    s_display.applied_face = JR_FACE_MUTED;
+    jr_display_set_hud_env(74, false, true, 0, 0);
+    apply_hud_overlay(&s_display, 0, 0, HUD_W, HUD_H, whole);
+    CHECK(jr_display_apps_button_hit(SP_CX, 327) && !jr_display_apps_button_hit(SP_CX, 233) &&
+          jr_display_apps_hit(SP_CX, 141) == -1, "only the visible Home button opens Apps");
+
+    for (int page = 0; page < 3; ++page) {
+        jr_display_nav_apps(page);
+        CHECK(!jr_display_apps_button_hit(SP_CX, 327) && jr_display_apps_hit(SP_CX, 141) == -1,
+              "page %d cannot claim taps before its scan", page);
+        if (page) {
+            memcpy(last, whole, bytes);
+            CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && !memcmp(last, scan, bytes),
+                  "page %d starts exactly at the last visible position", page);
+            s_fade_prev_ms += 100;
+            check_apps_scan(whole, scan, false);
+            CHECK(memcmp(last, whole, bytes) && transition_in_flight() &&
+                  jr_display_apps_hit(SP_CX, 141) == -1 && jr_display_apps_hit(SP_CX, 311) == -1,
+                  "moving rows are visible but inert on the way to page %d", page);
+            memcpy(last, whole, bytes);
+            s_fade_prev_ms += 120;
+        }
+        check_apps_scan(whole, scan, false);
+        CHECK(!page || memcmp(last, whole, bytes), "page %d did not finish moving", page);
+        for (int row = 0; row < 3; ++row) {
+            const int top = 99 + 85 * row, app = 3 * page + row;
+            CHECK(jr_display_apps_hit(101, top + 42) == app && jr_display_apps_hit(233, top) == app &&
+                  jr_display_apps_hit(357, top + 84) == app,
+                  "icon, first and last scanline resolve to item %d", app);
+        }
+        CHECK(jr_display_apps_hit(49, 226) == -1 && jr_display_apps_hit(417, 226) == -1 &&
+              jr_display_apps_hit(SP_CX, 98) == -1 && jr_display_apps_hit(SP_CX, 354) == -1 &&
+              jr_display_apps_hit(SP_CX, 373) == -1 && jr_display_apps_hit(SP_CX, 410) == -2,
+              "page %d margins and swipe hint are not Close", page);
+    }
+
+    /* Reverse before the scroll reaches the next page. No teleport and no
+     * hit on a previous row until the displayed page is once again settled. */
+    jr_display_nav_apps(1);
+    apply_foreground_screen(&s_display, 0, HUD_H, whole);
+    s_fade_prev_ms += 80;
+    apply_foreground_screen(&s_display, 0, HUD_H, last);
+    jr_display_nav_apps(2);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, whole) && !memcmp(last, whole, bytes) &&
+          jr_display_apps_hit(SP_CX, 226) == -1, "rapid reversal continues from the visible rows");
+    s_fade_prev_ms += 220;
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, whole) && jr_display_apps_hit(SP_CX, 226) == 7,
+          "reversal settles on Breathe");
+
+    const jr_display_surface_t card = { .kind = JR_DISPLAY_SURFACE_PROGRESS, .title = "Preparing" };
+    CHECK(jr_display_surface_present(&card) == ESP_OK && jr_display_apps_hit(SP_CX, 226) == -1 &&
+          jr_display_apps_hit(SP_CX, 410) == -1, "card owns both rows and Close immediately");
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && memcmp(whole, scan, bytes),
+          "card replaces the launcher");
+    jr_display_surface_dismiss();
+    CHECK(jr_display_apps_hit(SP_CX, 226) == -1, "card dismissal cannot expose hidden hit targets");
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && !memcmp(whole, scan, bytes) &&
+          jr_display_apps_hit(SP_CX, 226) == 7, "launcher restores only on a fresh frame");
+    const char *answers[] = { "Yes", "No" };
+    jr_display_present_choices("Continue?", answers, 2);
+    CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, scan) &&
+          jr_display_apps_hit(SP_CX, 226) == -1 && jr_display_apps_hit(SP_CX, 410) == -1,
+          "choices own the base and suppress Apps hits");
+    jr_display_dismiss_choices();
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && !memcmp(whole, scan, bytes),
+          "launcher returns after choice dismissal");
+
+    jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, 37U, 0U, 1U, true);
+    sp_fade_tick(s_fade_prev_ms, 42U, 8);
+    memset(last, 0, bytes);
+    apply_ota_overlay(&s_display, 0, HUD_H, last, ota_word());
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && !memcmp(last, scan, bytes) &&
+          jr_display_apps_hit(SP_CX, 226) == -1 && jr_display_apps_hit(SP_CX, 410) == -1,
+          "OTA replaces Apps and disables both list and Close");
+    jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0U, 0U, 1U, true);
+    sp_fade_tick(s_fade_prev_ms, 42U, 8);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && !memcmp(whole, scan, bytes),
+          "OTA release restores the selected page");
+
+    check_apps_scan(whole, scan, true);
+    CHECK(jr_display_apps_hit(SP_CX, 226) == -1 && jr_display_apps_hit(SP_CX, 410) == -1,
+          "mid-frame dismissal kills all hits");
+    memset(scan, 0x5a, bytes);
+    CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, scan) && scan[0] == 0x5a5a,
+          "next frame returns to the untouched base");
+    jr_display_nav_apps(0);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && jr_display_apps_hit(SP_CX, 226) == 1,
+          "reopening starts on Weather without a stale scroll");
+    jr_display_nav_home();
+    CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, scan) && jr_display_apps_page() == -1,
+          "Home tears down Apps");
+    jr_display_holo_set(false);
+    free(whole); free(scan); free(last);
+}
+
 int main(void)
 {
+    CHECK(holo_look(15, 180, 0) == 15 && holo_look(15, 180, HUD_RIPPLE_MS) == 15,
+          "tap turn begins and ends at measured tilt");
+    CHECK(holo_look(0, -120, 90) < holo_look(0, -120, 220) &&
+          holo_look(0, -120, 220) < 0 && holo_look(0, 120, 90) > 0,
+          "tap turn follows contact then relaxes");
+    CHECK(holo_look(250, 190, 90) == JR_TILT_FULL &&
+          holo_look(-250, -190, 90) == -JR_TILT_FULL, "tap clamps to physical tilt");
     test_light_word_round_trips();
     test_tilt_word_layout_is_pinned();
     test_tilt_is_read_only_on_a_lit_awake_celestial();
@@ -8056,10 +8505,10 @@ int main(void)
     test_overlay_axis_is_unambiguous();
     test_sideways_resets_and_home_escapes();
     test_transition_publishes_a_new_serial();
+    test_apps_navigation();
     test_legacy_shade_bit_still_opens_the_shade();
 
     test_ota_word_clamps_everything();
-    test_ota_arc_semantics();
     test_ota_names_fit_their_column();
     test_status_sheet_is_the_device_in_nine_rows();
     test_status_headline_says_the_worst_thing_first();
@@ -8067,13 +8516,13 @@ int main(void)
     test_shade_readouts_survive_at_100();
 
     test_never_leaves_shell_radius();
-    test_ota_ring_band();
-    test_ota_ring_clears_the_headline();
+    test_operator_cards();
+    test_ota_transfer_geometry();
+    test_headlines_stay_readable();
     test_detail_sheet_rows_stay_inside();
     test_strip_invariance();
     test_jarvis_at_rest_draws_nothing();
-    test_jarvis_at_rest_still_shows_the_update();
-    test_update_ring_outlives_the_watch_clear();
+    test_update_replaces_every_space();
 
     test_shade_hits_resolve_to_controls();
     test_shade_button_arcs_and_breath();
@@ -8100,6 +8549,7 @@ int main(void)
     test_rest_ring_is_as_dim_as_its_time();
     test_rest_by_day_on_watch_keeps_the_dial();
     test_resting_dial_is_redrawn_only_when_the_minute_changes();
+    test_still_complications_and_failed_strip_retries();
     test_resting_dial_has_no_seconds_hand();
     test_jarvis_dial_hands_arc_bead_and_date();
 
@@ -8159,6 +8609,8 @@ int main(void)
     test_panel_cancellation_failures_and_old_completions();
     test_glance_proxy_tracks_actual_successful_inflight_content();
     test_quiet_home_one_frame_and_sparse_facts();
+    test_rest_ignores_hidden_telemetry();
+    test_quiet_home_live_publishers();
     test_quiet_refuses_dynamic_owners_and_unfinished_fades();
     test_quiet_failures_retry_and_never_freeze_old_assets();
     test_actual_presenter_runs_quiet_not_repeat();
@@ -8173,13 +8625,13 @@ int main(void)
     test_watch_without_a_dial_asks_for_frames();
     test_a_style_change_eases_the_new_dial_in_over_five_frames();
     test_a_name_that_has_timed_out_does_not_return_for_the_dip();
+    test_idle_caption_belongs_to_home();
     test_no_caption_is_drawn_while_a_sheet_is_open();
     test_a_new_label_swaps_in_at_the_cut_and_not_before();
     test_other_owners_of_the_backdrop_withdraw_the_park();
     test_a_face_requested_while_parked_is_the_face_that_comes_back();
     test_park_yields_to_blank_to_a_failed_lock_and_to_a_dial();
     test_snapshot_mirror_blacks_out_the_corners();
-    test_ota_probation_is_mint_not_violet_or_gold();
     test_timer_overlay();
     test_rim_level_arc();
     test_weather_rain_record_matches_unrecorded();
@@ -8189,6 +8641,8 @@ int main(void)
     test_celestial_quiet_rest_hbm_and_te_stats();
     test_wave3_oled_luminous_screens_strip_invariance();
     test_wave4_showpiece_shell_integration();
+    test_foreground_owns_scan();
+    test_apps_render_and_hits();
 
     if (g_failures) {
         printf("%d failure(s) of %d checks\n", g_failures, g_checks);

@@ -2,8 +2,8 @@
 # Build the plain-ESP-IDF JarvisRobot v5 image reproducibly in the pinned image.
 #
 # Environment flags:
-#   FAST=1         Skip pip install, gen-bmgr-config, and double reconfigure when
-#                  build/build.ninja exists and boards/ + sdkconfig.defaults hash
+#   FAST=1         Skip board generation and the double reconfigure when
+#                  build/build.ninja exists and the configuration and dependency hash
 #                  matches .build_logs/.cfg_hash (incremental build shortcut).
 #   RECONFIGURE=1  Force a full reconfigure (disables FAST=1).
 set -euo pipefail
@@ -12,7 +12,7 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${IDF_DOCKER_IMAGE:-espressif/idf:v5.5.4}"
+IMAGE="${IDF_DOCKER_IMAGE:-espressif/idf:v5.5.6}"
 # The release build has one target. Original-1.75 sources remain as a hardware
 # reference, but its 16 MB partition/flash contract is not release-gated.
 BOARD="${BOARD_NAME:-esp32s3_touch_amoled_1_75c}"
@@ -38,7 +38,10 @@ sha256_stream() {
 compute_cfg_hash() {
     {
         printf 'board=%s\nimage=%s\n' "$BOARD" "$IMAGE"
-        for f in "$ROOT"/sdkconfig.defaults "$ROOT"/sdkconfig.defaults.*; do
+        for f in "$ROOT"/sdkconfig.defaults "$ROOT"/sdkconfig.defaults.* \
+                 "$ROOT"/dependencies.lock "$ROOT"/main/idf_component.yml \
+                 "$ROOT"/components/jr_*/idf_component.yml "$ROOT"/tools/idf-pins.txt \
+                 "$ROOT"/scripts/{build-v5.sh,patch-v5-managed.py,sync-v5-sdkconfig.py}; do
             [ -f "$f" ] || continue
             printf 'FILE:%s\n' "${f#"$ROOT"/}"
             cat "$f"
@@ -73,7 +76,11 @@ if [ "$USE_FAST" = "1" ]; then
         "$IMAGE" \
         bash -lc '
 set -euo pipefail
+python -m pip install --quiet "idf-component-manager==2.5.3" "esp-bmgr-assist==0.6.0"
+python3 scripts/patch-v5-managed.py --check
+python3 scripts/sync-v5-sdkconfig.py --check
 idf.py build
+python3 scripts/patch-v5-managed.py --check
 '
 else
     if [ "$FAST" = "1" ]; then
@@ -89,7 +96,7 @@ else
         "$IMAGE" \
         bash -lc '
 set -euo pipefail
-python -m pip install --quiet "idf-component-manager==2.4.10" "esp-bmgr-assist==0.5.0"
+python -m pip install --quiet "idf-component-manager==2.5.3" "esp-bmgr-assist==0.6.0"
 if [ ! -f sdkconfig ] || [ "$RECONFIGURE" = "1" ]; then
     idf.py set-target esp32s3
 fi
@@ -106,7 +113,7 @@ python3 scripts/patch-v5-managed.py --check
 python3 scripts/sync-v5-sdkconfig.py --check
 '
     mkdir -p "$ROOT/.build_logs"
-    printf '%s\n' "$CUR_CFG_HASH" > "$CFG_HASH_FILE"
+    compute_cfg_hash > "$CFG_HASH_FILE"
 fi
 
 BIN="$ROOT/build/jarvisrobot_v5.bin"

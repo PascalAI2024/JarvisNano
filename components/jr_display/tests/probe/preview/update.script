@@ -1,0 +1,20 @@
+# Six one-second samples. Keep competing layers alive behind the update.
+scene home-agent-40
+set glass auto
+set holo on
+set mute on
+set face muted
+set caption BACKGROUND CAPTION
+set card progress 64
+set ota preflight
+wait 1000
+set ota receiving 23
+wait 1000
+set ota receiving 74
+wait 1000
+set ota verifying
+wait 1000
+set ota rebooting
+wait 1000
+set ota probation
+wait 1000

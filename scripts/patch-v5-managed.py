@@ -49,6 +49,7 @@ esp_err_t esp_websocket_client_start"""
 TASK_CREATE_ANCHOR = """    if (xTaskCreatePinnedToCore(esp_websocket_client_task, client->config->task_name ? client->config->task_name : "websocket_task",
                                 client->config->task_stack, client, client->config->task_prio, &client->task_handle, client->config->task_core_id) != pdTRUE) {
         ESP_LOGE(TAG, "Error create websocket task");
+        xEventGroupSetBits(client->status_bits, STOPPED_BIT);
         return ESP_FAIL;
     }
 """
@@ -77,6 +78,7 @@ TASK_CREATE_INSERT = f"""    /* {TASK_MARKER}. This worker is never used by an I
 #endif
     if (task_created != pdTRUE) {{
         ESP_LOGE(TAG, "Error create websocket task");
+        xEventGroupSetBits(client->status_bits, STOPPED_BIT);
         return ESP_FAIL;
     }}
 """

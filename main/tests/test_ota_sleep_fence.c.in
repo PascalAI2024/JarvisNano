@@ -10,9 +10,10 @@
 
 typedef int esp_err_t;
 typedef void *SemaphoreHandle_t;
-enum { ESP_OK, ESP_ERR_TIMEOUT, ESP_ERR_INVALID_STATE };
+enum { ESP_OK, ESP_ERR_TIMEOUT, ESP_ERR_INVALID_STATE, ESP_ERR_NOT_FINISHED };
+enum { TOOL_CONSENT_TIMEOUT };
 enum { VOICE_CONTROL_NONE, VOICE_CONTROL_RESUME, VOICE_CONTROL_PAUSE };
-enum { OP_ADMIT, OP_REJECT_ACTIVE, OP_RESTORE, OP_REFUSE };
+enum { OP_ADMIT, OP_REJECT_ACTIVE, OP_REJECT_MODAL, OP_RESTORE, OP_REFUSE };
 enum { HOLDER_NONE, HOLDER_HELPER, HOLDER_SLEEP };
 #define pdTRUE 1
 #define pdMS_TO_TICKS(ms) (ms)
@@ -24,6 +25,9 @@ static _Atomic bool s_ota_active, s_voice_privacy_paused;
 static _Atomic uint32_t s_operator_lease_until_ms;
 static _Atomic int s_voice_control_request;
 static unsigned checks, failures;
+static struct { bool active, local_owned; uint32_t expires_ms; } s_brain_surface;
+static struct { bool active; } s_tool_consent;
+typedef struct { const char *status, *type, *body; } httpd_req_t;
 #define CHECK(expression) do { ++checks; if (!(expression)) { ++failures; \
     fprintf(stderr, "FAIL %s:%d: %s\n", __func__, __LINE__, #expression); } } while (0)
 
@@ -36,6 +40,8 @@ static struct {
     unsigned take_calls, give_calls, clock_calls, writes, warnings;
     unsigned active_writes, lease_writes, request_writes, privacy_writes;
     bool became_active_while_waiting;
+    bool card, ask;
+    unsigned dismissals, timeouts;
 } fake;
 
 static void observed_bool_store(_Atomic bool *target, bool value)
@@ -111,8 +117,8 @@ static void xSemaphoreGive(SemaphoreHandle_t lock)
         CHECK(atomic_load(&s_operator_lease_until_ms) == fake.final_lease);
         CHECK(atomic_load(&s_voice_control_request) == fake.final_request);
     } else {
-        CHECK(fake.op == OP_REJECT_ACTIVE);
-        CHECK(atomic_load(&s_ota_active));
+        CHECK(fake.op == OP_REJECT_ACTIVE || fake.op == OP_REJECT_MODAL);
+        CHECK(atomic_load(&s_ota_active) == (fake.op == OP_REJECT_ACTIVE));
         CHECK(atomic_load(&s_operator_lease_until_ms) == fake.initial_lease);
         CHECK(atomic_load(&s_voice_control_request) == fake.initial_request);
     }
@@ -126,11 +132,37 @@ static int64_t esp_timer_get_time(void)
     return (int64_t)(fake.now_ms * 1000U);
 }
 
+#define configASSERT CHECK
+static bool jr_display_surface_is_active(void) { return fake.card; }
+static bool jr_display_choices_active(void) { return fake.ask; }
+static void jr_display_surface_dismiss(void)
+{
+    CHECK(fake.holder == HOLDER_HELPER);
+    fake.card = false;
+    ++fake.dismissals;
+}
+static void device_tool_resolve_consent_locked(int outcome)
+{
+    CHECK(fake.holder == HOLDER_HELPER && outcome == TOOL_CONSENT_TIMEOUT);
+    s_tool_consent.active = s_brain_surface.active = s_brain_surface.local_owned = false;
+    fake.card = false;
+    ++fake.timeouts;
+}
+static void httpd_resp_set_status(httpd_req_t *req, const char *s) { req->status = s; }
+static void httpd_resp_set_type(httpd_req_t *req, const char *s) { req->type = s; }
+static void httpd_resp_sendstr(httpd_req_t *req, const char *s)
+{
+    CHECK(fake.holder == HOLDER_NONE);
+    req->body = s;
+}
+
 __PRODUCTION_HELPERS__
 
 static void reset(int op, bool privacy, bool active, uint32_t lease, uint64_t now)
 {
     memset(&fake, 0, sizeof fake);
+    memset(&s_brain_surface, 0, sizeof s_brain_surface);
+    s_tool_consent.active = false;
     fake.op = op; fake.available = true;
     fake.initial_privacy = privacy; fake.initial_active = active;
     fake.initial_lease = lease; fake.initial_request = VOICE_CONTROL_RESUME;
@@ -188,6 +220,42 @@ static void test_existing_and_racing_active_upload(void)
             CHECK(fake.take_calls == 1U && fake.give_calls == 1U && fake.clock_calls == 0U);
             CHECK(fake.holder == HOLDER_NONE);
         }
+    }
+}
+
+static void test_panel_busy_and_expiry(void)
+{
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        reset(OP_REJECT_MODAL, true, false, 1234U, UINT32_MAX - 10U);
+        fake.ask = mode == 0;
+        fake.card = mode != 0;
+        s_brain_surface.active = mode == 1 || mode == 2;
+        s_brain_surface.local_owned = s_tool_consent.active = mode == 2;
+        s_brain_surface.expires_ms = 10U; /* live across rollover */
+        uint32_t started = 41U, lease = 52U;
+        bool privacy = false;
+        esp_err_t result = ota_admit_upload(&started, &lease, &privacy);
+        CHECK(result == ESP_ERR_NOT_FINISHED);
+        CHECK(started == 41U && lease == 52U && !privacy);
+        CHECK(fake.dismissals == 0U && fake.timeouts == 0U);
+        CHECK(fake.give_calls == 1U && fake.holder == HOLDER_NONE);
+        unchanged();
+        httpd_req_t req = {0};
+        ota_admission_error(&req, result);
+        CHECK(req.status && !strcmp(req.status, "409 Conflict"));
+        CHECK(req.body && strstr(req.body, "card or question") && strstr(req.body, "retry"));
+    }
+    for (unsigned local = 0; local < 2; ++local) {
+        reset(OP_ADMIT, false, false, 1234U, 1000U);
+        fake.card = s_brain_surface.active = true;
+        s_brain_surface.local_owned = s_tool_consent.active = local;
+        s_brain_surface.expires_ms = 1007U; /* expires during lock acquisition */
+        uint32_t started = 0U, lease = 0U;
+        bool privacy = true;
+        CHECK(ota_admit_upload(&started, &lease, &privacy) == ESP_OK);
+        CHECK(fake.dismissals == !local && fake.timeouts == local);
+        CHECK(!fake.card && !s_brain_surface.active && !s_tool_consent.active);
+        CHECK(atomic_load(&s_ota_active) && started == 1007U);
     }
 }
 
@@ -274,6 +342,7 @@ int main(void)
 {
     test_sleep_reservation_and_unavailable_admission();
     test_existing_and_racing_active_upload();
+    test_panel_busy_and_expiry();
     test_successful_admission();
     test_restoration_lease_and_privacy();
     test_restoration_lock_failure_keeps_veto();

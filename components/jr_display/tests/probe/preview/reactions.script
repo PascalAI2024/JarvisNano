@@ -1,0 +1,228 @@
+# Sixteen 3s takes per style. Keep in sync with the Studio picker.
+scene home
+set mute off
+set expression hello
+wait 3000
+set expression curious
+wait 3000
+set expression thinking
+wait 3000
+set expression happy
+wait 3000
+set expression proud
+wait 3000
+set expression oops
+wait 3000
+set expression sleepy
+wait 3000
+set expression love
+wait 3000
+set expression listening
+wait 3000
+set expression scanning
+wait 3000
+set expression wink
+wait 3000
+set expression laughing
+wait 3000
+set expression alert
+wait 3000
+set expression working
+wait 3000
+set expression success
+wait 3000
+set expression party
+wait 3000
+set expression vintage.hello
+wait 3000
+set expression vintage.curious
+wait 3000
+set expression vintage.thinking
+wait 3000
+set expression vintage.happy
+wait 3000
+set expression vintage.proud
+wait 3000
+set expression vintage.oops
+wait 3000
+set expression vintage.sleepy
+wait 3000
+set expression vintage.love
+wait 3000
+set expression vintage.listening
+wait 3000
+set expression vintage.scanning
+wait 3000
+set expression vintage.wink
+wait 3000
+set expression vintage.laughing
+wait 3000
+set expression vintage.alert
+wait 3000
+set expression vintage.working
+wait 3000
+set expression vintage.success
+wait 3000
+set expression vintage.party
+wait 3000
+set expression clay.hello
+wait 3000
+set expression clay.curious
+wait 3000
+set expression clay.thinking
+wait 3000
+set expression clay.happy
+wait 3000
+set expression clay.proud
+wait 3000
+set expression clay.oops
+wait 3000
+set expression clay.sleepy
+wait 3000
+set expression clay.love
+wait 3000
+set expression clay.listening
+wait 3000
+set expression clay.scanning
+wait 3000
+set expression clay.wink
+wait 3000
+set expression clay.laughing
+wait 3000
+set expression clay.alert
+wait 3000
+set expression clay.working
+wait 3000
+set expression clay.success
+wait 3000
+set expression clay.party
+wait 3000
+set expression nova.hello
+wait 3000
+set expression nova.curious
+wait 3000
+set expression nova.thinking
+wait 3000
+set expression nova.happy
+wait 3000
+set expression nova.proud
+wait 3000
+set expression nova.oops
+wait 3000
+set expression nova.sleepy
+wait 3000
+set expression nova.love
+wait 3000
+set expression nova.listening
+wait 3000
+set expression nova.scanning
+wait 3000
+set expression nova.wink
+wait 3000
+set expression nova.laughing
+wait 3000
+set expression nova.alert
+wait 3000
+set expression nova.working
+wait 3000
+set expression nova.success
+wait 3000
+set expression nova.party
+wait 3000
+set expression ruby.hello
+wait 3000
+set expression ruby.curious
+wait 3000
+set expression ruby.thinking
+wait 3000
+set expression ruby.happy
+wait 3000
+set expression ruby.proud
+wait 3000
+set expression ruby.oops
+wait 3000
+set expression ruby.sleepy
+wait 3000
+set expression ruby.love
+wait 3000
+set expression ruby.listening
+wait 3000
+set expression ruby.scanning
+wait 3000
+set expression ruby.wink
+wait 3000
+set expression ruby.laughing
+wait 3000
+set expression ruby.alert
+wait 3000
+set expression ruby.working
+wait 3000
+set expression ruby.success
+wait 3000
+set expression ruby.party
+wait 3000
+set expression vega.hello
+wait 3000
+set expression vega.curious
+wait 3000
+set expression vega.thinking
+wait 3000
+set expression vega.happy
+wait 3000
+set expression vega.proud
+wait 3000
+set expression vega.oops
+wait 3000
+set expression vega.sleepy
+wait 3000
+set expression vega.love
+wait 3000
+set expression vega.listening
+wait 3000
+set expression vega.scanning
+wait 3000
+set expression vega.wink
+wait 3000
+set expression vega.laughing
+wait 3000
+set expression vega.alert
+wait 3000
+set expression vega.working
+wait 3000
+set expression vega.success
+wait 3000
+set expression vega.party
+wait 3000
+set expression iris.hello
+wait 3000
+set expression iris.curious
+wait 3000
+set expression iris.thinking
+wait 3000
+set expression iris.happy
+wait 3000
+set expression iris.proud
+wait 3000
+set expression iris.oops
+wait 3000
+set expression iris.sleepy
+wait 3000
+set expression iris.love
+wait 3000
+set expression iris.listening
+wait 3000
+set expression iris.scanning
+wait 3000
+set expression iris.wink
+wait 3000
+set expression iris.laughing
+wait 3000
+set expression iris.alert
+wait 3000
+set expression iris.working
+wait 3000
+set expression iris.success
+wait 3000
+set expression iris.party
+wait 3000
+set expression off

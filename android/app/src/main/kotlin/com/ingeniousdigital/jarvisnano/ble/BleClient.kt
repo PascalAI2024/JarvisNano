@@ -1,355 +1,358 @@
 package com.ingeniousdigital.jarvisnano.ble
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
-import android.bluetooth.le.ScanCallback.SCAN_FAILED_ALREADY_STARTED
-import android.bluetooth.le.ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED
-import android.bluetooth.le.ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED
-import android.bluetooth.le.ScanCallback.SCAN_FAILED_INTERNAL_ERROR
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import com.ingeniousdigital.jarvisnano.data.NanoException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Phase 2 — BLE scan + GATT skeleton.
- *
- * What this class does today:
- *   - Scans for the Jarvis service UUID when supported, then falls back to
- *     devices whose name starts with one of [BleConstants.NAME_PREFIXES].
- *   - Connects GATT and discovers services so we can verify the firmware is exposing
- *     [BleConstants.SERVICE_UUID].
- *   - Exposes [state] for the UI to render a "BLE: discovered" pill.
- *
- * What this class does NOT do yet (Phase 2):
- *   - Subscribe to audio_in / state notifies.
- *   - Push frames to audio_out.
- *   - Send commands to control.
- *   - Reconnect on RSSI loss.
- *
- * Permissions are caller-checked. On Android 12+ ([android.os.Build.VERSION_CODES.S]),
- * `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT` must be granted at runtime before invoking
- * any method here.
+ * User-started GATT central. Android handles the peripheral's passkey request.
+ * All link state and Android operations live on the main looper. Each callback
+ * is tied to its original scanner or GATT object, even after a rapid reconnect.
  */
-class BleClient(private val context: Context) {
+@SuppressLint("MissingPermission")
+@Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+class BleClient(context: Context) {
+    data class State(
+        val label: String = "Bluetooth disconnected",
+        val active: Boolean = false,
+        val ready: Boolean = false,
+        val session: Long = 0,
+        val payloadLimit: Int = 0
+    )
 
-    sealed interface State {
-        data object Idle : State
-        data object Scanning : State
-        data class Found(
-            val device: BluetoothDevice,
-            val name: String,
-            val address: String,
-        ) : State
-        data object Connecting : State
-        data class Connected(
-            val device: BluetoothDevice,
-            val name: String,
-            val address: String,
-            val jarvisServicePresent: Boolean? = null,
-        ) : State
-        data class Failed(val reason: String) : State
-    }
+    private val app = context.applicationContext
+    private val manager = app.getSystemService(BluetoothManager::class.java)
+    private val main = Handler(Looper.getMainLooper())
+    private val status = MutableStateFlow(State())
+    val state: StateFlow<State> = status.asStateFlow()
+    private val inbox = BleInbox()
+    val packets: Flow<ByteArray> = inbox.packets
 
-    private val _state = MutableStateFlow<State>(State.Idle)
-    val state: StateFlow<State> = _state.asStateFlow()
-
-    private val manager: BluetoothManager? =
-        context.applicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-    private val adapter: BluetoothAdapter? get() = manager?.adapter
-    private val handler = Handler(Looper.getMainLooper())
+    private enum class Step { IDLE, SCAN, CONNECT, MTU, DISCOVER, SUBSCRIBE, AUTH, READY }
+    private var step = Step.IDLE
+    private var scan: ScanCallback? = null
     private var gatt: BluetoothGatt? = null
-    private var scanTimeout: Runnable? = null
-    private var scanFallback: Runnable? = null
-    private var connectTimeout: Runnable? = null
-    private var activeScanMode: ScanMode = ScanMode.None
-
-    private enum class ScanMode {
-        None,
-        ServiceUuid,
-        NamePrefix,
+    private var control: BluetoothGattCharacteristic? = null
+    private var events: BluetoothGattCharacteristic? = null
+    private var handshake = BleHandshake()
+    private var limit = BleWire.limit(23)
+    private val writes = Mutex()
+    private var pending: CompletableDeferred<Unit>? = null
+    private val deadline = Runnable {
+        stop(when (step) {
+            Step.SCAN -> "No Nano found. Enable Bluetooth on Nano and try again."
+            Step.SUBSCRIBE, Step.AUTH -> "Pairing timed out. Confirm the passkey on Android."
+            else -> "Bluetooth connection timed out."
+        })
+    }
+    private val retry = Runnable {
+        protect {
+            when (step) {
+                Step.SUBSCRIBE -> subscribe()
+                Step.AUTH -> ping()
+                else -> Unit
+            }
+        }
     }
 
-    @SuppressLint("MissingPermission")
+    private fun protect(block: () -> Unit) {
+        try {
+            block()
+        } catch (_: SecurityException) {
+            stop("Allow Bluetooth access in Android Settings.")
+        } catch (_: RuntimeException) {
+            stop("Bluetooth unavailable. Check the connection and try again.")
+        }
+    }
+
+    private fun update(next: Step, label: String) {
+        step = next
+        status.value = State(label, true, next == Step.READY, status.value.session, limit)
+    }
+
     fun startScan() {
-        val bluetoothAdapter = adapter
-        val scanner = bluetoothAdapter?.bluetoothLeScanner
-        if (scanner == null) {
-            _state.value = State.Failed("BLE not available on this device")
+        if (Looper.myLooper() != main.looper) {
+            main.post { startScan() }
             return
         }
-        if (!bluetoothAdapter.isEnabled) {
-            _state.value = State.Failed("Bluetooth is disabled")
-            return
-        }
-        cancelScanTimers()
-        stopActiveScan()
-        _state.value = State.Scanning
-        val startedWithServiceFilter = bluetoothAdapter.isOffloadedFilteringSupported &&
-            startActiveScan(ScanMode.ServiceUuid, reportFailure = false)
-        if (!startedWithServiceFilter && !startActiveScan(ScanMode.NamePrefix)) return
-        if (startedWithServiceFilter) {
-            scanFallback = Runnable {
-                if (_state.value is State.Scanning && activeScanMode == ScanMode.ServiceUuid) {
-                    stopActiveScan()
-                    startActiveScan(ScanMode.NamePrefix)
-                }
-            }.also { handler.postDelayed(it, SERVICE_FILTER_WINDOW_MS) }
-        }
-        scanTimeout = Runnable {
-            if (_state.value is State.Scanning) {
-                stopActiveScan()
-                _state.value = State.Failed(
-                    "scan timed out after ${SCAN_TIMEOUT_MS / 1_000}s; checked Jarvis service UUID and name prefixes ${
-                        BleConstants.NAME_PREFIXES.joinToString("/")
-                    }",
-                )
-            }
-        }.also { handler.postDelayed(it, SCAN_TIMEOUT_MS) }
-    }
-
-    @SuppressLint("MissingPermission")
-    fun stopScan() {
-        cancelScanTimers()
-        stopActiveScan()
-        if (_state.value is State.Scanning) _state.value = State.Idle
-    }
-
-    @SuppressLint("MissingPermission")
-    fun connect(device: BluetoothDevice) {
-        val bluetoothAdapter = adapter
-        if (bluetoothAdapter == null) {
-            _state.value = State.Failed("BLE not available on this device")
-            return
-        }
-        if (!bluetoothAdapter.isEnabled) {
-            _state.value = State.Failed("Bluetooth is disabled")
-            return
-        }
-        stopScan()
-        cancelConnectTimer()
-        _state.value = State.Connecting
-        gatt?.close()
-        gatt = try {
-            device.connectGatt(
-                context,
-                /* autoConnect = */ false,
-                gattCallback,
-                BluetoothDevice.TRANSPORT_LE,
-            )
-        } catch (error: SecurityException) {
-            _state.value = State.Failed("missing Bluetooth connect permission")
-            null
-        }
-        if (gatt == null) {
-            _state.value = State.Failed("GATT connection did not start")
-            return
-        }
-        connectTimeout = Runnable {
-            val timedOutGatt = gatt ?: return@Runnable
-            failAndClose(timedOutGatt, "GATT connect/service discovery timed out after ${CONNECT_TIMEOUT_MS / 1_000}s")
-        }.also { handler.postDelayed(it, CONNECT_TIMEOUT_MS) }
-    }
-
-    @SuppressLint("MissingPermission")
-    fun disconnect() {
-        cancelScanTimers()
-        cancelConnectTimer()
-        gatt?.disconnect()
-        gatt?.close()
-        gatt = null
-        _state.value = State.Idle
-    }
-
-    // ---- callbacks ------------------------------------------------------
-
-    private val scanCallback = object : ScanCallback() {
-        @SuppressLint("MissingPermission")
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val device = result.device ?: return
-            val advertisedServices = result.scanRecord?.serviceUuids.orEmpty()
-            val serviceMatches = advertisedServices.any { it.uuid == BleConstants.SERVICE_UUID }
-            val name = result.scanRecord?.deviceName ?: device.name
-            val nameMatches = name?.let { deviceName ->
-                BleConstants.NAME_PREFIXES.any { deviceName.startsWith(it, ignoreCase = true) }
-            } == true
-            if (!serviceMatches && !nameMatches) return
-            _state.value = State.Found(
-                device = device,
-                name = name ?: "BLE device",
-                address = device.address ?: "",
-            )
-            stopScan()
-        }
-
-        override fun onScanFailed(errorCode: Int) {
-            cancelScanTimers()
-            stopActiveScan()
-            _state.value = State.Failed("scan failed: ${scanErrorName(errorCode)}")
-        }
-    }
-
-    private val gattCallback = object : BluetoothGattCallback() {
-        @SuppressLint("MissingPermission")
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (g != gatt) {
-                g.close()
-                return
-            }
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                failAndClose(g, "GATT state change failed: ${gattStatusName(status)}")
-                return
-            }
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    _state.value = State.Connected(
-                        device = g.device,
-                        name = g.device.name ?: "BLE device",
-                        address = g.device.address ?: "",
-                    )
-                    if (!g.discoverServices()) {
-                        failAndClose(g, "GATT service discovery did not start")
+        if (step != Step.IDLE) return
+        protect {
+            val adapter = manager?.adapter
+            if (adapter == null || !adapter.isEnabled) return@protect stop("Turn on Bluetooth to connect.")
+            val scanner = adapter.bluetoothLeScanner ?: return@protect stop("Bluetooth scanning is unavailable.")
+            status.value = State("Looking for Nano…", true, session = status.value.session + 1)
+            step = Step.SCAN
+            val uuid = ParcelUuid(BleConstants.SERVICE_UUID)
+            val callback = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult) {
+                    if (!result.isConnectable || uuid !in result.scanRecord?.serviceUuids.orEmpty()) return
+                    main.post {
+                        if (scan === this && step == Step.SCAN) protect { connect(result.device) }
                     }
                 }
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    cancelConnectTimer()
-                    closeGatt(g)
-                    _state.value = State.Failed("GATT disconnected")
+
+                override fun onScanFailed(errorCode: Int) {
+                    main.post { if (scan === this) stop("Bluetooth scan failed ($errorCode). Try again.") }
+                }
+            }
+            scan = callback
+            val filter = ScanFilter.Builder().setServiceUuid(uuid).build()
+            val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+            scanner.startScan(listOf(filter), settings, callback)
+            main.postDelayed(deadline, 12_000)
+        }
+    }
+
+    fun disconnect() {
+        if (Looper.myLooper() == main.looper) stop() else main.post { stop() }
+    }
+
+    private fun stopScan() {
+        val callback = scan ?: return
+        scan = null
+        runCatching { manager?.adapter?.bluetoothLeScanner?.stopScan(callback) }
+    }
+
+    private fun stop(reason: String = "Bluetooth disconnected") {
+        main.removeCallbacks(deadline)
+        main.removeCallbacks(retry)
+        stopScan()
+        val old = gatt
+        gatt = null
+        events = null
+        control = null
+        handshake = BleHandshake()
+        limit = BleWire.limit(23)
+        step = Step.IDLE
+        inbox.reset()
+        status.value = State(label = reason, session = status.value.session)
+        val interrupted = pending
+        pending = null
+        interrupted?.completeExceptionally(NanoException(reason))
+        runCatching { old?.disconnect() }
+        runCatching { old?.close() }
+    }
+
+    private fun connect(device: BluetoothDevice) {
+        stopScan()
+        main.removeCallbacks(deadline)
+        update(Step.CONNECT, "Connecting to Nano…")
+        main.postDelayed(deadline, 60_000)
+        gatt = device.connectGatt(app, false, callbacks, BluetoothDevice.TRANSPORT_LE)
+        if (gatt == null) stop("Bluetooth connection could not start.")
+    }
+
+    private fun discover(g: BluetoothGatt) {
+        update(Step.DISCOVER, "Enter Nano’s passkey in the Android pairing dialog.")
+        if (!g.discoverServices()) stop("Could not discover Nano services.")
+    }
+
+    private fun enable(g: BluetoothGatt) {
+        val service = g.getService(BleConstants.SERVICE_UUID)
+        val rx = service?.getCharacteristic(BleConstants.CHAR_STATE)
+        val tx = service?.getCharacteristic(BleConstants.CHAR_CONTROL)
+        if (rx == null || tx == null ||
+            rx.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY == 0 ||
+            tx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0 ||
+            !g.setCharacteristicNotification(rx, true)
+        ) return stop("This device does not support the Nano Bluetooth service.")
+        events = rx
+        control = tx
+        update(Step.SUBSCRIBE, "Enter Nano’s passkey in the Android pairing dialog.")
+        subscribe()
+    }
+
+    private fun subscribe() {
+        val g = gatt ?: return
+        val descriptor = events?.getDescriptor(BleConstants.CCCD_UUID)
+            ?: return stop("Nano notifications unavailable.")
+        val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        val started = if (Build.VERSION.SDK_INT >= 33) {
+            g.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+        } else {
+            descriptor.value = value
+            g.writeDescriptor(descriptor)
+        }
+        if (!started) stop("Could not subscribe to Nano notifications.")
+    }
+
+    private fun writeControl(bytes: ByteArray): Boolean {
+        val g = gatt ?: return false
+        val c = control ?: return false
+        val type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        return if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(c, bytes, type) == BluetoothStatusCodes.SUCCESS
+        } else {
+            c.writeType = type
+            c.value = bytes
+            g.writeCharacteristic(c)
+        }
+    }
+
+    private fun checkHandshake() {
+        if (step != Step.AUTH || handshake.pingPending) return
+        main.removeCallbacks(retry)
+        if (!handshake.ready) {
+            // The peripheral can finish authentication before Android enables callbacks.
+            main.postDelayed(retry, 1_500)
+            return
+        }
+        main.removeCallbacks(deadline)
+        inbox.reset(status.value.session)
+        update(Step.READY, "Bluetooth connected")
+    }
+
+    private fun ping() {
+        handshake.pingPending = true
+        if (!writeControl(byteArrayOf('?'.code.toByte()))) stop("Could not verify Nano pairing.")
+    }
+
+    private fun event(g: BluetoothGatt, action: () -> Unit) {
+        main.post { if (gatt === g) protect(action) }
+    }
+
+    private fun notification(g: BluetoothGatt, c: BluetoothGattCharacteristic, bytes: ByteArray) {
+        if (c.uuid != BleConstants.CHAR_STATE) return
+        val data = bytes.copyOf()
+        event(g) {
+            if (c !== events) return@event
+            if (BleWire.isHello(data)) {
+                handshake.hello = true
+                checkHandshake()
+            } else if (step == Step.READY && !inbox.offer(status.value.session, data)) {
+                // A gap in an audio stream invalidates the in-progress turn.
+                stop("Nano data stream interrupted. Reconnect Bluetooth.")
+            }
+        }
+    }
+
+    private fun requiresPairing(code: Int) =
+        code == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
+            code == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION
+
+    private val callbacks = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = event(g) {
+            if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                stop("Bluetooth disconnected. Reconnect to Nano.")
+            } else if (step == Step.CONNECT && newState == BluetoothProfile.STATE_CONNECTED) {
+                update(Step.MTU, "Enter Nano’s passkey in the Android pairing dialog.")
+                if (!g.requestMtu(247)) discover(g)
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = event(g) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                limit = BleWire.limit(mtu)
+                this@BleClient.status.value = state.value.copy(payloadLimit = limit)
+            }
+            if (step == Step.MTU) discover(g)
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = event(g) {
+            if (step != Step.DISCOVER) return@event
+            if (status == BluetoothGatt.GATT_SUCCESS) enable(g) else stop("Nano service discovery failed.")
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = event(g) {
+            if (step != Step.SUBSCRIBE || d.uuid != BleConstants.CCCD_UUID || d.characteristic !== events) return@event
+            when {
+                requiresPairing(status) -> main.postDelayed(retry, 1_500)
+                status != BluetoothGatt.GATT_SUCCESS -> stop("Nano notifications could not be enabled.")
+                else -> {
+                    handshake.subscribed = true
+                    update(Step.AUTH, "Waiting for Nano to confirm pairing…")
+                    checkHandshake()
                 }
             }
         }
 
-        @SuppressLint("MissingPermission")
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (g != gatt) {
-                g.close()
-                return
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = event(g) {
+            if (c !== control) return@event
+            if (step == Step.AUTH && handshake.pingPending) {
+                handshake.pingPending = false
+                if (status != BluetoothGatt.GATT_SUCCESS && !requiresPairing(status)) {
+                    stop("Nano could not verify this Bluetooth connection.")
+                } else checkHandshake()
+                return@event
             }
-            cancelConnectTimer()
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                failAndClose(g, "GATT service discovery failed: ${gattStatusName(status)}")
-                return
-            }
-            // Phase 2 readiness — report whether firmware exposes the Jarvis service.
-            // Characteristic notify/write plumbing lands with the firmware GATT service.
-            val present = g.getService(BleConstants.SERVICE_UUID) != null
-            _state.value = State.Connected(
-                device = g.device,
-                name = g.device.name ?: "BLE device",
-                address = g.device.address ?: "",
-                jarvisServicePresent = present,
-            )
+            if (requiresPairing(status)) return@event stop("Bluetooth pairing expired. Reconnect to Nano.")
+            val completion = pending ?: return@event
+            pending = null
+            if (status == BluetoothGatt.GATT_SUCCESS) completion.complete(Unit)
+            else completion.completeExceptionally(NanoException("Nano rejected the Bluetooth request."))
         }
-    }
 
-    @SuppressLint("MissingPermission")
-    private fun startActiveScan(mode: ScanMode, reportFailure: Boolean = true): Boolean {
-        val scanner = adapter?.bluetoothLeScanner ?: return false
-        val filters = when (mode) {
-            ScanMode.ServiceUuid -> listOf(
-                ScanFilter.Builder()
-                    .setServiceUuid(ParcelUuid(BleConstants.SERVICE_UUID))
-                    .build(),
-            )
-            ScanMode.NamePrefix -> emptyList()
-            ScanMode.None -> return false
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) =
+            notification(g, c, value)
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            c.value?.let { notification(g, c, it) }
         }
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        return try {
-            scanner.startScan(filters, settings, scanCallback)
-            activeScanMode = mode
-            true
-        } catch (error: SecurityException) {
-            if (reportFailure) _state.value = State.Failed("missing Bluetooth scan permission")
-            false
-        } catch (error: IllegalArgumentException) {
-            if (reportFailure) {
-                _state.value = State.Failed("scan could not start: ${error.message ?: "invalid scan request"}")
+
+        override fun onServiceChanged(g: BluetoothGatt) = event(g) { stop("Nano services changed. Reconnect Bluetooth.") }
+    }
+
+    suspend fun sendMessage(text: String) = send { BleWire.message(text, it) }
+
+    suspend fun sendExpression(id: String, caption: String = "") = send { BleWire.expression(id, caption, it) }
+
+    suspend fun write(bytes: ByteArray) {
+        if (bytes.isEmpty() || bytes.size > BleWire.MAX_BYTES) throw NanoException("Invalid Bluetooth packet size.")
+        val snapshot = bytes.copyOf()
+        send { snapshot }
+    }
+
+    private suspend fun send(encode: (Int) -> ByteArray) {
+        val link = state.value
+        if (!link.ready) throw NanoException("Connect Bluetooth to Nano first.")
+        writes.withLock {
+            withContext(Dispatchers.Main.immediate) {
+                if (step != Step.READY || state.value.session != link.session) {
+                    throw NanoException("Bluetooth connection changed. Try again.")
+                }
+                val bytes = encode(limit)
+                if (bytes.size > limit) throw NanoException("Packet exceeds this Bluetooth connection’s limit.")
+                val done = CompletableDeferred<Unit>()
+                pending = done
+                protect {
+                    if (!writeControl(bytes)) stop("Could not send to Nano over Bluetooth.")
+                }
+                // No write IDs in Android callbacks. A cancelled sender still owns the
+                // slot until the acknowledgement arrives or this link is torn down.
+                withContext(NonCancellable) {
+                    if (withTimeoutOrNull(6_000) { done.await() } == null) {
+                        if (pending === done) stop("Bluetooth write timed out. Reconnect to Nano.")
+                        throw NanoException("Nano did not confirm the Bluetooth request.")
+                    }
+                }
             }
-            false
-        } catch (error: IllegalStateException) {
-            if (reportFailure) {
-                _state.value = State.Failed("scan could not start: ${error.message ?: "Bluetooth scanner unavailable"}")
-            }
-            false
         }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun stopActiveScan() {
-        if (activeScanMode == ScanMode.None) return
-        runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
-        activeScanMode = ScanMode.None
-    }
-
-    private fun cancelScanTimers() {
-        scanTimeout?.let(handler::removeCallbacks)
-        scanFallback?.let(handler::removeCallbacks)
-        scanTimeout = null
-        scanFallback = null
-    }
-
-    private fun cancelConnectTimer() {
-        connectTimeout?.let(handler::removeCallbacks)
-        connectTimeout = null
-    }
-
-    private fun failAndClose(g: BluetoothGatt, reason: String) {
-        cancelConnectTimer()
-        closeGatt(g)
-        _state.value = State.Failed(reason)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun closeGatt(g: BluetoothGatt) {
-        if (g == gatt) gatt = null
-        runCatching { g.close() }
-    }
-
-    private fun scanErrorName(errorCode: Int): String = when (errorCode) {
-        SCAN_FAILED_ALREADY_STARTED -> "already started ($errorCode)"
-        SCAN_FAILED_APPLICATION_REGISTRATION_FAILED -> "app registration failed ($errorCode)"
-        SCAN_FAILED_FEATURE_UNSUPPORTED -> "feature unsupported ($errorCode)"
-        SCAN_FAILED_INTERNAL_ERROR -> "internal error ($errorCode)"
-        else -> "error $errorCode"
-    }
-
-    private fun gattStatusName(status: Int): String = when (status) {
-        BluetoothGatt.GATT_SUCCESS -> "success ($status)"
-        BluetoothGatt.GATT_READ_NOT_PERMITTED -> "read not permitted ($status)"
-        BluetoothGatt.GATT_WRITE_NOT_PERMITTED -> "write not permitted ($status)"
-        BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION -> "insufficient authentication ($status)"
-        BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED -> "request not supported ($status)"
-        BluetoothGatt.GATT_INVALID_OFFSET -> "invalid offset ($status)"
-        BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH -> "invalid attribute length ($status)"
-        BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION -> "insufficient encryption ($status)"
-        BluetoothGatt.GATT_CONNECTION_CONGESTED -> "connection congested ($status)"
-        BluetoothGatt.GATT_FAILURE -> "failure ($status)"
-        8 -> "connection timeout ($status)"
-        19 -> "remote disconnect ($status)"
-        22 -> "local disconnect ($status)"
-        62 -> "connection failed to establish ($status)"
-        133 -> "generic GATT error ($status)"
-        else -> "status $status"
-    }
-
-    private companion object {
-        const val SCAN_TIMEOUT_MS = 10_000L
-        const val SERVICE_FILTER_WINDOW_MS = 3_000L
-        const val CONNECT_TIMEOUT_MS = 15_000L
     }
 }

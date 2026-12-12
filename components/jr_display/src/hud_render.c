@@ -1741,10 +1741,11 @@ void hud_overlay_ripple(uint16_t *dst, int y0, int nrows, bool swap_bytes,
     if (ys > ye) {
         return;
     }
-    overlay_palette(swap_bytes);
-    const uint16_t px = (kind == HUD_RIPPLE_ACCEPT)
-                            ? shade(s_ov_cyan, level)
-                            : shade(s_ov_tick, level / 2);
+    /* A glint on the upper left lip. Blend into the glass so a fading
+     * tap never punches a dark hole through text or a bright control. */
+    const bool accept = kind == HUD_RIPPLE_ACCEPT;
+    const int alpha = accept ? level : level / 2;
+    const uint16_t ink = accept ? 0x267fu : 0x9515u;
 
     const int ro2 = r_out * r_out;
     const int ri2 = r_in * r_in;
@@ -1773,10 +1774,15 @@ void hud_overlay_ripple(uint16_t *dst, int y0, int nrows, bool swap_bytes,
         for (int side = 0; side < 2; ++side) {
             int a = side ? cx + xi : cx - xo;
             int b = side ? cx + xo : cx - xi;
+            if (side && xi == 0) ++a;  /* shared centre pixel */
             if (a < glo) a = glo;
             if (b > ghi) b = ghi;
             for (int x = a; x <= b; ++x) {
-                row[x] = px;
+                const int dx = x - cx;
+                const bool glint = accept && -dx - dy > rad;
+                const bool outer = dx * dx + dy2 >= rad * rad;
+                row[x] = rim_mix(row[x], glint ? 0xcfffu : ink,
+                                 outer ? alpha : alpha * 3 / 5, swap_bytes);
             }
         }
     }
@@ -2253,6 +2259,8 @@ typedef struct {
     bool    shadow;              /* soft (+2,+3) shadow at ~40 %         */
     int32_t lume_u0, lume_u1, lume_w;  /* Q4 inset, lume_w 0 = none     */
     bool    core;                /* FUTURE: white core stripe            */
+    bool    gilt;                /* Dress: polished edge against blue    */
+    int16_t shoulder_u, shoulder_w; /* Q4 widest point on a faceted blade */
 } hand_spec_t;
 
 static const wrgb_t W_CREAM  = { 232, 226, 200 };
@@ -2260,6 +2268,7 @@ static const wrgb_t W_DARK   = {  12,  12,  14 };
 static const wrgb_t W_WHITE  = { 255, 255, 255 };
 static const wrgb_t W_CYAN   = {   0, 229, 255 };
 static const wrgb_t W_GOLD   = { 255, 180,  40 };
+static const wrgb_t W_DRESS_GOLD = { 214, 178, 62 };
 static const wrgb_t W_IVORY  = { 245, 242, 232 };
 
 /* ---- the light -------------------------------------------------------
@@ -2348,12 +2357,44 @@ int hud_light_ease(int cur_q8, int target_mg, int dt_ms)
     return cur_q8 + (diff * a) / 256;
 }
 
+enum { WATCH_SHADOW_PAD = 8, WATCH_EDGE_PAD = 14 }; /* Q4 */
+
+/* A single convex outline per flank keeps the ridge continuous across the
+ * widest point. The Dress blade flares near the bearing, Celestial near its
+ * midpoint. The shadow and outer edge use the exact same profile. */
+static void blade_poly(wpoly_t *p, const hand_spec_t *h, int32_t cx, int32_t cy,
+                       uint32_t angle, int side, int pad)
+{
+    const int u0 = h->u0 - (pad == WATCH_EDGE_PAD ? 12 : 0);
+    const int u1 = h->u1 + (pad == WATCH_EDGE_PAD ? pad : 0);
+    if (!h->shoulder_w) {
+        hand_poly(p, cx, cy, angle, u0, u1, h->w0 + pad, h->w1 + pad, side);
+        return;
+    }
+    const int c = cos_q16(angle), sn = sin_q16(angle);
+    const int left = side > 0 ? 0 : -1, right = side < 0 ? 0 : 1;
+    p->n = 6;
+    w_rot(cx, cy, c, sn, u0, (h->w0 + pad) * left, &p->x[0], &p->y[0]);
+    w_rot(cx, cy, c, sn, h->shoulder_u, (h->shoulder_w + pad) * left, &p->x[1], &p->y[1]);
+    w_rot(cx, cy, c, sn, u1, (h->w1 + pad) * left, &p->x[2], &p->y[2]);
+    w_rot(cx, cy, c, sn, u1, (h->w1 + pad) * right, &p->x[3], &p->y[3]);
+    w_rot(cx, cy, c, sn, h->shoulder_u, (h->shoulder_w + pad) * right, &p->x[4], &p->y[4]);
+    w_rot(cx, cy, c, sn, u0, (h->w0 + pad) * right, &p->x[5], &p->y[5]);
+}
+
 static void draw_hand(const strip_t *s, int32_t cx, int32_t cy, uint32_t a16,
                       const hand_spec_t *h, int strength, bool swap,
                       const hud_light_t *lt)
 {
     wpoly_t p;
     const int32_t c = cos_q16(a16), sn = sin_q16(a16);
+    /* Cull before preparing the flank colours and up to five polygons.
+     * Allow for the displaced shadow, outline, glow and AA edge. */
+    const int ya = cy + ((sn * h->u0) >> 15), yb = cy + ((sn * h->u1) >> 15);
+    const int widest = h->w0 > h->shoulder_w ? h->w0 : h->shoulder_w;
+    const int margin = widest + (h->shadow ? LIGHT_MAX_LEN_Q4 + 32 : 80);
+    if ((ya > yb ? ya : yb) + margin < s->y0 * 16 ||
+        (ya < yb ? ya : yb) - margin >= s->y1 * 16) return;
     if (lt == NULL) {
         lt = &s_light_rest;
     }
@@ -2366,22 +2407,25 @@ static void draw_hand(const strip_t *s, int32_t cx, int32_t cy, uint32_t a16,
     const int A = strength >= 255 ? 256 : strength + 1;
 
     if (h->shadow) {
-        hand_poly(&p, cx + lt->shadow_dx, cy + lt->shadow_dy, a16, h->u0, h->u1, h->w0 + 8, h->w1 + 8, 0);
-        aa_fill(s, &p, W_DARK, (WATCH_SHADOW_A * A) >> 8, swap, poly_sub(h->w0 + 8, h->w1 + 8));
+        const int pad = WATCH_SHADOW_PAD;
+        blade_poly(&p, h, cx + lt->shadow_dx, cy + lt->shadow_dy, a16, 0, pad);
+        aa_fill(s, &p, W_DARK, (WATCH_SHADOW_A * A) >> 8, swap, poly_sub(h->w0 + pad, h->w1 + pad));
     }
     if (h->core) {
         /* a cyan glow beneath the slim hand */
         hand_poly(&p, cx, cy, a16, h->u0 - 16, h->u1 + 16, h->w0 + 40, h->w1 + 40, 0);
         aa_fill(s, &p, h->body, (56 * A) >> 8, swap, poly_sub(h->w0 + 40, h->w1 + 40));
     }
-    if (h->outline) {
-        hand_poly(&p, cx, cy, a16, h->u0 - 12, h->u1 + 14, h->w0 + 14, h->w1 + 14, 0);
-        aa_fill(s, &p, W_DARK, (220 * A) >> 8, swap, poly_sub(h->w0 + 14, h->w1 + 14));
+    if (h->outline || h->gilt) {
+        const int pad = WATCH_EDGE_PAD;
+        blade_poly(&p, h, cx, cy, a16, 0, pad);
+        const wrgb_t edge = h->gilt ? (wrgb_t){ 252, 214, 134 } : W_DARK;
+        aa_fill(s, &p, edge, (220 * A) >> 8, swap, poly_sub(h->w0 + pad, h->w1 + pad));
     }
     const int sub = poly_sub(h->w0, h->w1);
-    hand_poly(&p, cx, cy, a16, h->u0, h->u1, h->w0, h->w1, light_side);
+    blade_poly(&p, h, cx, cy, a16, light_side, 0);
     aa_fill(s, &p, light, A, swap, sub);
-    hand_poly(&p, cx, cy, a16, h->u0, h->u1, h->w0, h->w1, -light_side);
+    blade_poly(&p, h, cx, cy, a16, -light_side, 0);
     aa_fill(s, &p, dark, A, swap, sub);
     if (h->lume_w > 0) {
         hand_poly(&p, cx, cy, a16, h->lume_u0, h->lume_u1, h->lume_w, h->lume_w / 2, 0);
@@ -2403,15 +2447,20 @@ static inline void w_polar(int32_t r16, uint32_t a16, int32_t *x, int32_t *y)
 static void w_hub(const strip_t *s, int32_t rad16, wrgb_t body, int A, bool swap,
                   const hud_light_t *lt)
 {
+    if (WATCH_CY16 + rad16 + 32 < s->y0 * 16 || WATCH_CY16 - rad16 - 32 >= s->y1 * 16) return;
     if (lt == NULL) {
         lt = &s_light_rest;
     }
-    aa_disc(s, WATCH_CX16, WATCH_CY16, rad16 + 16, W_DARK, (200 * A) >> 8, swap);
-    aa_disc(s, WATCH_CX16, WATCH_CY16, rad16, body, A, swap);
-    /* rest: (-rad/3, -rad/3), exactly; the glint slides toward the light */
-    aa_disc(s, WATCH_CX16 + (rad16 * lt->glint_x) / 48,
-            WATCH_CY16 + (rad16 * lt->glint_y) / 48, rad16 / 3 + 8,
-            W_WHITE, (150 * A) >> 8, swap);
+    /* Turned bearing, recessed seat and polished pin. The highlight travels
+     * with the same light as the bevels, with no shift in the pin itself. */
+    const int dx = lt->glint_x, dy = lt->glint_y;
+    aa_disc(s, WATCH_CX16, WATCH_CY16, rad16 + 16, W_DARK, (220 * A) >> 8, swap);
+    aa_disc(s, WATCH_CX16, WATCH_CY16, rad16, w_scale(body, 3, 5), A, swap);
+    aa_disc(s, WATCH_CX16 + dx, WATCH_CY16 + dy, rad16 - 24, body, A, swap);
+    aa_disc(s, WATCH_CX16, WATCH_CY16, rad16 * 2 / 3, W_DARK, (238 * A) >> 8, swap);
+    aa_disc(s, WATCH_CX16, WATCH_CY16, rad16 * 5 / 12, body, A, swap);
+    aa_disc(s, WATCH_CX16 + dx * rad16 / 116, WATCH_CY16 + dy * rad16 / 116,
+            rad16 / 6, W_WHITE, (224 * A) >> 8, swap);
 }
 
 /* Can a radial tick from r0 to r1 (Q4, at angle a) reach this strip? Its y
@@ -2431,6 +2480,29 @@ static inline bool tick_in_strip(const strip_t *s, uint32_t a, int32_t r0, int32
     const int y_lo = (int)((ya - 32) >> 4), y_hi = (int)((yb + 32 + 15) >> 4);
     return y_hi >= s->y0 && y_lo < s->y1;
 }
+
+/* The chapter numerals and sub-dial values use the shell's real type. Only
+ * the few strips that cross a label need to look up glyphs. */
+static void dial_label(const strip_t *s, int x, int y, glass_font_id_t font,
+                       const char *text, uint16_t colour, int alpha, bool swap)
+{
+    if (y + 18 < s->y0 || y - 18 >= s->y1 || alpha < 1) return;
+    const glass_metrics_t m = glass_font_metrics(font);
+    const int top = y - m.cap_h / 2;
+    const int from = top + m.ink_top > s->y0 ? top + m.ink_top : s->y0;
+    const int to = top + m.ink_bottom < s->y1 ? top + m.ink_bottom : s->y1 - 1;
+    if (from > to) return;
+    const size_t len = strlen(text);
+    const int left = x - glass_text_width(font, text, len, 0) / 2;
+    for (int row = from; row <= to; ++row) {
+        glass_text_row(s->base + (size_t)(row - s->y0) * HUD_W, row, 0, HUD_W - 1,
+                       font, text, len, left, top, 0, colour, alpha > 255 ? 255 : alpha, swap);
+    }
+}
+
+static const char k_hour_marks[12][3] = {
+    "12", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"
+};
 
 /* The black stand-in dial for a style whose baked art is not on the
  * partition: the markers only, in the style's own vocabulary, so the watch
@@ -2459,15 +2531,13 @@ static void fallback_dial(const strip_t *s, int style, int A, bool swap)
             break;
         case 2: /* DRESS: gold batons */
             hand_poly(&p, WATCH_CX16, WATCH_CY16, a, 150 * 16, 176 * 16, 32, 32, 0);
-            aa_fill(s, &p, (wrgb_t){ 212, 175, 55 }, A, swap, AA_SUB);
+            aa_fill(s, &p, W_DRESS_GOLD, A, swap, AA_SUB);
             break;
         case 3: /* PILOT: white dots; the sub-dial rings below */
             w_polar(176 * 16, a, &x, &y);
             aa_disc(s, x, y, i % 3 == 0 ? 4 * 16 : 2 * 16 + 8, W_WHITE, A, swap);
             break;
-        case 4: /* MINIMAL has no baked clip: the dial is drawn here every
-                 * frame — warm white to r 214, a hairline minute track, twelve
-                 * small black dots */
+        case 4: /* MINIMAL: porcelain, four ink numerals and eight indices */
             if (i == 0) {
                 aa_disc(s, WATCH_CX16, WATCH_CY16, WATCH_R_MAX * 16, W_IVORY, A, swap);
                 for (int t = 0; t < 60; ++t) {
@@ -2480,8 +2550,14 @@ static void fallback_dial(const strip_t *s, int style, int A, bool swap)
                     aa_fill(s, &p, W_DARK, ((t % 5 == 0 ? 200 : 90) * A) >> 8, swap, AA_SUB);
                 }
             }
-            w_polar(176 * 16, a, &x, &y);
-            aa_disc(s, x, y, 2 * 16 + 8, W_DARK, A, swap);
+            if (i % 3 == 0) {
+                w_polar(175 * 16, a, &x, &y);
+                dial_label(s, x >> 4, y >> 4, GLASS_FONT_VALUE, k_hour_marks[i],
+                           i == 0 ? 0x19D1u : 0x1927u, A, swap);
+            } else {
+                hand_poly(&p, WATCH_CX16, WATCH_CY16, a, 169 * 16, 183 * 16, 24, 24, 0);
+                aa_fill(s, &p, (wrgb_t){ 30, 43, 63 }, A, swap, AA_SUB);
+            }
             break;
         case 6: /* SKELETON: rose-gold batons */
             hand_poly(&p, WATCH_CX16, WATCH_CY16, a, 150 * 16, 178 * 16, 40, 40, 0);
@@ -2554,12 +2630,13 @@ static bool watch_hand_spec(int style, int hand, hand_spec_t *h)
         else if (hand == 1) { h->u0 = -14 * 16; h->u1 = 170 * 16; h->w0 = 5 * 16; h->w1 = 24; h->lume_u0 = 24 * 16; h->lume_u1 = 150 * 16; h->lume_w = 2 * 16 + 8; }
         else { h->u0 = -34 * 16; h->u1 = 186 * 16; h->w0 = 22; h->w1 = 12; h->outline = false; h->shadow = false; }
         return true;
-    case 2: /* DRESS: dauphine gold, no seconds */
-        h->body = (wrgb_t){ 214, 178, 62 }; h->bevel = 110; h->outline = false; h->shadow = true;
-        /* tips are half a pixel, never a point: see cov_span */
-        if (hand == 0) { h->u0 = -10 * 16; h->u1 = 104 * 16; h->w0 = 6 * 16; h->w1 = 8; }
-        else if (hand == 1) { h->u0 = -10 * 16; h->u1 = 166 * 16; h->w0 = 5 * 16; h->w1 = 8; }
-        else return false;
+    case 2: /* DRESS: blued dauphine blades against brushed champagne */
+        if (hand == 2) return false;
+        h->body = (wrgb_t){ 39, 77, 130 }; h->bevel = 76; h->shadow = true; h->gilt = true;
+        h->u0 = -9 * 16; h->u1 = (hand == 0 ? 112 : 166) * 16;
+        h->w0 = 24; h->w1 = 8;
+        h->shoulder_u = (hand == 0 ? 24 : 31) * 16;
+        h->shoulder_w = (hand == 0 ? 9 : 6) * 16;
         return true;
     case 3: /* PILOT: white sword hands with lume, hairline seconds */
         h->body = (wrgb_t){ 236, 236, 236 }; h->bevel = 40; h->outline = true; h->shadow = true;
@@ -2567,10 +2644,10 @@ static bool watch_hand_spec(int style, int hand, hand_spec_t *h)
         else if (hand == 1) { h->u0 = -16 * 16; h->u1 = 174 * 16; h->w0 = 6 * 16; h->w1 = 2 * 16; h->lume_u0 = 26 * 16; h->lume_u1 = 156 * 16; h->lume_w = 3 * 16; }
         else { h->u0 = -30 * 16; h->u1 = 184 * 16; h->w0 = 20; h->w1 = 10; h->outline = false; h->shadow = false; }
         return true;
-    case 4: /* MINIMAL: thin blued steel, no seconds */
-        h->body = (wrgb_t){ 70, 105, 175 }; h->bevel = 70; h->outline = false; h->shadow = true;
-        if (hand == 0) { h->u0 = -8 * 16; h->u1 = 98 * 16; h->w0 = 2 * 16 + 8; h->w1 = 24; }
-        else if (hand == 1) { h->u0 = -8 * 16; h->u1 = 162 * 16; h->w0 = 2 * 16; h->w1 = 16; }
+    case 4: /* MINIMAL: cobalt hour, ink minute, no seconds */
+        h->bevel = 46; h->shadow = true;
+        if (hand == 0) { h->body = (wrgb_t){ 30, 79, 160 }; h->u0 = -12 * 16; h->u1 = 108 * 16; h->w0 = 5 * 16; h->w1 = 52; }
+        else if (hand == 1) { h->body = (wrgb_t){ 36, 48, 68 }; h->u0 = -12 * 16; h->u1 = 157 * 16; h->w0 = 44; h->w1 = 23; }
         else return false;
         return true;
     case 5: /* FUTURE: slim cyan with a white core, hairline gold seconds */
@@ -2589,8 +2666,8 @@ static bool watch_hand_spec(int style, int hand, hand_spec_t *h)
         return true;
     case 7: /* CELESTIAL: slim polished gold leaves, a fine gold seconds */
         h->body = (wrgb_t){ 238, 196, 96 }; h->bevel = 110; h->outline = true; h->shadow = true;
-        if (hand == 0) { h->u0 = -12 * 16; h->u1 = 104 * 16; h->w0 = 5 * 16; h->w1 = 8; }
-        else if (hand == 1) { h->u0 = -12 * 16; h->u1 = 168 * 16; h->w0 = 4 * 16; h->w1 = 8; }
+        if (hand == 0) { h->u0 = -10 * 16; h->u1 = 112 * 16; h->w0 = 2 * 16; h->w1 = 8; h->shoulder_u = 55 * 16; h->shoulder_w = 8 * 16; }
+        else if (hand == 1) { h->u0 = -10 * 16; h->u1 = 176 * 16; h->w0 = 2 * 16; h->w1 = 8; h->shoulder_u = 76 * 16; h->shoulder_w = 5 * 16; }
         else { h->body = (wrgb_t){ 255, 222, 130 }; h->u0 = -26 * 16; h->u1 = 190 * 16; h->w0 = 16; h->w1 = 8; h->outline = false; h->shadow = false; }
         return true;
     case 8: /* ORRERY: refined brushed rose-gold skeletonized hands over the
@@ -3073,12 +3150,67 @@ typedef struct {
 
 static watch_frame_t s_wf;
 
+static bool pilot_valid(int dial, const hud_watch_t *w)
+{
+    if (dial == 0) return w->wx_valid && w->temp_f >= -999 && w->temp_f <= 999;
+    if (dial == 2) return w->batt_pct >= 0 && w->batt_pct <= 100;
+    return !w->still;
+}
+
+/* PILOT's two instrument needles have a 270 degree throw. The open sector
+ * holds a real reading with its unit. Keep the scale saturated at the ends
+ * but report the actual temperature, including negative values. */
+static void pilot_scale(const strip_t *s, int dial, const hud_watch_t *w,
+                        int A, bool swap)
+{
+    const int cx = s_subdial[dial].cx, cy = s_subdial[dial].cy;
+    const int r = s_subdial[dial].r - 5;
+    if (s->y0 > (cy >> 4) + r + 2 || s->y1 <= (cy >> 4) - r - 2) return;
+    const bool seconds = dial == 1;
+    const bool valid = pilot_valid(dial, w);
+    const int count = seconds ? 30 : 21;
+    for (int t = 0; t < count; ++t) {
+        const uint32_t a = seconds ? WATCH_A12 + (uint32_t)t * 65536u / 30u :
+                                     24576u + (uint32_t)t * 49152u / 20u;
+        const int y = (cy + ((r * 16 * sin_q16(a)) >> 15)) >> 4;
+        if (y + 10 < s->y0 || y - 10 >= s->y1) continue;
+        wpoly_t p;
+        const bool main = t % 5 == 0;
+        const int hw = main ? 15 : 9;
+        hand_poly(&p, cx, cy, a, (r - (main ? 8 : 4)) * 16, r * 16, hw, hw, 0);
+        aa_fill(s, &p, W_IVORY, ((!valid ? 68 : main ? 230 : 134) * A) >> 8, swap, AA_SUB);
+    }
+    const int x = cx >> 4, y = cy >> 4;
+    if (seconds) {
+        dial_label(s, x, y + 24, GLASS_FONT_LABEL, "SEC", 0xBD96u, A, swap);
+        return;
+    }
+    if (y + 43 < s->y0 || y + 12 >= s->y1) return;
+    char text[8];
+    int n = 0;
+    const int value = dial == 0 ? w->temp_f : w->batt_pct;
+    if (!valid) {
+        text[n++] = '-'; text[n++] = '-';
+    } else {
+        if (value < 0) text[n++] = '-';
+        const int v = value < 0 ? -value : value;
+        if (v >= 100) text[n++] = '0' + v / 100;
+        if (v >= 10) text[n++] = '0' + v / 10 % 10;
+        text[n++] = '0' + v % 10;
+    }
+    if (dial == 0) text[n++] = '*';
+    text[n++] = dial == 0 ? 'F' : '%';
+    text[n] = 0;
+    dial_label(s, x, y + 30, GLASS_FONT_LABEL, text, valid ? 0xFF58u : 0x8C51u, A, swap);
+}
+
 /* A needle in a PILOT sub-dial: (cx, cy) Q4, value 0..1000 across a 270
  * degree throw from 7:30 to 4:30, or a full turn for `full`. */
 static void sub_needle(const strip_t *s, int32_t cx, int32_t cy, int rad,
                        int permille, bool full, bool shadow, int A, bool swap,
                        const hud_light_t *lt)
 {
+    if (s->y0 > (cy >> 4) + rad + 2 || s->y1 <= (cy >> 4) - rad - 2) return;
     uint32_t a;
     if (full) {
         a = WATCH_A12 + (uint32_t)(((int64_t)permille * 65536) / 1000);
@@ -3086,11 +3218,12 @@ static void sub_needle(const strip_t *s, int32_t cx, int32_t cy, int rad,
         a = (96u << 8) + (uint32_t)(((int64_t)permille * (192 << 8)) / 1000);
     }
     hand_spec_t h = {
-        .u0 = -(rad * 16) / 5, .u1 = (rad - 7) * 16, .w0 = 28, .w1 = 8,
-        .body = W_WHITE, .bevel = 20, .outline = false, .shadow = shadow,
+        .u0 = -(rad * 16) / 5, .u1 = (rad - 10) * 16, .w0 = 33, .w1 = 11,
+        .body = { 255, 134, 61 }, .bevel = 16, .shadow = shadow,
     };
     draw_hand(s, cx, cy, a, &h, (A * 255) >> 8, swap, lt);
-    aa_disc(s, cx, cy, 3 * 16, W_WHITE, A, swap);
+    aa_disc(s, cx, cy, 4 * 16, W_IVORY, A, swap);
+    aa_disc(s, cx, cy, 2 * 16, W_DARK, A, swap);
 }
 
 void hud_overlay_watch(uint16_t *dst, int y0, int nrows, bool swap_bytes,
@@ -3169,20 +3302,19 @@ void hud_overlay_watch(uint16_t *dst, int y0, int nrows, bool swap_bytes,
 
     if (style == 3) {
         /* PILOT complications: 6 = seconds, 9 = battery, 3 = temperature */
-        sub_needle(&s, s_subdial[1].cx, s_subdial[1].cy, s_subdial[1].r,
-                   f->sec_permille, true, w->shadow, A, swap_bytes, lt);
-        if (w->batt_pct >= 0) {
-            sub_needle(&s, s_subdial[2].cx, s_subdial[2].cy, s_subdial[2].r,
-                       (w->batt_pct > 100 ? 100 : w->batt_pct) * 10, false,
-                       w->shadow, A, swap_bytes, lt);
+        for (int i = 0; i < 3; ++i) pilot_scale(&s, i, w, A, swap_bytes);
+        if (pilot_valid(1, w)) {
+            sub_needle(&s, s_subdial[1].cx, s_subdial[1].cy, s_subdial[1].r,
+                       f->sec_permille, true, w->shadow, A, swap_bytes, lt);
         }
-        if (w->wx_valid) {
+        if (pilot_valid(2, w)) {
+            sub_needle(&s, s_subdial[2].cx, s_subdial[2].cy, s_subdial[2].r,
+                       w->batt_pct * 10, false, w->shadow, A, swap_bytes, lt);
+        }
+        if (pilot_valid(0, w)) {
             int t = w->temp_f < 40 ? 40 : w->temp_f > 100 ? 100 : w->temp_f;
             sub_needle(&s, s_subdial[0].cx, s_subdial[0].cy, s_subdial[0].r,
                        (t - 40) * 1000 / 60, false, w->shadow, A, swap_bytes, lt);
-        } else {
-            sub_needle(&s, s_subdial[0].cx, s_subdial[0].cy, s_subdial[0].r,
-                       0, false, w->shadow, (A * 90) >> 8, swap_bytes, lt);
         }
     }
 
@@ -3195,7 +3327,14 @@ void hud_overlay_watch(uint16_t *dst, int y0, int nrows, bool swap_bytes,
         w_polar(84 * 16, a_h, &x, &y);
         aa_disc(&s, x, y, 11 * 16, (wrgb_t){ 205, 210, 215 }, A, swap_bytes);
         aa_disc(&s, x, y, 9 * 16, W_CREAM, A, swap_bytes);
-        aa_disc(&s, x, y, 3 * 16, (wrgb_t){ 205, 210, 215 }, A, swap_bytes);
+        if (y + 160 >= s.y0 * 16 && y - 160 < s.y1 * 16) {
+            /* Three steel bridges separate the luminous hour sectors. */
+            wpoly_t p;
+            for (int i = 0; i < 3; ++i) {
+                hand_poly(&p, x, y, a_h + i * 21845u, 0, 9 * 16, 14, 12, 0);
+                aa_fill(&s, &p, W_DARK, (194 * A) >> 8, swap_bytes, AA_SUB);
+            }
+        }
     }
     if (f->has[1]) {
         draw_hand(&s, WATCH_CX16, WATCH_CY16, a_m, &f->h[1], strength, swap_bytes, lt);
@@ -3205,13 +3344,24 @@ void hud_overlay_watch(uint16_t *dst, int y0, int nrows, bool swap_bytes,
         int32_t x, y;
         if (style == 1) {
             w_polar(150 * 16, a_s, &x, &y);
-            aa_disc(&s, x, y, 7 * 16, (wrgb_t){ 205, 210, 215 }, A, swap_bytes);
+            aa_disc(&s, x, y, 7 * 16, (wrgb_t){ 255, 106, 45 }, A, swap_bytes);
             aa_disc(&s, x, y, 5 * 16, W_CREAM, A, swap_bytes);
             w_polar(-28 * 16, a_s, &x, &y);
             aa_disc(&s, x, y, 4 * 16, (wrgb_t){ 205, 210, 215 }, A, swap_bytes);
         } else if (style == 3) {
             w_polar(-24 * 16, a_s, &x, &y);
             aa_disc(&s, x, y, 4 * 16, W_WHITE, A, swap_bytes);
+        } else if (style == 7) {
+            /* A four-point star sweeps just inside the hour markers. */
+            w_polar(186 * 16, a_s, &x, &y);
+            if (y + 144 >= s.y0 * 16 && y - 144 < s.y1 * 16) {
+                wpoly_t p;
+                for (int i = 0; i < 4; ++i) {
+                    hand_poly(&p, x, y, i * 16384u, 0, 8 * 16, 26, 2, 0);
+                    aa_fill(&s, &p, W_GOLD, A, swap_bytes, AA_SUB);
+                }
+                aa_disc(&s, x, y, 2 * 16, W_IVORY, A, swap_bytes);
+            }
         }
     }
 
@@ -3219,9 +3369,9 @@ void hud_overlay_watch(uint16_t *dst, int y0, int nrows, bool swap_bytes,
     /* Hubs on a baked dial are >= 12 px: the concept art the dials come from
      * has a centre hole of about 10 px that must never show. */
     case 1: w_hub(&s, 12 * 16, (wrgb_t){ 205, 210, 215 }, A, swap_bytes, lt); break;
-    case 2: w_hub(&s, 12 * 16, (wrgb_t){ 214, 178, 62 }, A, swap_bytes, lt); break;
+    case 2: w_hub(&s, 12 * 16, W_DRESS_GOLD, A, swap_bytes, lt); break;
     case 3: w_hub(&s, 12 * 16, W_WHITE, A, swap_bytes, lt); break;
-    case 4: w_hub(&s, 4 * 16, (wrgb_t){ 70, 105, 175 }, A, swap_bytes, lt); break;
+    case 4: w_hub(&s, 8 * 16, (wrgb_t){ 202, 120, 58 }, A, swap_bytes, lt); break;
     case 6: w_hub(&s, 13 * 16, (wrgb_t){ 232, 160, 128 }, A, swap_bytes, lt); break;
     case 7: w_hub(&s, 12 * 16, (wrgb_t){ 238, 196, 96 }, A, swap_bytes, lt); break;
     case 8: w_hub(&s, 11 * 16, (wrgb_t){ 238, 174, 138 }, A, swap_bytes, lt); break;
@@ -3363,9 +3513,12 @@ void hud_overlay_jarvis_dial(uint16_t *dst, int y0, int nrows, bool swap_bytes,
     if (strength > 255) {
         strength = 255;
     }
-    if (y0 > 232 + 202 || y0 + nrows <= 232 - 202) {
+    /* Also admit the full 4 px bead on the day arc at noon and midnight.
+     * This dial can be drawn before any other HUD overlay. */
+    if (y0 > 232 + JD_SUN_R + 5 || y0 + nrows <= 232 - JD_SUN_R - 5) {
         return;
     }
+    luts_build();
     const strip_t s = { dst, y0, y0 + nrows };
     const int A = strength >= 255 ? 256 : strength + 1;
     wpoly_t p;
@@ -3380,10 +3533,18 @@ void hud_overlay_jarvis_dial(uint16_t *dst, int y0, int nrows, bool swap_bytes,
         const int a = quarter ? 255 : hour ? 225 : 140;
         tick_bar(&s, ta, r0, 201 * 16, w, JD_AMBER565, (a * A) >> 8, swap_bytes);
     }
-    for (int q = 0; q < 4; ++q) {
+    for (int q = 0; q < 12; ++q) {
         int32_t x, y;
-        w_polar(182 * 16, WATCH_A12 + (uint32_t)q * 16384u, &x, &y);
-        aa_disc(&s, x, y, 3 * 16, W_CYAN, (230 * A) >> 8, swap_bytes);
+        const uint32_t a = WATCH_A12 + (uint32_t)q * 65536u / 12u;
+        w_polar(163 * 16, a, &x, &y);
+        const bool cardinal = q % 3 == 0;
+        dial_label(&s, x >> 4, y >> 4, cardinal ? GLASS_FONT_TEXT : GLASS_FONT_LABEL,
+                   k_hour_marks[q], cardinal ? 0xFF13u : 0xFE28u,
+                   ((cardinal ? 255 : 192) * A) >> 8, swap_bytes);
+        if (cardinal) {
+            w_polar(182 * 16, a, &x, &y);
+            aa_disc(&s, x, y, 3 * 16, W_CYAN, (230 * A) >> 8, swap_bytes);
+        }
     }
 
     /* the three rings, and the day */
@@ -3422,9 +3583,11 @@ void hud_overlay_jarvis_dial(uint16_t *dst, int y0, int nrows, bool swap_bytes,
     /* the hands: tapered and anti-aliased, hour under minute under seconds */
     const uint32_t a_h = WATCH_A12 + (uint32_t)(((int64_t)(((j->hh % 12) * 60 + j->mm) * 60 + j->ss) * 65536) / 43200);
     const uint32_t a_m = WATCH_A12 + (uint32_t)(((int64_t)(j->mm * 60 + j->ss) * 65536) / 3600);
-    hand_poly(&p, WATCH_CX16, WATCH_CY16, a_h, -16 * 16, HUD_CLOCK_R_HOUR * 16, 52, 26, 0);
+    hand_poly(&p, WATCH_CX16, WATCH_CY16, a_h, -12 * 16, HUD_CLOCK_R_HOUR * 16, 94, 40, 0);
     aa_fill(&s, &p, W_CYAN, (255 * A) >> 8, swap_bytes, AA_SUB);
-    hand_poly(&p, WATCH_CX16, WATCH_CY16, a_m, -20 * 16, HUD_CLOCK_R_MIN * 16, 40, 18, 0);
+    hand_poly(&p, WATCH_CX16, WATCH_CY16, a_h, 21 * 16, 95 * 16, 32, 12, 0);
+    aa_fill(&s, &p, (wrgb_t){ 0, 64, 89 }, (210 * A) >> 8, swap_bytes, AA_SUB);
+    hand_poly(&p, WATCH_CX16, WATCH_CY16, a_m, -13 * 16, HUD_CLOCK_R_MIN * 16, 58, 17, 0);
     aa_fill(&s, &p, W_WHITE, (255 * A) >> 8, swap_bytes, AA_SUB);
     if (j->seconds) {
         const uint32_t a_s = WATCH_A12 + (uint32_t)(((int64_t)j->ss * 65536) / 60);
@@ -3438,7 +3601,7 @@ void hud_overlay_jarvis_dial(uint16_t *dst, int y0, int nrows, bool swap_bytes,
         aa_disc(&s, tx, ty, 5 * 16, tip_glow, (78 * A) >> 8, swap_bytes);
         aa_disc(&s, tx, ty, 2 * 16 + 6, tip_core, (235 * A) >> 8, swap_bytes);
     }
-    aa_disc(&s, WATCH_CX16, WATCH_CY16, 6 * 16, W_WHITE, (255 * A) >> 8, swap_bytes);
+    w_hub(&s, 10 * 16, W_CYAN, A, swap_bytes, NULL);
 }
 
 void hud_overlay_clock_style(uint16_t *dst, int y0, int nrows, bool swap_bytes,

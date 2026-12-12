@@ -3,6 +3,8 @@
 
     scripts/glass-preview.py --script ring --out ring.gif
     scripts/glass-preview.py --script shade --slow 4 --contact-sheet 6
+    scripts/glass-preview.py --script waveform --fps 16 --gif-only --out waveform.gif
+    scripts/glass-preview.py --reactions --check --out images/showcase/reactions.gif
 
 Builds components/jr_display/tests/probe/glass_preview.c in the jarvisnano-hosttests
 Docker image, runs a script (components/jr_display/tests/probe/preview/NAME.script, or
@@ -16,6 +18,9 @@ Outputs next to --out: NAME.gif always (256 colours, so the glows band: it is th
 fallback), NAME.png as an APNG (24-bit, no banding, the file to judge from; it is
 the default for --format), NAME.webp when Pillow has WebP (lossless). A contact
 sheet is NAME_sheet.png with --contact-sheet K (every K-th frame).
+
+--reactions renders the seven 4x4 pages of reactions into one looping GIF
+at 16 fps by default. Use --script reactions for the full-size sequence.
 
 What is stand-in: see docs/reference/glass-preview.md. The note the C side prints is
 repeated at the end of every run.
@@ -48,20 +53,22 @@ def rgb565(img):
 
 
 def prepare_backgrounds(work):
-    """face.rgb565 (the idle face's frames) and dial_*.rgb565, cut from the repo's art."""
+    """Cut the reactive faces and baked dials from the repo's preview art."""
     bg = work / "bg"
     bg.mkdir(parents=True, exist_ok=True)
-    face = bg / "face.rgb565"
-    if not face.exists():
-        sheet = Image.open(REACTIVE / "preview" / "rwave_idle.png").convert("RGB")
-        # 8 columns, pitch 474, the 466 px frame starts 8 px in (measured from the
-        # all-black gutters in the sheet); 30 frames fill 3 rows and a part of the 4th.
-        frames = []
-        for i in range(30):
-            c, r = i % 8, i // 8
-            x0, y0 = 8 + 474 * c, 8 + 474 * r
-            frames.append(rgb565(sheet.crop((x0, y0, x0 + W, y0 + W))))
-        face.write_bytes(b"".join(frames))
+    # gen_reactive_face.py STATE_FRAMES and write_preview. Keep face.rgb565
+    # as the idle fallback for probes prepared before voice playback.
+    for kind, count in (("idle", 30), ("listen", 22), ("think", 32), ("speak", 22), ("muted", 16)):
+        src = REACTIVE / "preview" / f"rwave_{kind}.png"
+        face = bg / ("face.rgb565" if kind == "idle" else f"face_{kind}.rgb565")
+        if (face.exists() and face.stat().st_size == count * W * W * 2
+                and face.stat().st_mtime_ns >= src.stat().st_mtime_ns):
+            continue
+        sheet = Image.open(src).convert("RGB")
+        with face.open("wb") as f:
+            for i in range(count):
+                x, y = 8 + 474 * (i % 8), 8 + 474 * (i // 8)
+                f.write(rgb565(sheet.crop((x, y, x + W, y + W))))
     for name in DIALS:
         out = bg / f"dial_{name}.rgb565"
         src = REACTIVE / f"dial_{name}_preview.png"
@@ -140,6 +147,32 @@ def read_frames(raw, n):
             yield f.read(W * W * 3)
 
 
+def reaction_gallery(raw, n, fps, marks, script):
+    """One 4x4 page per style. Stagger the blinks using only native frames."""
+    lines = script.read_text().splitlines()
+    starts = [fr for fr, line in marks if line and fr < n
+              and lines[line - 1].strip().startswith("set expression ")]
+    takes = len(starts)
+    if not n or not takes or takes % 16 or n % takes or starts != list(range(0, n, n // takes)):
+        sys.exit("reactions.script needs 16 equal-length takes per page")
+    count = n // takes
+    offsets = [round(ms * fps / 1000) for ms in
+               (0, 440, 960, 120, 590, 190, 1020, 350, 600, 220, 420, 900, 350, 800, 20, 690)]
+    mask = circle_mask(W, 1)
+    side = 184
+    stride = W * W * 3
+    with raw.open("rb") as src:
+        for page in range(0, takes, 16):
+            for i in range(count):
+                grid = Image.new("RGB", (side * 4, side * 4), SURROUND)
+                for slot, start in enumerate(starts[page:page+16]):
+                    src.seek((start + (i + offsets[slot]) % count) * stride)
+                    face = device_frame(src.read(stride), 1, mask)
+                    grid.paste(face.resize((side, side), Image.LANCZOS),
+                               (slot % 4 * side, slot // 4 * side))
+                yield grid
+
+
 def durations_ms(n, fps, slow):
     """GIF stores 10 ms units: carry the rounding so the clip's length is exact."""
     out, acc, want = [], 0, 0.0
@@ -200,21 +233,31 @@ def contact_sheet(raw, frames_meta, marks, script_lines, k, path, scale, cols=6)
             tags += ev.get(fr, [])
         d.text((x + 6, y + 4), f"f{i} {frames_meta[i][1] / 1000:.2f}s", fill=(220, 220, 220), font=font)
         if tags:
-            d.text((x + 6, y + 18), "; ".join(tags)[:40], fill=(255, 190, 60), font=font)
+            # Several voice changes may land in one sample. Keep the latest
+            # state visible without running the caption into the next cell.
+            while len(tags) > 1 and d.textlength("; ".join(tags), font=font) > tw - 12:
+                tags.pop(0)
+            caption = "; ".join(tags)[:40]
+            while caption and d.textlength(caption, font=font) > tw - 12:
+                caption = caption[:-1]
+            d.text((x + 6, y + 18), caption, fill=(255, 190, 60), font=font)
     sheet.save(path)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--script", required=True, help="a name in probe/preview/ or a path")
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--script", help="a name in probe/preview/ or a path")
+    source.add_argument("--reactions", action="store_true", help="write the 112-expression gallery GIF")
     ap.add_argument("--out", help="output path; the extension is replaced per format (default: temp dir)")
     ap.add_argument("--scale", type=int, choices=(1, 2), default=1)
     ap.add_argument("--slow", type=int, default=1, help="play at 1/N speed")
     ap.add_argument("--knob", type=lambda v: int(v, 0), default=0,
                     help="the perf knob word (perf_knob.h) to render with; 0 is the shipped path")
-    ap.add_argument("--fps", type=int, default=24, help="render cadence 2..24 (the mood ladder: 24, 12, 6, 3)")
+    ap.add_argument("--fps", type=int, help="render cadence 2..24 (default 24, or 16 for --reactions)")
     ap.add_argument("--format", choices=("apng", "gif", "webp"), default="apng",
                     help="the format reported as the main file (all available ones are written)")
+    ap.add_argument("--gif-only", action="store_true", help="skip APNG and WebP encoding")
     ap.add_argument("--contact-sheet", type=int, nargs="?", const=6, metavar="K",
                     help="also write NAME_sheet.png with every K-th frame (default 6)")
     ap.add_argument("--sheet-cols", type=int, default=6, help="columns of the contact sheet (default 6)")
@@ -222,18 +265,21 @@ def main():
     ap.add_argument("--work", help="work dir for the build and raw frames (default: temp)")
     a = ap.parse_args()
 
-    script = Path(a.script)
+    if a.fps is None:
+        a.fps = 16 if a.reactions else 24
+    script = PREVIEW_DIR / "reactions.script" if a.reactions else Path(a.script)
     if not script.exists():
         script = PREVIEW_DIR / f"{a.script}.script"
     if not script.exists():
         sys.exit(f"no script {a.script} (looked in {PREVIEW_DIR})")
     name = script.stem
-    work = Path(a.work) if a.work else Path(tempfile.gettempdir()) / "glass-preview-work"
+    work = Path(a.work).resolve() if a.work else Path(tempfile.gettempdir()) / "glass-preview-work"
     work.mkdir(parents=True, exist_ok=True)
     out = Path(a.out) if a.out else Path(tempfile.gettempdir()) / "glass-preview-out" / f"{name}.gif"
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    prepare_backgrounds(work)
+    if not a.reactions:  # expression surfaces cover the entire display
+        prepare_backgrounds(work)
     build(work)
     raw, frames, marks, notes, dips = run_script(work, script, a.fps, name, a.knob)
     if a.check:
@@ -242,6 +288,12 @@ def main():
             sys.exit("NOT DETERMINISTIC: frame hashes differ between two runs")
         print(f"deterministic: {len(frames)} frames, identical hashes twice")
     n = len(frames)
+    if a.reactions:
+        imgs = list(reaction_gallery(raw, n, a.fps, marks, script))
+        gif = out.with_suffix(".gif")
+        save_gif(imgs, gif, durations_ms(len(imgs), a.fps, a.slow))
+        print(f"{gif}: {len(imgs)} frames at {a.fps} fps, {gif.stat().st_size:,} bytes")
+        return
     mask = circle_mask(W, a.scale)
     imgs = [device_frame(b, a.scale, mask) for b in read_frames(raw, n)]
     durs = durations_ms(n, a.fps, a.slow)
@@ -249,13 +301,14 @@ def main():
     stem = out.with_suffix("")
     save_gif(imgs, stem.with_suffix(".gif"), durs)
     written["gif"] = stem.with_suffix(".gif")
-    save_apng(imgs, stem.with_suffix(".png"), durs)
-    written["apng"] = stem.with_suffix(".png")
-    try:
-        save_webp(imgs, stem.with_suffix(".webp"), durs)
-        written["webp"] = stem.with_suffix(".webp")
-    except Exception as e:  # Pillow built without WebP
-        print("webp skipped:", e)
+    if not a.gif_only:
+        save_apng(imgs, stem.with_suffix(".png"), durs)
+        written["apng"] = stem.with_suffix(".png")
+        try:
+            save_webp(imgs, stem.with_suffix(".webp"), durs)
+            written["webp"] = stem.with_suffix(".webp")
+        except Exception as e:  # Pillow built without WebP
+            print("webp skipped:", e)
     if a.contact_sheet:
         lines = {}
         for i, ln in enumerate(script.read_text().splitlines(), 1):
@@ -266,7 +319,8 @@ def main():
     print(f"{name}: {n} frames at {a.fps} fps = {n / a.fps:.2f} s of device time, played x1/{a.slow}")
     for kind, p in written.items():
         print(f"  {kind}: {p}")
-    print(f"  main ({a.format}): {written.get(a.format)}")
+    main_format = "gif" if a.gif_only else a.format
+    print(f"  main ({main_format}): {written.get(main_format)}")
     for line in notes:
         print(" ", line)
     if dips:

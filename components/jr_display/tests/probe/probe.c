@@ -16,7 +16,7 @@
  *      ../../src/glass_draw.c ../../src/glass_font_data.c -o probe \
  *      && ./probe [scene] [muted] [low] [nogauge] [ent=MS] [dir=DIR]
  *
- * Scenes: shade (default), detail, status, weather, weather-stale,
+ * Scenes: shade (default), detail, ota, status, weather, weather-stale,
  * weather-none, activity, activity-empty. "muted" turns the privacy ring on,
  * which is what turns every accent gold; "low" and "nogauge" set the battery;
  * "ent=MS" sets the entry clock of the data screens (omitted: settled);
@@ -242,10 +242,9 @@ int main(int argc, char **argv)
 
     int space = JR_DISPLAY_SPACE_STATUS;
     int overlay = JR_DISPLAY_OVERLAY_SHADE;
-    bool ota = false;
-    if (strcmp(scene, "detail") == 0) {
+    const bool ota = strcmp(scene, "ota") == 0;
+    if (ota || strcmp(scene, "detail") == 0) {
         overlay = JR_DISPLAY_OVERLAY_DETAIL;
-        ota = true;
     } else if (strcmp(scene, "status") == 0) {
         overlay = JR_DISPLAY_OVERLAY_NONE;
     } else if (strncmp(scene, "weather", 7) == 0) {
@@ -311,8 +310,7 @@ int main(int argc, char **argv)
     (void)breath_arg;
 #endif
     jr_display_jarvis_set_session(true, 12U, 3725U);
-    /* Mid-update, staged app0 -> ota_1: the state that exercises the most
-     * at once (the shell-wide ring, both STATUS rows). */
+    /* Stage the same exclusive upload screen that the panel presents. */
     jr_display_ota_set(ota ? JR_DISPLAY_OTA_RECEIVING : JR_DISPLAY_OTA_IDLE,
                        63U, 0U, ota ? 1U : 0xFFU, true);
 
@@ -367,8 +365,9 @@ int main(int argc, char **argv)
             fb[y * 466 + x] = ref[y * 466 + x] = parked ? 0U : face_px(x, y);
 
     /* The screen's own cost: one frame with the veil off, counted against the
-     * bare face. Pixels written, the proxy for per-frame work on the S3. */
-    {
+     * bare face. Pixels written, the proxy for per-frame work on the S3.
+     * OTA owns the scan and bypasses these shell primitive counters. */
+    if (!ota) {
         const int veil = s_space_veil;
         s_space_veil = 0;
         uint16_t *cnt = malloc(466u * 466u * sizeof(uint16_t));
@@ -400,12 +399,13 @@ int main(int argc, char **argv)
         s_space_veil = veil;
     }
 
+    s_ota_frame = __atomic_load_n(&s_ota_word, __ATOMIC_ACQUIRE);
     /* Compose in 12-row strips exactly like the flush does. */
     for (int y = 0; y < 466; y += 12) {
         int y2 = y + 12 > 466 ? 466 : y + 12;
+        if (apply_foreground_screen(&s_display, y, y2, fb + (size_t)y * 466)) continue;
         apply_space_overlay(&s_display, y, y2,
                             fb + (size_t)y * 466);
-        apply_ota_ring(&s_display, y, y2, fb + (size_t)y * 466);
         if (caption) apply_caption_overlay(&s_display, y, y2, fb + (size_t)y * 466);
     }
 

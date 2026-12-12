@@ -245,11 +245,11 @@ static void mp_frame(int64_t t_us, uint16_t *fb)
         if (s_parked) {
             memcpy(p, mp_black + (size_t)y * 466, (size_t)(y2 - y) * 466u * sizeof(uint16_t));
         }
+        if (apply_foreground_screen(ctx, y, y2, p)) continue;
         (void)rest_eligible(ctx);
         apply_dial(ctx, 0, y, 466, y2, p);
         apply_hud_overlay(ctx, 0, y, 466, y2, p);
         apply_shell_overlay(ctx, 0, y, 466, y2, p);
-        apply_surface_overlay(ctx, 0, y, 466, y2, p);
     }
     if (mp_frame_ms > 0) {
         dip_frame_done();                /* panel_flush: the last strip of the frame is submitted */

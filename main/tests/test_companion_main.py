@@ -38,11 +38,17 @@ def dispatch(source):
     assert boot.index("restore_brightness_cap();") < boot.index("companion_boot_seed();")
     assert boot.index("jr_display_set_brightness(s_brightness_cap)") < boot.index("jr_display_start(")
     assert boot.index("companion_boot_seed();") < boot.index("jr_display_start(")
-    assert boot.index("jr_display_start(") < boot.index("jr_net_init()")
-    assert boot.index("s_glance_until_ms = s_companion_activity_ms + GLANCE_MS;") < \
-        boot.index("atomic_store(&s_voice_start_gate, true)")
-    assert boot.index('jr_display_caption_set("MUTED - HOLD TO LISTEN")') < \
-        boot.index("atomic_store(&s_voice_start_gate, true)")
+    # Phone mode releases its own gate and returns before network startup.
+    # Check each path separately so an extra premature release still fails.
+    gate = "atomic_store(&s_voice_start_gate, true)"
+    phone = function(boot, "if (s_phone_boot) {")
+    assert boot.index("jr_display_start(") < boot.index(phone)
+    assert boot.index(phone) + len(phone) <= boot.index("jr_net_init()")
+    assert phone.count(gate) == 1 and phone.index(gate) < phone.index("return;")
+    normal = boot.replace(phone, "", 1)
+    assert normal.count(gate) == 1
+    assert normal.index("s_glance_until_ms = s_companion_activity_ms + GLANCE_MS;") < normal.index(gate)
+    assert normal.index('jr_display_caption_set("MUTED - HOLD TO LISTEN")') < normal.index(gate)
     assert source.count("const bool companion_clock = companion_update(") == 1
     assert "peek || watch_space || dream_glass || companion_clock" in source
     lift = source[source.index("const bool lifted = mout.changed"):

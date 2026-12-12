@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import math
 import os
-import struct
 import sys
 import urllib.error
 import urllib.request
@@ -28,8 +27,8 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import jarvisctl  # noqa: E402
+from jarvis_image import SIZE, image_to_rgb565  # noqa: E402
 
-SIZE = 466
 ACCENTS: dict[str, dict[str, tuple[int, int, int]]] = {
     "cyan": {
         "primary": (34, 220, 255),
@@ -86,37 +85,13 @@ def build_request(
     return req
 
 
-def image_to_rgb565(img) -> bytes:
-    """Convert any Pillow Image to 466x466 RGB565 little-endian bytes."""
-    rgb = img.convert("RGB")
-    if rgb.size != (SIZE, SIZE):
-        from PIL import Image
-
-        scale = max(SIZE / rgb.width, SIZE / rgb.height)
-        rgb = rgb.resize(
-            (max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))),
-            Image.Resampling.LANCZOS,
-        )
-        left = (rgb.width - SIZE) // 2
-        top = (rgb.height - SIZE) // 2
-        rgb = rgb.crop((left, top, left + SIZE, top + SIZE))
-    raw = rgb.tobytes()
-    out = bytearray(SIZE * SIZE * 2)
-    pack = struct.pack_into
-    j = 0
-    for i in range(0, len(raw), 3):
-        v = ((raw[i] & 0xF8) << 8) | ((raw[i + 1] & 0xFC) << 3) | (raw[i + 2] >> 3)
-        pack("<H", out, j, v)
-        j += 2
-    return bytes(out)
-
-
 def to_rgb565(path: str) -> bytes:
     try:
         from PIL import Image
     except ImportError:
         raise SystemExit("Pillow required: pip3 install pillow")
-    return image_to_rgb565(Image.open(path))
+    with Image.open(path) as img:
+        return image_to_rgb565(img)
 
 
 def _load_font(size: int, *, bold: bool = False):

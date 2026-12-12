@@ -6,50 +6,27 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-// JetBrains Mono is the right voice for telemetry / status panes, but it isn't bundled
-// with the app yet — we fall back to the platform monospace family. Body copy uses the
-// default sans-serif so the app inherits each device's system display font.
+private fun type(size: Int, height: Int, weight: FontWeight = FontWeight.Normal, tracking: Float = 0f) =
+    TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = weight,
+        fontSize = size.sp,
+        lineHeight = height.sp,
+        letterSpacing = tracking.sp,
+    )
+
 val JarvisTypography = Typography(
-    displayLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Light,
-        fontSize = 40.sp,
-        letterSpacing = (-0.5).sp,
-    ),
-    headlineMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 22.sp,
-    ),
-    titleMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Medium,
-        fontSize = 16.sp,
-        letterSpacing = 0.15.sp,
-    ),
-    bodyLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Normal,
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
-    ),
-    bodyMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-    ),
-    labelLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Medium,
-        fontSize = 14.sp,
-        letterSpacing = 0.5.sp,
-    ),
-    // Mono — for IPs, telemetry, raw config values.
-    labelSmall = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
-        letterSpacing = 0.5.sp,
-    ),
+    displayLarge = type(40, 46, FontWeight.SemiBold, -1.2f),
+    headlineLarge = type(32, 39, FontWeight.SemiBold, -0.8f),
+    headlineMedium = type(28, 35, FontWeight.SemiBold, -0.7f),
+    headlineSmall = type(24, 30, FontWeight.SemiBold, -0.5f),
+    titleLarge = type(21, 28, FontWeight.SemiBold, -0.4f),
+    titleMedium = type(16, 22, FontWeight.SemiBold, -0.15f),
+    titleSmall = type(14, 20, FontWeight.SemiBold),
+    bodyLarge = type(16, 23),
+    bodyMedium = type(14, 20),
+    bodySmall = type(12, 17),
+    labelLarge = type(14, 20, FontWeight.SemiBold),
+    labelMedium = type(12, 17, FontWeight.Medium, 0.2f),
+    labelSmall = type(11, 16, FontWeight.Medium, 0.7f).copy(fontFamily = FontFamily.Monospace),
 )

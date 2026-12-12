@@ -1,0 +1,23 @@
+# Stay muted throughout. Enter the launcher, browse all three pages,
+# return to page one and open Weather without a cut back to Home.
+scene home
+set glass auto
+set holo on
+set mute on
+set face muted
+wait 750
+
+set apps 0
+wait 1125
+set apps 1
+wait 1125
+set apps 2
+wait 1125
+set apps 1
+wait 625
+set apps 0
+wait 875
+
+set apps off
+set space weather
+wait 1375

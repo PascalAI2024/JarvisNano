@@ -8,13 +8,90 @@
 #undef main
 #include <stdatomic.h>
 #include "jr_ports/input.h"
-static _Atomic bool s_ui_shade_open;
+#include "jr_core/desk_mode.h"
+#include "jr_core/timer.h"
+#include "jr_core/cue.h"
+#include "jr_imu/jr_imu.h"
+static jr_timer_bank_t s_timers;
+static jr_desk_state_t s_desk_mode;
+static _Atomic bool s_voice_privacy_paused, s_flip_muted;
+static _Atomic int s_voice_control_request;
+static _Atomic bool s_touch_challenge_active, s_ota_active;
+static uint32_t s_demo_start_ms, s_ask_tap_grace_ms, s_last_tap_ms;
+static bool reef, lease, tilt_available;
+static int tilt_x, tilt_y;
+static unsigned cue_count;
+
+static bool operator_mode_active(uint32_t now) { (void)now; return lease; }
+static bool app_aquarium_is_active(void) { return reef; }
+static void app_aquarium_set_active(bool on) { reef = on; }
+static void ui_cue(jr_cue_kind_t kind, bool physical)
+{
+    (void)kind;
+    if (physical) ++cue_count;
+}
+
+bool jr_imu_tilt_read(int *x, int *y)
+{
+    *x = tilt_x;
+    *y = tilt_y;
+    return tilt_available;
+}
+
 __PRODUCTION_HELPERS__
+
+static void desk_mode_apply_now(const desk_mode_req_t *req, uint32_t now, bool cue)
+{
+    CHECK(!cue && req->silent, "shortcuts run silently");
+    if (req->mode == JR_DESK_FOCUS) {
+        jr_desk_start_focus(&s_desk_mode, now, req->duration_s, req->label, req->silent);
+    } else if (req->mode == JR_DESK_BREATHE) {
+        jr_desk_start_breathe(&s_desk_mode, now, req->pattern, req->cycles, req->silent);
+    } else {
+        CHECK(false, "unexpected desk mode");
+    }
+}
+
+static void test_local_controls(void)
+{
+    atomic_store(&s_voice_control_request, VOICE_CONTROL_ARM);
+    shell_commit_mute();
+    CHECK(atomic_load(&s_voice_privacy_paused) &&
+              atomic_load(&s_voice_control_request) == VOICE_CONTROL_DISARM,
+          "mute gates immediately and supersedes pending unmute");
+    reset_nav();
+    jr_display_glass3_set(JR_GLASS3_AUTO);
+    jr_display_nav_shade(true);
+    const jr_display_action_t focus = jr_display_hit(SP_CX - 67, 365);
+    const jr_display_action_t breathe = jr_display_hit(SP_CX + 67, 365);
+    shell_start_preset(focus, false, 100);
+    CHECK(sp_shade_open() && s_desk_mode.mode == JR_DESK_NORMAL, "ignore synthetic preset");
+    s_timers.slots[0].state = JR_TIMER_RINGING;
+    shell_start_preset(breathe, true, 200);
+    CHECK(sp_shade_open() && s_desk_mode.mode == JR_DESK_NORMAL, "timer takes priority");
+    s_timers.slots[0].state = JR_TIMER_IDLE;
+    shell_start_preset(focus, true, 300);
+    CHECK(!sp_shade_open() && s_desk_mode.mode == JR_DESK_FOCUS &&
+              s_desk_mode.duration_ms == 1500000U, "focus starts for exactly 25 minutes");
+    jr_display_nav_shade(true);
+    shell_start_preset(breathe, true, 400);
+    CHECK(sp_shade_open() && s_desk_mode.mode == JR_DESK_FOCUS,
+          "do not replace an active session");
+    jr_desk_set_normal(&s_desk_mode);
+    shell_start_preset(breathe, true, 500);
+    CHECK(!sp_shade_open() && s_desk_mode.mode == JR_DESK_BREATHE &&
+              s_desk_mode.breathe_pattern == JR_BREATHE_BOX &&
+              s_desk_mode.breathe_cycles_total == 4, "breathe starts four box cycles");
+    CHECK(atomic_load(&s_voice_privacy_paused) &&
+              atomic_load(&s_voice_control_request) == VOICE_CONTROL_DISARM,
+          "neither preset changes mic intent");
+    jr_display_glass3_set(JR_GLASS3_CLASSIC);
+    reset_nav();
+}
 
 static void prepare_panel(jr_display_space_t panel, bool desk_active)
 {
     reset_nav();
-    s_ui_shade_open = false;
     jr_display_set_shell_state(false, desk_active, 40U,
         desk_active ? JR_DISPLAY_AGENT_WORKING : JR_DISPLAY_AGENT_NONE);
     jr_display_nav_set(panel);
@@ -50,14 +127,14 @@ static void test_detail_down_retains_panel(void)
         jr_display_nav_up();
         CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_DETAIL,
               "panel %d detail opened", p);
-        shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN);
+        shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN, 0);
         CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE,
               "panel %d DOWN closes detail", p);
         CHECK(jr_display_nav_space() == panel,
               "panel %d DOWN retains underlying panel", p);
         shell_caption_space();
         check_panel_caption(panel);
-        shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN);
+        shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN, 0);
         CHECK(jr_display_nav_space() ==
                   (jr_display_space_t)((p + 1) % JR_DISPLAY_SPACE_COUNT),
               "panel %d following DOWN resumes the mode ring", p);
@@ -79,7 +156,7 @@ static void test_outside_detail_dismiss_names_panel(void)
               "panel %d outside-sheet tap closes detail", p);
         CHECK(jr_display_nav_space() == panel,
               "panel %d outside-sheet tap retains panel", p);
-        CHECK(!s_ui_shade_open, "panel %d dismissal does not open controls", p);
+        CHECK(!sp_shade_open(), "panel %d dismissal does not open controls", p);
         check_no_caption(panel);
     }
 }
@@ -102,59 +179,251 @@ static void test_ordinary_ring_and_existing_up(void)
                                     : sizeof dark / sizeof dark[0];
         prepare_panel(JR_DISPLAY_SPACE_JARVIS, active != 0);
         for (size_t i = 0; i < count; ++i) {
-            shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN);
+            shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN, 0);
             CHECK(jr_display_nav_space() == ring[(i + 1U) % count],
                   "desk=%d ordinary DOWN walks and wraps ring step %zu", active, i);
             CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE,
                   "ordinary DOWN stays on a normal panel");
         }
         for (size_t i = 0; i < count; ++i) {
-            shell_vertical_navigation(JR_INPUT_DIRECTION_UP);
+            shell_vertical_navigation(JR_INPUT_DIRECTION_UP, 0);
             CHECK(jr_display_nav_space() == ring[count - 1U - i],
                   "desk=%d ordinary UP walks and wraps ring step %zu", active, i);
         }
     }
     prepare_panel(JR_DISPLAY_SPACE_STATUS, true);
     jr_display_nav_up();
-    shell_vertical_navigation(JR_INPUT_DIRECTION_UP);
+    shell_vertical_navigation(JR_INPUT_DIRECTION_UP, 0);
     CHECK(jr_display_nav_space() == JR_DISPLAY_SPACE_WEATHER,
           "UP from a detail keeps its existing previous-panel behavior");
     CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE,
           "UP from detail closes the old detail");
 }
 
-static void test_dismiss_preserves_both_shade_doors(void)
+static void test_one_shade_across_inputs(void)
 {
-    prepare_panel(JR_DISPLAY_SPACE_STATUS, true);
-    jr_display_nav_down();
-    s_ui_shade_open = true;
-    shell_dismiss();
-    CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE,
-          "nav-opened shade closes");
-    CHECK(!s_ui_shade_open, "nav-opened shade clears the shell flag");
-    CHECK(!s_caption_on, "closing the nav-opened shade sets no caption");
-    CHECK(jr_display_nav_space() == JR_DISPLAY_SPACE_STATUS,
-          "nav shade close preserves panel");
+    for (int p = JR_DISPLAY_SPACE_JARVIS; p < JR_DISPLAY_SPACE_COUNT; ++p) {
+        const jr_display_space_t panel = (jr_display_space_t)p;
+        prepare_panel(panel, true);
+        shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN, JR_INPUT_FLAG_TOP_EDGE);
+        CHECK(sp_shade_open(), "panel %d top pull opens controls", p);
+        jr_display_nav_shade(true);
+        jr_display_set_shell_state(false, true, 40U, JR_DISPLAY_AGENT_WORKING);
+        CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_SHADE,
+              "panel %d shell refresh keeps the shade", p);
+        shell_dismiss();
+        CHECK(!sp_shade_open(), "panel %d outside tap closes both paths", p);
+        jr_display_nav_shade(true);
+        jr_display_nav_shade(false);
+        jr_display_nav_shade(false);
+        CHECK(!sp_shade_open() && jr_display_nav_space() == panel,
+              "panel %d repeated close stays closed on the same panel", p);
+        jr_display_nav_up();
+        jr_display_nav_shade(false);
+        CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_DETAIL,
+              "panel %d closing a closed shade preserves detail", p);
+        shell_vertical_navigation(JR_INPUT_DIRECTION_DOWN, JR_INPUT_FLAG_TOP_EDGE);
+        CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE &&
+              jr_display_nav_space() == panel,
+              "panel %d detail down takes precedence over a top pull", p);
+        check_no_caption(panel);
+    }
+}
 
-    prepare_panel(JR_DISPLAY_SPACE_STATUS, true);
-    s_ui_shade_open = true;
-    jr_display_set_shell_state(true, true, 40U, JR_DISPLAY_AGENT_WORKING);
-    shell_dismiss();
-    CHECK(!s_ui_shade_open, "HTTP-opened shade clears its shell flag");
-    jr_display_set_shell_state(s_ui_shade_open, true, 40U,
-                               JR_DISPLAY_AGENT_WORKING);
-    CHECK(!sp_shade_open(), "HTTP-opened shade is closed after publish");
-    CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE,
-          "HTTP-opened shade does not open a nav shade");
-    CHECK(!s_caption_on, "closing the HTTP-opened shade sets no caption");
-    CHECK(jr_display_nav_space() == JR_DISPLAY_SPACE_STATUS,
-          "HTTP shade close preserves panel");
+static void test_launcher(void)
+{
+    reset_nav();
+    jr_desk_set_normal(&s_desk_mode);
+    atomic_store(&s_apps_button, true);
+    jr_input_event_t event = {.kind = JR_INPUT_TAP, .x = 233, .y = APPS_BUTTON_Y};
+    lease = true;
+    CHECK(!shell_apps_input(&event, false, 800) && jr_display_apps_page() == -1,
+          "lease owns the glass");
+    lease = false;
+    s_last_tap_ms = 990;
+    CHECK(shell_apps_input(&event, true, 1000) && jr_display_apps_page() == 0 &&
+          s_last_tap_ms == 0, "Apps wins over double-tap Home");
+    atomic_store(&s_apps_visible, 0);  /* compositor has settled on page 0 */
+    CHECK(shell_apps_input(&event, true, 1100) && jr_display_apps_page() == 0 &&
+          !reef, "rapid second tap never selects Reef under the button");
+    event.x = 24;
+    event.y = 174;
+    CHECK(shell_apps_input(&event, true, 1200) && jr_display_apps_page() == 0,
+          "a miss belongs to Apps");
+    event.kind = JR_INPUT_LONG_PRESS;
+    CHECK(!shell_apps_input(&event, true, 1250), "privacy hold stays available");
+    event.kind = JR_INPUT_SWIPE;
+    event.flags = JR_INPUT_FLAG_TOP_EDGE;
+    event.direction = JR_INPUT_DIRECTION_DOWN;
+    CHECK(shell_apps_input(&event, true, 1300) && jr_display_apps_page() == 0,
+          "top pull clamps on first page without opening shade");
+    event.direction = JR_INPUT_DIRECTION_UP;
+    CHECK(shell_apps_input(&event, true, 1400) && jr_display_apps_page() == 1,
+          "swipe up advances");
+    CHECK(shell_apps_input(&event, true, 1500) && jr_display_apps_page() == 2,
+          "second swipe advances");
+    CHECK(shell_apps_input(&event, true, 1600) && jr_display_apps_page() == 2,
+          "last page clamps");
+    event.direction = JR_INPUT_DIRECTION_DOWN;
+    CHECK(shell_apps_input(&event, true, 1700) && jr_display_apps_page() == 1,
+          "swipe down goes back");
+    event.direction = JR_INPUT_DIRECTION_RIGHT;
+    CHECK(shell_apps_input(&event, true, 1800) && jr_display_apps_page() == -1,
+          "swipe right closes Apps");
+    event = (jr_input_event_t){.kind = JR_INPUT_TAP, .x = 233, .y = APPS_BUTTON_Y};
+    CHECK(shell_apps_input(&event, false, 1900) && jr_display_apps_page() == 0,
+          "synthetic tap opens Apps");
+    const jr_display_space_t spaces[] = {
+        JR_DISPLAY_SPACE_WATCH, JR_DISPLAY_SPACE_WEATHER, JR_DISPLAY_SPACE_JARVIS,
+        JR_DISPLAY_SPACE_ACTIVITY, JR_DISPLAY_SPACE_DESK, JR_DISPLAY_SPACE_STATUS,
+    };
+    for (int i = 0; i < 9; ++i) {
+        const uint32_t now = 2000U + (uint32_t)i * 500U;
+        jr_display_nav_home();
+        jr_display_nav_apps(i / 3);
+        atomic_store(&s_apps_visible, i / 3);
+        event.y = 145 + 85 * (i % 3);
+        CHECK(shell_apps_input(&event, false, now), "tile %d consumed", i);
+        if (i == 6 || i == 7) {
+            CHECK(s_desk_mode.mode == JR_DESK_NORMAL && jr_display_apps_page() == 2,
+                  "synthetic tile %d cannot start a preset", i);
+            CHECK(shell_apps_input(&event, true, now + 50) &&
+                  s_desk_mode.mode == (i == 6 ? JR_DESK_FOCUS : JR_DESK_BREATHE),
+                  "physical tile %d starts preset", i);
+            CHECK(shell_apps_input(&event, true, now + 100),
+                  "rapid repeat cannot leave the new preset");
+            jr_desk_set_normal(&s_desk_mode);
+        } else if (i == 2) {
+            CHECK(reef, "Reef opened");
+            reef = false;
+        } else if (i == 8) {
+            CHECK(sp_shade_open(), "Controls opened");
+        } else {
+            CHECK(jr_display_nav_space() == spaces[i], "tile %d selected correct space", i);
+        }
+        CHECK(jr_display_apps_page() == -1, "tile %d closes Apps", i);
+    }
+    jr_display_nav_home();
+    jr_display_nav_apps(0);
+    event.y = 394;
+    CHECK(shell_apps_input(&event, true, 7100) && jr_display_apps_page() == -1,
+          "close target returns to Home");
+    CHECK(s_voice_privacy_paused, "Apps leaves owner mute intact");
+    reset_nav();
+}
 
-    prepare_panel(JR_DISPLAY_SPACE_STATUS, true);
-    shell_dismiss();
-    CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_SHADE,
-          "existing overlay-free fallback still opens shade");
-    CHECK(!s_caption_on, "the overlay-free fallback opens the shade with no caption");
+static uint32_t tilt_ms;
+static int lean_for(int x, int y, bool usable, int polls)
+{
+    tilt_x = x;
+    tilt_y = y;
+    int steps = 0;
+    while (polls-- > 0) {
+        tilt_ms += 100U;
+        steps += shell_apps_tilt(usable, tilt_ms);
+    }
+    return steps;
+}
+
+static void test_launcher_tilt(void)
+{
+    const unsigned cues = cue_count;
+    tilt_available = true;
+    lean_for(-360, 20, true, 10);
+    CHECK(jr_display_apps_page() == -1, "lean cannot open Apps");
+    jr_display_nav_apps(0);
+    lean_for(160, 400, true, 6);
+    CHECK(!lean_for(-90, 400, true, 5), "small relative lean stays inside dead zone");
+    CHECK(!lean_for(-160, 650, true, 5), "diagonal pitch ignored");
+    CHECK(!lean_for(-160, 400, true, 2), "brief lean ignored");
+    CHECK(!lean_for(-160, 400, false, 1) && !lean_for(-160, 400, true, 6),
+          "touch, stale or impact cancels pending step until centred");
+    lean_for(160, 400, true, 2);
+    CHECK(lean_for(-160, 400, true, 25) == 1 && jr_display_apps_page() == 1,
+          "holding right advances exactly once");
+    CHECK(!lean_for(490, 400, true, 5), "crossing to opposite edge needs re-centre");
+    lean_for(160, 400, true, 2);
+    CHECK(lean_for(-160, 400, true, 3) == 1 && jr_display_apps_page() == 2,
+          "re-centre arms another step");
+    lean_for(160, 400, true, 2);
+    CHECK(!lean_for(-160, 400, true, 5) && jr_display_apps_page() == 2,
+          "tilt cannot wrap the last page");
+    lean_for(160, 400, true, 2);
+    CHECK(lean_for(490, 400, true, 3) == 1 && jr_display_apps_page() == 1,
+          "lower left edge to return");
+    lean_for(160, 400, true, 2);
+    lean_for(480, 400, true, 2);
+    tilt_available = false;
+    lean_for(480, 400, true, 1);
+    tilt_available = true;
+    CHECK(!lean_for(480, 400, true, 5), "sensor loss breaks a pending lean");
+    s_timers.slots[0].state = JR_TIMER_RINGING;
+    lean_for(160, 400, true, 5);
+    CHECK(!lean_for(480, 400, true, 5), "ringing timer owns input");
+    s_timers.slots[0].state = JR_TIMER_IDLE;
+    CHECK(!reef && s_desk_mode.mode == JR_DESK_NORMAL && s_voice_privacy_paused &&
+          cue_count == cues, "tilt cannot launch, unmute or beep");
+    reset_nav();
+}
+
+static uint32_t flip_ms;
+static jr_imu_t sample;
+static void flip_for(const char *orientation, int polls)
+{
+    sample.orientation = orientation;
+    while (polls-- > 0) {
+        ++sample.sample_seq;
+        flip_ms += 100U;
+        shell_flip_poll(shell_imu_fresh(true, &sample) ? &sample : NULL, flip_ms);
+    }
+}
+
+static void test_flip_privacy(void)
+{
+    s_voice_control_request = VOICE_CONTROL_NONE;
+    flip_for("face_down", 8);
+    flip_for("face_up", 8);
+    CHECK(s_voice_privacy_paused && !s_flip_muted && s_voice_control_request == VOICE_CONTROL_NONE,
+          "owner's prior mute survives physical flip");
+    s_voice_privacy_paused = false;
+    flip_for("face_down", 5);
+    CHECK(!s_flip_muted, "handling alone does not mute");
+    flip_for("face_down", 1);
+    CHECK(s_flip_muted && s_voice_privacy_paused && s_voice_control_request == VOICE_CONTROL_PAUSE,
+          "six fresh down readings gate mic and pause the session");
+    s_voice_control_request = VOICE_CONTROL_NONE;
+    CHECK(!shell_imu_fresh(false, &sample), "failed snapshot is invalid");
+    flip_for("portrait_up", 8);
+    flip_for("tilted", 8);
+    flip_for(NULL, 8);
+    sample.age_ms = 600U;
+    flip_for("face_up", 8);
+    CHECK(s_flip_muted && s_voice_control_request == VOICE_CONTROL_NONE,
+          "sideways, unknown and stale orientations never release mute");
+    sample.age_ms = 0U;
+    flip_for("face_up", 5);
+    CHECK(!shell_imu_fresh(true, &sample), "a cached IMU conversion cannot count twice");
+    shell_flip_poll(NULL, flip_ms += 100U);
+    flip_for("face_up", 5);
+    CHECK(s_flip_muted, "missing sample restarts release streak");
+    flip_ms += 400U;
+    flip_for("face_up", 5);
+    CHECK(s_flip_muted, "long gap breaks consecutive polls");
+    s_voice_control_request = VOICE_CONTROL_DISARM;
+    flip_for("face_up", 1);
+    CHECK(s_voice_control_request == VOICE_CONTROL_DISARM && s_voice_privacy_paused,
+          "pending owner mute cannot be overwritten");
+    shell_owner_mute();
+    s_voice_control_request = VOICE_CONTROL_NONE;
+    flip_for("face_up", 6);
+    CHECK(!s_flip_muted && s_voice_privacy_paused && s_voice_control_request == VOICE_CONTROL_NONE,
+          "owner disarm during a flip survives returning face-up");
+    s_voice_privacy_paused = false;
+    flip_for("face_down", 6);
+    s_voice_control_request = VOICE_CONTROL_NONE;
+    flip_for("face_up", 6);
+    CHECK(!s_flip_muted && !s_voice_privacy_paused && s_voice_control_request == VOICE_CONTROL_RESUME,
+          "six fresh face-up samples release a flip-origin mute");
 }
 
 int main(void)
@@ -162,7 +431,11 @@ int main(void)
     test_detail_down_retains_panel();
     test_outside_detail_dismiss_names_panel();
     test_ordinary_ring_and_existing_up();
-    test_dismiss_preserves_both_shade_doors();
+    test_one_shade_across_inputs();
+    test_local_controls();
+    test_launcher();
+    test_launcher_tilt();
+    test_flip_privacy();
     if (g_failures) {
         printf("%d failure(s) of %d checks\n", g_failures, g_checks);
         return 1;

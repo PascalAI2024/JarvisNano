@@ -10,3 +10,5 @@
 *.yaml text eol=lf
 *.yml text eol=lf
 *.json text eol=lf
+/dependencies.lock text eol=lf
+/third_party/licenses/*.txt text eol=lf

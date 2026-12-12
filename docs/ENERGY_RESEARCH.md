@@ -1,0 +1,59 @@
+# JarvisNano energy and performance study
+
+**12 December 2026 · Waveshare ESP32-S3-Touch-AMOLED-1.75C · ESP-IDF 5.5.6**
+
+The most useful change was letting an idle Nano stay idle while someone watches its dashboard. A four-second poll reset a five-second activity timer. Each successful read kept the CPU at its fastest setting and disabled Wi-Fi modem sleep until the next read.
+
+## What changed
+
+| Priority | Work shipped in this checkout | Evidence and limits |
+| --- | --- | --- |
+| 1 · Radio and CPU | [Request timing](../main/request_timing.h) exempts only GETs for cockpit, health and levels from renewing the boost. Query strings are allowed. Controls, snapshots and uploads keep the existing boost. | The board experiment below measures the selected CPU frequency and modem policy. These are operating states. Current and energy require a meter. |
+| 2 · AMOLED | [The presenter](../components/jr_display/src/jr_display.c) skips repeat transfers when visible pixels are unchanged. FUTURE reacts to Wi-Fi bars, connection and weather changes. Still and DREAM retry failed transfers. | The [shell harness](../components/jr_display/tests/test_shell.c) went from 60 refresh requests to zero for 60 once-per-second hidden telemetry changes in one fixed wall-clock minute, both muted and unmuted. The resting dial requested three frames over two simulated minutes. These counts exclude the panel’s internal scan. |
+| 3 · Browser | [Command Deck](../main/diagnostics.html) suspends hidden polling, pauses offscreen streaming and avoids a redundant 466 × 466 × 2 byte copy per animated aquarium paint. The public page loads motion only on screen. | 434,312 bytes per avoided copy, calculated. The aquarium runs in the browser. Removing a browser copy does not reclaim ESP32 RAM. |
+| 4 · Android | [The companion](../android/README.md) polls on visible Cockpit and Settings screens when configured, with Bluetooth idle. Other screens use explicit actions. | At four-second intervals, one inactive screen previously cost up to 15 requests per minute. No background battery percentage is inferred. |
+| 5 · Local voice | One radio per boot. The Nano frames push-to-talk audio as independent [IMA ADPCM blocks](../components/jr_dsp/include/jr_dsp/phone_audio.h). The phone handles recognition and inference. | 134 bytes per 16 ms instead of 512 bytes of 16-bit PCM. At eight seconds that is 67,000 vs 256,000 bytes before BLE overhead. A phone connection still needs adequate throughput. |
+
+## Board experiment
+
+The same muted board was powered from USB on the status screen. No active voice turn, capture stream or foreground task. Samples below are authenticated cockpit GETs at seconds 0, 4, 8, 12, 16 and 20. The first response can reflect the state before a poll takes effect.
+
+| Firmware ELF prefix | CPU frequency in MHz | Wi-Fi power-save level | Cockpit round trip in ms |
+| --- | --- | --- | --- |
+| `b8408276e` | 80, 240, 240, 240, 240, 240 | min, then none × 5 | 221.8, 114.8, 126.1, 137.4, 107.0, 138.9 |
+| `c887eb5a5` | 80, 80, 80, 80, 80, 80 | min × 6 | 235.0, 204.0, 204.0, 313.0, 188.0, 172.0 |
+
+A real screen change still selected 240 MHz and disabled modem sleep. After ten seconds of quiet, all six polls stayed at 80 MHz with minimum modem sleep enabled. A second run including health and levels also held 80 MHz and minimum modem sleep across all six samples. The home display passed the same six-sample check.
+
+There is a trade-off. Median cockpit response time in these short runs rose from 132 to 204 ms. Wi-Fi conditions were uncontrolled and the status display reported 1 fps before versus 2–3 fps after reboot. These readings support the policy change. They cannot predict battery life or isolate the cause of every millisecond. The image occupies 3,616,960 bytes of a 4 MiB OTA slot, leaving 577,344 bytes. After validation the largest free internal block was 25,600 bytes and free PSRAM was 4,569,924 bytes. These snapshots exclude active voice workloads.
+
+### Bluetooth handoff
+
+The physical board acknowledged the paired switch with HTTP 202. A nearby scanner detected Nano's service UUID 3.67 seconds later. With no phone connecting, the board returned to Wi-Fi after 130.64 seconds, still muted. Its OTA state was valid and its running ELF prefix matched the uploaded image. This verifies advertising and timeout recovery. The [phone test](../android/README.md) still needs a real handset.
+
+### Reproduce without sending commands
+
+Use the same host and pairing credentials as [jarvisctl](CODEX.md). Close all dashboard tabs and phone clients, let the board settle, and hold brightness, screen, privacy, Wi-Fi access point and USB state constant. Run the first command on each firmware revision. The second exercises the other two endpoints between samples. The script reports selected fields only.
+
+```sh
+python scripts/check-idle.py
+python scripts/check-idle.py --all
+```
+
+Run `bash scripts/host-tests.sh` to repeat the C and protocol tests. The sleep coordinator tests include requests arriving during the sleep caption, panel handoff, audio shutdown and IMU preparation. The [Bluetooth handoff](../main/phone.c) reserves time for the HTTP reply and uses the same admission lock as sleep. A 202 queues a transition. The voice task can refuse if a task becomes active.
+
+## Why these choices
+
+The search covered JarvisMCP, Alexandria’s paper index, Firecrawl, arXiv, implementation guides and ESP32 community reports. The shortlist favours work that applies to the existing S3 board and can be checked without replacing its panel, wake engine or battery. Several sources are preprints. Measurements from different processors are kept separate.
+
+* **Reduce idle work before changing clock policy.** Espressif describes the response-time cost of [Wi-Fi modem sleep](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-guides/low-power-mode/low-power-mode-wifi.html) and the effect of [power-management locks](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/system/power_management.html). Use the project's pinned SDK for this decision. A [community ESP32 watch report](https://www.reddit.com/r/esp32/comments/1r9bsn8/finally_fixed_my_battery_life_on_esp32s33_hours_6/) suggested deeper sleep. It is anecdotal, and an asleep Nano cannot serve a live dashboard.
+* **Spend display work on changes people see.** The [wearable AMOLED study](https://arxiv.org/abs/2503.08137) separates electronics, emission and optical losses. [Wear OS ambient guidance](https://developer.android.com/training/wearables/always-on) supports sparse updates at rest. Neither establishes that this panel can change its internal scan rate. Preserve live voice feedback, gestures, alarms and charging changes.
+* **Count bytes as well as compute.** The November 2026 [ten-device TinyML benchmark](https://arxiv.org/abs/2611.03392) found memory traffic predictive on accelerators. The S3 belongs to the unaccelerated group, so measure elapsed time and heap headroom here. An [ESP32-S3 LPWAN study](https://arxiv.org/abs/2510.24829) compares local processing and transmission. Its LTE-M, NB-IoT and LoRaWAN energy ratios do not apply to Bluetooth.
+* **Bound speech on the board.** The October 2026 [Kroko streaming ASR experiment](https://arxiv.org/abs/2610.38739) used a dual 400 MHz ESP32-P4 with 32 MB PSRAM. Even its reduced configuration occupied 19.63 MB. Keep the S3 wake word and move optional transcription to Android. [BLE loss measurements](https://pmc.ncbi.nlm.nih.gov/articles/PMC8533907/) and [Android GATT guidance](https://developer.android.com/reference/android/bluetooth/BluetoothGatt) motivate sequence checks and testing negotiated transport limits on physical phones.
+* **Stop timers at the owner.** [Page visibility](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API) and [intersection observation](https://developer.mozilla.org/en-US/docs/Web/API/Intersection_Observer_API) distinguish hidden tabs from offscreen panels. Android's [lifecycle coroutine guidance](https://developer.android.com/topic/libraries/architecture/coroutines) and [network access guidance](https://developer.android.com/develop/connectivity/network-ops/network-access-optimization) informed the foreground polling rules.
+
+## Next experiments, in order
+
+1. **Measure energy at the supply.** Use a synchronized voltage/current logger, following the [2026 HardwareX monitoring study](https://pubmed.ncbi.nlm.nih.gov/41937866/). Compare alternating old/new runs with identical battery state and a fixed display. Repeat at least three times each for quiet, polling, voice and aquarium. Record joules per minute, peak current, median and p95 input latency, and missed wakes. USB charging can mask device draw, so isolate charging before estimating runtime.
+2. **Test a real Samsung phone and a second Android vendor.** Measure negotiated MTU, missing blocks, time to first text, recognition quality, device temperature and energy per successful turn. Compare phone CPU and supported GPU backends. Keep a manual timeout and verify an interrupted clip is discarded. The emulator ran Qwen and imported Vosk. That leaves spoken transcription, phone playback and the full radio path unverified.
+3. **Profile wake-word processing end to end.** The [keyword-spotting study](https://arxiv.org/abs/2509.07051) measured preprocessing and inference together on STM32. Measure capture, resampling, feature extraction and inference separately here. Reject a saving that loses the first syllable or increases missed wakes. Keep the current wake engine until that comparison exists.

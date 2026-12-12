@@ -7,9 +7,11 @@ import argparse
 import importlib.util
 import io
 import json
+import runpy
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -223,9 +225,15 @@ class DeskCliTests(unittest.TestCase):
         )
         self.assertEqual(token, "from-env")
 
-    def test_native_keychain_is_absent_off_macos(self) -> None:
-        with patch.object(desk.sys, "platform", "win32"):
+    def test_linux_falls_back_to_host_bound_environment(self) -> None:
+        with patch.object(desk.sys, "platform", "linux"):
             self.assertIsNone(desk.MacOSKeychain().load("account"))
+
+    def test_windows_uses_the_per_user_store(self) -> None:
+        with patch.object(desk.sys, "platform", "win32"), \
+                patch.object(desk, "windows_store_load", return_value="paired") as load:
+            self.assertEqual(desk.MacOSKeychain().load("account"), "paired")
+            load.assert_called_once_with("account")
 
     def test_keychain_store_uses_stdin_not_argv(self) -> None:
         calls: list[tuple[list[str], dict[str, Any]]] = []
@@ -559,6 +567,400 @@ class FakeUrlResponse:
 
     def read(self) -> bytes:
         return b'{"ok":true}'
+
+
+class DemoDevice(FakeClient):
+    """Echo accepted Desk frames through the real readback shape."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.surface = {"active": False}
+        self.health = {
+            "privacy": True, "operator": False, "phase": "Idle",
+            "ota": {"active": False, "state": "valid"},
+            "display": {"fps": 17}, "memory": {"free_psram": 3145728},
+        }
+        self.agent_active = False
+        self.expressions = False
+        self.display = {"canvas_active": False, "canvas_ttl_ms": 0}
+
+    def get(self, path, *, token=None):
+        if path in ("/api/device/health", "/api/agent/link"):
+            self.gets.append((path, token))
+            return self.health if path.endswith("health") else {"active": self.agent_active}
+        state = super().get(path, token=token)
+        if self.expressions:
+            if path.startswith("/api/brain/outbox?"):
+                state["expressions"] = True
+            elif path == "/api/cockpit":
+                state["display"] = dict(self.display)
+        return state
+
+    def post_binary(self, path, body, *, token, timeout):
+        super().post_binary(path, body, token=token, timeout=timeout)
+        self.display.update(canvas_active=True, canvas_ttl_ms=9100)
+        return {"ok": True, "ttl_ms": 9999, "crc32": f"{zlib.crc32(body):08x}"}
+
+    def post(self, path, body, *, token=None, **kwargs):
+        super().post(path, body, token=token)
+        if path != "/api/brain/inbox" or body["seq"] != self.next_inbox_seq:
+            raise AssertionError("unexpected operation")
+        self.next_inbox_seq += 1
+        self.surface = {"active": True, "id": body["id"], "session": body["session"],
+                        **body["payload"]}
+        return {"ok": True, "accepted": True, "next_inbox_seq": self.next_inbox_seq}
+
+
+class CodexDemoTests(unittest.TestCase):
+    def setUp(self):
+        self.device = DemoDevice()
+        self.args = desk.build_parser({}).parse_args(["codex", "demo", "--json"])
+        self.keychain = FakeKeychain()
+        no_delay = patch.object(desk.time, "sleep")
+        self.delay = no_delay.start()
+        self.addCleanup(no_delay.stop)
+
+    def demo(self):
+        return desk.command_codex_demo(self.args, self.device, self.keychain, {})
+
+    def test_jarvisctl_preview_needs_neither_credentials_nor_host(self):
+        with patch.object(sys, "argv", ["jarvisctl", "codex", "demo", "--preview", "--json"]), \
+                patch.object(ctl, "host", side_effect=AssertionError), \
+                patch.object(ctl.subprocess, "call", return_value=0) as launch:
+            self.assertEqual(ctl.main(), 0)
+        args = launch.call_args.args[0][2:]
+        with patch.object(desk.MacOSKeychain, "load", side_effect=AssertionError), \
+                patch.object(desk.urllib.request.OpenerDirector, "open", side_effect=AssertionError), \
+                patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(desk.main(args), 0)
+        result = json.loads(output.getvalue())
+        self.assertTrue(result["preview"])
+        self.assertFalse(result["verified"])
+        self.assertEqual(len(result["frames"]), 4)
+        self.assertEqual([f["title"] for f in result["frames"]],
+                         ["hello", "curious", "thinking", "proud"])
+        self.delay.assert_not_called()
+
+    def test_new_demo_uses_live_readings_for_one_animated_surface(self):
+        self.device.expressions = True
+        self.delay.side_effect = lambda _: self.device.health["display"].update(fps=21)
+        result = self.demo()
+        frames = result["frames"]
+        self.assertEqual(result["readings"], {"fps_100_frames": 21, "free_psram_kib": 3072})
+        self.assertEqual([f["kind"] for f in frames], ["expression"] * 4)
+        self.assertFalse(any("FPS" in f["body"] for f in frames))
+        self.assertIn("3072 KiB", frames[2]["body"])
+        self.assertEqual(frames[-1]["body"], "Linked! What shall we build?")
+        self.assertEqual(len({(p["id"], p["session"]) for _, p, _ in self.device.posts}), 1)
+
+    def express(self, *args):
+        parsed = desk.build_parser({}).parse_args(["codex", "express", *args, "--json"])
+        return desk.command_codex_express(parsed, self.device, self.keychain, {})
+
+    def test_all_112_expression_previews_match_paired_titles(self):
+        self.device.expressions = True
+        moods = ("hello", "curious", "thinking", "happy", "proud", "oops", "sleepy", "love",
+                 "listening", "scanning", "wink", "laughing", "alert", "working", "success", "party")
+        for style in ("cyber", "vintage", "clay", "nova", "ruby", "vega", "iris"):
+            for mood in moods:
+                with self.subTest(style=style, mood=mood):
+                    args = (mood, "Testing!", "--style", style)
+                    expected = mood if style == "cyber" else f"{style}.{mood}"
+                    counts = len(self.keychain.loads), len(self.device.gets), len(self.device.posts)
+                    preview = self.express(*args, "--preview")
+                    self.assertEqual(preview["title"], expected)
+                    self.assertEqual(counts, (len(self.keychain.loads), len(self.device.gets), len(self.device.posts)))
+                    self.device.surface = {"active": False}
+                    sent = self.express(*args)
+                    self.assertTrue(sent["verified"])
+                    self.assertEqual(sent["title"], expected)
+                    self.assertEqual(self.device.posts[-1][1]["payload"], {
+                        "kind": "expression", "title": expected, "body": "Testing!", "actions": [],
+                    })
+        self.assertEqual(len(self.device.posts), 112)
+
+    def test_offline_sound_allowlist_matches_cli_expression_titles(self):
+        try:
+            cues = runpy.run_path(str(MODULE_PATH.with_name("preview-deck.py")))["expression_cues"]
+        except ModuleNotFoundError as exc:
+            if exc.name in ("PIL", "numpy"):
+                self.skipTest("offline preview requires Pillow and NumPy")
+            raise
+        titles = {desk._expression_title(style, mood)
+                  for style in desk.EXPRESSION_STYLES for mood in desk.EXPRESSIONS}
+        sample = b"RIFF0000WAVE" + bytes(40)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for title in titles:
+                (root / f"cue-{title}.wav").write_bytes(sample)
+            (root / "cue-iris.unknown.wav").write_bytes(sample)
+            self.assertEqual(set(cues(root)), titles)
+            (root / "cue-iris.party.wav").write_bytes(b"invalid")
+            with self.assertRaisesRegex(ValueError, r"iris\.party"):
+                cues(root)
+
+    def test_iris_demo_reaches_the_same_character_in_preview_and_on_wire(self):
+        argv = ["jarvisctl", "codex", "demo", "--style", "iris", "--preview", "--json"]
+        with patch.object(sys, "argv", argv), patch.object(ctl, "host", side_effect=AssertionError), \
+                patch.object(ctl.subprocess, "call", return_value=0) as launch:
+            self.assertEqual(ctl.main(), 0)
+        self.args = desk.build_parser({}).parse_args(launch.call_args.args[0][2:])
+        expected = ["iris.hello", "iris.curious", "iris.thinking", "iris.proud"]
+        self.assertEqual([f["title"] for f in self.demo()["frames"]], expected)
+        self.assertFalse(self.device.gets or self.keychain.loads)
+        self.device.expressions = True
+        self.args.preview = False
+        self.assertTrue(self.demo()["verified"])
+        self.assertEqual([p["payload"]["title"] for _, p, _ in self.device.posts], expected)
+
+    def test_styled_demo_preserves_wire_keys_through_all_four_stages(self):
+        args = ["codex", "demo", "--style", "clay", "--json"]
+        self.args = desk.build_parser({}).parse_args(args + ["--preview"])
+        expected = ["clay.hello", "clay.curious", "clay.thinking", "clay.proud"]
+        self.assertEqual([f["title"] for f in self.demo()["frames"]], expected)
+        self.assertEqual(self.device.gets, [])
+        self.assertEqual(self.keychain.loads, [])
+        self.args = desk.build_parser({}).parse_args(args)
+        with self.assertRaisesRegex(desk.DeskError, "firmware"):
+            self.demo()
+        self.assertEqual(self.device.posts, [], "legacy progress cards cannot show the requested style")
+        self.device.expressions = True
+        self.assertTrue(self.demo()["verified"])
+        posts = [p for _, p, _ in self.device.posts]
+        self.assertEqual([p["payload"]["title"] for p in posts], expected)
+        self.assertEqual([p["type"] for p in posts], ["surface.present"] + ["surface.update"] * 3)
+        self.assertEqual(len({(p["id"], p["session"]) for p in posts}), 1)
+
+    def test_mood_and_caption_bounds_are_offline(self):
+        for mood in desk.EXPRESSIONS:
+            result = self.express(mood, "a" * 32, "--ttl", "30", "--preview")
+            self.assertEqual((result["title"], result["ttl_ms"]), (mood, 30000))
+        for args in (("Happy",), ("clay.happy",), ("love", "--style", "Clay"),
+                     ("iris.hello",), ("wink", "--style", "Iris"),
+                     ("hello", "--style", "retro"), ("oops", "--ttl", "1"), ("oops", "--ttl", "31"),
+                     ("love", "x" * 33), ("proud", "Nice ♥"), ("love", "hi;"),
+                     ("proud", "https://example.org"), ("oops", "hi\n")):
+            with self.subTest(args=args), self.assertRaises(desk.DeskError):
+                self.express(*args)
+        self.assertEqual(self.keychain.loads, [])
+        self.assertEqual(self.device.gets, [])
+
+    def test_expression_wire_contract_and_readback(self):
+        self.device.expressions = True
+        self.assertTrue(self.express("love", "--ttl", "2")["verified"])
+        [(path, frame, token)] = self.device.posts
+        self.assertEqual((path, token), ("/api/brain/inbox", "keychain-token"))
+        self.assertEqual((frame["seq"], frame["type"], frame["ttl_ms"]), (7, "surface.present", 2000))
+        self.assertEqual(frame["payload"], {"kind": "expression", "title": "love",
+                                            "body": "", "actions": []})
+        self.device.surface = {"active": False}
+        post = self.device.post
+        def changed(*args, **kwargs):
+            reply = post(*args, **kwargs)
+            self.device.surface["body"] = "Not ours"
+            return reply
+        with patch.object(self.device, "post", side_effect=changed) as send:
+            with self.assertRaisesRegex(desk.DeskError, "changed"):
+                self.express("happy", "09 Aa-_.:/?!+,'()&%")
+            send.assert_called_once()
+
+    def test_no_reactions_over_a_busy_or_legacy_display(self):
+        with self.assertRaisesRegex(desk.DeskError, "firmware"):
+            self.express("proud")
+        self.device.expressions = True
+        for flag in ("canvas_active", "choices_active", "gist_active"):
+            with self.subTest(flag=flag), patch.dict(self.device.display, {flag: True}):
+                with self.assertRaises(desk.DeskError):
+                    self.express("hello")
+                with self.assertRaises(desk.DeskError):
+                    self.demo()
+        self.assertEqual(self.device.posts, [])
+
+    def test_muted_device_uses_one_short_lived_card_and_reads_it_back(self):
+        self.delay.side_effect = lambda _: self.device.health["display"].update(fps=19)
+        result = self.demo()
+        self.assertTrue(result["verified"])
+        self.assertNotIn("keychain-token", json.dumps(result))
+        self.assertEqual(result["frames"][-1]["body"], "19 FPS / 3072 KiB PSRAM free")
+        posts = [body for _, body, _ in self.device.posts]
+        self.assertEqual([p["type"] for p in posts], ["surface.present"] + ["surface.update"] * 3)
+        self.assertEqual([p["seq"] for p in posts], [7, 8, 9, 10])
+        self.assertEqual(len({(p["session"], p["id"]) for p in posts}), 1)
+        self.assertEqual([p["payload"]["kind"] for p in posts], ["progress"] * 3 + ["result"])
+        self.assertEqual([p["payload"]["body"].split()[0] for p in posts[:3]], ["25%", "50%", "75%"])
+        for path, p, token in self.device.posts:
+            self.assertEqual((path, token), ("/api/brain/inbox", "keychain-token"))
+            self.assertEqual(p["payload"]["actions"], [])
+            self.assertTrue(1000 <= p["ttl_ms"] <= 10000)
+        self.assertEqual(self.device.gets.count((desk.outbox_path(desk.MAX_CURSOR), "keychain-token")), 5)
+        self.assertTrue(self.device.health["privacy"])
+
+    def test_unpaired_demo_never_contacts_device(self):
+        self.keychain.value = None
+        with self.assertRaisesRegex(desk.DeskError, "no Desk token"):
+            self.demo()
+        self.assertEqual(self.device.gets, [])
+        self.assertEqual(self.device.posts, [])
+
+    def test_interrupted_demo_does_not_dismiss_or_release(self):
+        self.delay.side_effect = KeyboardInterrupt
+        with patch.object(desk, "DeviceClient", return_value=self.device), \
+                patch.object(desk, "MacOSKeychain", return_value=self.keychain), \
+                patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(desk.main(["codex", "demo", "--json"]), 130)
+        self.assertEqual([p["type"] for _, p, _ in self.device.posts], ["surface.present"])
+        self.assertEqual(self.device.posts[0][1]["ttl_ms"], 8000)
+
+    def test_no_write_over_owner_consent_or_invalid_health(self):
+        for change in ({"operator": True}, {"phase": "Thinking"},
+                       {"ota": {"active": False, "state": "pending-verify"}},
+                       {"ota": {"active": True, "state": "valid"}},
+                       {"display": {"fps": True}}, {"memory": {}}):
+            with self.subTest(change=change), patch.dict(self.device.health, change):
+                with self.assertRaises(desk.DeskError):
+                    self.demo()
+        self.device.agent_active = True
+        with self.assertRaises(desk.DeskError):
+            self.demo()
+        self.device.agent_active = False
+        self.device.surface = {"active": True, "kind": "consent"}
+        with self.assertRaises(desk.DeskError):
+            self.demo()
+        self.assertEqual(self.device.posts, [])
+
+    def test_no_conflict_retry_or_cleanup_of_newer_owner(self):
+        with patch.object(self.device, "post", side_effect=desk.DeskError(
+                "http_error", "busy", http_status=409)) as post:
+            with self.assertRaises(desk.DeskError):
+                self.demo()
+            post.assert_called_once()
+        self.delay.side_effect = lambda _: self.device.health.update(operator=True)
+        with self.assertRaises(desk.DeskError):
+            self.demo()
+        self.assertEqual(len(self.device.posts), 1)
+
+    def test_card_must_match_even_on_last_readback(self):
+        post = self.device.post
+
+        def replace_result(path, body, **kwargs):
+            reply = post(path, body, **kwargs)
+            if body["payload"]["kind"] == "result":
+                self.device.surface["session"] = "another-client"
+            return reply
+
+        with patch.object(self.device, "post", side_effect=replace_result):
+            with self.assertRaisesRegex(desk.DeskError, "changed"):
+                self.demo()
+        self.assertEqual(len(self.device.posts), 4)
+
+
+@unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow not installed")
+class CodexImageTests(unittest.TestCase):
+    def setUp(self):
+        from PIL import Image
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.photo = Path(folder.name) / "private.png"
+        img = Image.new("RGBA", (200, 100), "red")
+        img.paste("blue", (100, 0, 200, 100))
+        img.paste((0, 255, 0, 0), (97, 47, 103, 53))
+        exif = Image.Exif()
+        exif[274] = 6  # rotate right
+        exif[270] = "private description"
+        img.save(self.photo, exif=exif)
+        self.device = DemoDevice()
+        self.device.expressions = True
+        self.keychain = FakeKeychain()
+
+    def photo_command(self, *args):
+        parsed = desk.build_parser({}).parse_args(["codex", "image", str(self.photo), *args, "--json"])
+        return desk.command_codex_image(parsed, self.device, self.keychain, {})
+
+    def test_offline_preview_is_exact_round_metadata_free_wire_image(self):
+        from PIL import Image
+        dest = self.photo.with_name("round.png")
+        result = self.photo_command("--preview", "--save-preview", str(dest))
+        self.assertFalse(result["verified"])
+        self.assertNotIn("private", json.dumps(result))
+        with Image.open(dest) as img:
+            self.assertEqual(img.size, (466, 466))
+            self.assertFalse(img.info)
+            self.assertEqual(img.getpixel((0, 0)), (0, 0, 0))
+            self.assertEqual(img.getpixel((233, 90)), (255, 0, 0))
+            self.assertEqual(img.getpixel((233, 350)), (0, 0, 255))
+            self.assertEqual(img.getpixel((233, 233)), (0, 0, 0))
+        with self.assertRaisesRegex(desk.DeskError, "already exists"):
+            self.photo_command("--preview", "--save-preview", str(self.photo))
+        raw = send_canvas.to_rgb565(str(self.photo))
+        self.assertEqual(result["crc32"], f"{zlib.crc32(raw):08x}")
+        self.assertEqual(self.keychain.loads, [])
+        self.assertEqual(self.device.gets, [])
+
+    def test_reject_invalid_files_before_pairing(self):
+        from PIL import Image
+        self.photo.write_bytes(b"not an image")
+        for path in ("https://example.org/example.jpg", "//host/photo.jpg", str(self.photo)):
+            with self.subTest(path=path):
+                parsed = desk.build_parser({}).parse_args(["codex", "image", path, "--json"])
+                with self.assertRaises(desk.DeskError):
+                    desk.command_codex_image(parsed, self.device, self.keychain, {})
+        Image.new("RGB", (10, 20)).save(self.photo, format="GIF")
+        with self.assertRaises(desk.DeskError):
+            self.photo_command()
+        other = Image.new("RGB", (10, 20), "white")
+        Image.new("RGB", (10, 20)).save(self.photo, save_all=True, append_images=[other])
+        with self.assertRaises(desk.DeskError):
+            self.photo_command()
+        self.assertEqual(self.keychain.loads, [])
+        self.assertEqual(self.device.gets, [])
+
+    def test_jpeg_and_webp_use_the_same_preview_pipeline(self):
+        from PIL import Image, features
+        for kind in ("JPEG", "WEBP"):
+            if kind == "WEBP" and not features.check("webp"):
+                continue
+            with self.subTest(kind=kind):
+                self.photo = self.photo.with_suffix("." + kind.lower())
+                Image.new("RGB", (40, 25), "green").save(self.photo)
+                result = self.photo_command("--preview")
+                self.assertEqual(result["bytes"], 434312)
+                self.assertEqual(result["crc32"], f"{zlib.crc32(send_canvas.to_rgb565(str(self.photo))):08x}")
+        self.assertEqual(self.device.gets, [])
+
+    def test_canvas_receipt_and_expiry(self):
+        with patch.object(self.device, "post_binary", wraps=self.device.post_binary) as send:
+            result = self.photo_command("--ttl", "10")
+        self.assertTrue(result["verified"])
+        self.assertEqual(self.device.binary_posts, [
+            ("/api/display/canvas?ttl=10000&idle=1", 434312, "keychain-token")])
+        frame = send.call_args.args[1]
+        pos = (90 * 466 + 233) * 2
+        self.assertEqual(frame[pos:pos + 2], b"\x00\xf8")
+        self.assertEqual(result["crc32"], f"{zlib.crc32(frame):08x}")
+        self.assertEqual(self.device.posts, [])
+        self.assertTrue(all(token == "keychain-token" for _, token in self.device.gets))
+
+    def test_no_upload_or_retry_on_busy_conflict_or_failed_readback(self):
+        self.device.display["canvas_active"] = True
+        with self.assertRaises(desk.DeskError):
+            self.photo_command()
+        self.device.display["canvas_active"] = False
+        self.device.surface = {"active": True, "kind": "consent"}
+        with self.assertRaises(desk.DeskError):
+            self.photo_command()
+        self.device.surface = {"active": False}
+        self.assertEqual(self.device.binary_posts, [])
+        crc = self.photo_command("--preview")["crc32"]
+        for receipt in (desk.DeskError("busy", "panel busy", http_status=409),
+                        {"ok": True, "crc32": "wrong", "ttl_ms": 10000},
+                        {"ok": True, "crc32": crc, "ttl_ms": 30001},
+                        {"ok": True, "crc32": crc, "ttl_ms": 10000}):
+            with self.subTest(receipt=receipt), patch.object(
+                    self.device, "post_binary", side_effect=[receipt]) as send:
+                with self.assertRaises(desk.DeskError):
+                    self.photo_command()
+                send.assert_called_once()
+        self.assertEqual(self.device.posts, [])
 
 
 class JarvisCtlAuthTests(unittest.TestCase):
@@ -1068,6 +1470,14 @@ class CodexAndWorkbenchTests(unittest.TestCase):
         self.assertNotIn("http", s.lower())
         self.assertNotIn("<", s)
         self.assertIn("Deploy", s)
+
+    def test_ask_consent_rejects_unsafe_actions_before_connecting(self) -> None:
+        with patch.object(ctl, "get_json") as read, patch.object(sys, "stderr", io.StringIO()):
+            for choices in ["Allow,Deny", "deny=Allow,allow=Deny", "Yes,No", "Deny"]:
+                with self.assertRaises(SystemExit) as failure:
+                    ctl.cmd_ask(["Apply?", "--consent", "--choices", choices])
+                self.assertEqual(failure.exception.code, 2)
+            read.assert_not_called()
 
     def test_ask_consent_wait_allow_deny_and_timeout(self) -> None:
         posted: list[dict[str, Any]] = []

@@ -328,6 +328,7 @@ unsigned device_declared_tools(void)
     const bool gateway = device_gateway_usable();
     unsigned n = 0U;
     for (uint32_t i = 0U; i < DEVICE_TOOL_DECL_COUNT; ++i) {
+        if (!app_auto_depth() && strcmp(s_device_tool_fns[i].name, "second_opinion") == 0) continue;
         if (gateway || !jr_tool_needs_gateway(s_device_tool_fns[i].name)) {
             ++n;
         }
@@ -614,6 +615,7 @@ void activity_note_tool(const char *tool_name, const char *args_json)
         else if (strcmp(tool_name, "set_glass") == 0) kind = "GLASS";
         else if (strcmp(tool_name, "device_status") == 0) kind = "STATUS";
         else if (strcmp(tool_name, "show_gist") == 0) kind = "GIST";
+        else if (strcmp(tool_name, "second_opinion") == 0) kind = "REASON";
         else if (strcmp(tool_name, "aquarium") == 0) kind = "REEF";
     }
     if (kind != NULL) {
@@ -2190,9 +2192,15 @@ bool device_try_local_tool(const jr_command_t *cmd)
             app_aquarium_set_active(false);
             jr_mood_poke_awake(&s_mood, now_ms);
         } else if (strcasecmp(action, "feed") == 0) {
-            const uint8_t fed = app_aquarium_feed(233U, 180U, false);
-            jr_mood_poke_awake(&s_mood, now_ms);
-            (void)snprintf(extra, sizeof extra, "\"fed\":%u,", (unsigned)fed);
+            const int fed = app_aquarium_feed(233U, 180U, false);
+            if (fed < 0) {
+                ok_call = false;
+                slot->status = JR_TOOL_STATUS_INTERNAL_ERROR;
+                (void)snprintf(out, cap, "{\"error\":{\"code\":\"aquarium_busy\"}}");
+            } else {
+                jr_mood_poke_awake(&s_mood, now_ms);
+                (void)snprintf(extra, sizeof extra, "\"fed\":%d,", fed);
+            }
         } else if (strcasecmp(action, "clean") == 0) {
             app_aquarium_clean();
             jr_mood_poke_awake(&s_mood, now_ms);
@@ -2364,7 +2372,9 @@ void device_tool_drain_results(jr_app_t *a, uint64_t now)
         }
         device_tool_record_result(result->name, result->status, result->duration_ms,
                                   result->http_status);
-        device_gateway_note_result(result->status);
+        if (strcmp(result->name, "second_opinion") != 0) {
+            device_gateway_note_result(result->status);
+        }
         if (result->status == JR_TOOL_STATUS_CANCELLED) {
             atomic_fetch_add(&s_tool_diag.cancelled, 1U);
             memset(result, 0, sizeof(*result));
@@ -2496,7 +2506,7 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
         secure_zero(note, sizeof(note));
         return true;
     }
-    if (s_tool_consent.active || s_brain_surface.local_owned) {
+    if (atomic_load(&s_ota_active) || s_tool_consent.active || s_brain_surface.local_owned) {
         xSemaphoreGive(s_brain_lock);
         device_tool_queue_error(
             cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
@@ -2513,7 +2523,7 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
     atomic_store(&s_touch_challenge_cancel_requested, false);
     atomic_store(&s_touch_challenge_active, false);
     atomic_store(&s_touch_challenge_restore_ms, 0U);
-    s_ui_shade_open = false;
+    jr_display_nav_shade(false);
     if (jr_display_set_test_pattern(JR_DISPLAY_TEST_OFF) != ESP_OK) {
         xSemaphoreGive(s_brain_lock);
         device_tool_queue_error(

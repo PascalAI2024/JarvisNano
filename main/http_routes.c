@@ -10,6 +10,8 @@
  * handlers use stay static here.
  */
 #include "app.h"
+#include "request_timing.h"
+#include "esp_rom_crc.h"
 #include "jr_dsp/audio_power.h"
 #include "jr_probe/gpio_probe.h"
 #include "esp_core_dump.h"
@@ -167,7 +169,7 @@ static esp_err_t diag_get_handler(httpd_req_t *req)
         voice_armed ? "true" : "false",
         atomic_load(&s_voice_privacy_paused) ? "true" : "false",
         (unsigned)auto_idle_ms,
-        s_ui_shade_open ? "true" : "false",
+        jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_SHADE ? "true" : "false",
         atomic_load(&s_audio_diag_requested) ? "true" : "false",
         audio_diag_running ? "true" : "false",
         (unsigned long long)now,
@@ -1433,7 +1435,9 @@ static esp_err_t voiceperf_handler(httpd_req_t *req)
         }
         int bench = 0;
         (void)query_int(req, "bench", &bench);
-        if (bench == 1) {
+        /* A repeated POST while either worker is running joins the same
+         * sample. Both workers publish their results before clearing pending. */
+        if (bench == 1 && !atomic_load(&s_aec_bench_req) && !jr_wake_bench_pending()) {
             atomic_store(&s_aec_bench_have, false);
             atomic_store(&s_aec_bench_req, true);
             jr_wake_bench_request();
@@ -1467,6 +1471,7 @@ static esp_err_t voiceperf_handler(httpd_req_t *req)
             (unsigned)(atomic_load(&c->iter_max_us) / 100U % 10U),
             (unsigned)(atomic_load(&c->read_sum_us) / d));
     }
+    const bool pending = atomic_load(&s_aec_bench_req) || jr_wake_bench_pending();
     uint32_t wmean = 0, wmax = 0;
     const bool wbench = jr_wake_bench_result(&wmean, &wmax);
     n += snprintf(buf + n, buf_cap - (size_t)n,
@@ -1486,7 +1491,7 @@ static esp_err_t voiceperf_handler(httpd_req_t *req)
         (unsigned)jr_wake_detect_max_us(), (unsigned)jr_wake_dropped(),
         (unsigned)jr_wake_stale_hits(), (unsigned)jr_wake_detections(),
         (unsigned)jr_wake_stack_free(),
-        (atomic_load(&s_aec_bench_req) || jr_wake_bench_pending()) ? "true" : "false",
+        pending ? "true" : "false",
         atomic_load(&s_aec_bench_cpu_mhz),
         wbench ? (int)wmean : -1, wbench ? (int)wmax : -1,
         atomic_load(&s_aec_bench_have) ? atomic_load(&s_aec_bench_mean_us) : -1,
@@ -1647,7 +1652,8 @@ static esp_err_t device_health_handler(httpd_req_t *req)
         "\"audio_power\":{\"mic\":%s,\"adc\":%s,\"dac\":%s,\"pa\":%s,"
         "\"reads\":%u,\"silent\":%u,\"failures\":%u,\"gain_failures\":%u},"
         "\"memory\":{\"largest_internal\":%u,\"free_psram\":%u},"
-        "\"transport\":{\"would_block\":%u,\"drops\":%u,\"deaths\":%u},"
+        "\"transport\":{\"model\":\"%s\",\"setups\":%u,"
+        "\"would_block\":%u,\"drops\":%u,\"deaths\":%u},"
         "\"playback\":{\"underruns\":%u,\"max_gap_ms\":%u,"
         "\"low_water_ms\":%d,\"dac_failures\":%u,\"replies\":%u,"
         "\"prerolls\":%u,\"preroll_short\":%u,\"preroll_ms\":%d,"
@@ -1680,6 +1686,7 @@ static esp_err_t device_health_handler(httpd_req_t *req)
         (unsigned)audio_power.hardware_reads, (unsigned)audio_power.silent_frames,
         (unsigned)audio_power.failures, (unsigned)audio_power.gain_failures,
         (unsigned)largest, (unsigned)free_psram,
+        s_app.cfg.model, (unsigned)atomic_load(&s_gemini_setups),
         (unsigned)s_app.client.live.tx_would_block,
         (unsigned)s_app.client.live.tx_drops,
         (unsigned)snapshot->deaths,
@@ -1715,6 +1722,26 @@ static esp_err_t device_health_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_send(req, body, n);
     return ESP_OK;
+}
+
+static esp_err_t voice_depth_handler(httpd_req_t *req)
+{
+    if (!control_intent_required(req) || !agent_require_auth(req)) return ESP_OK;
+    char mode[12];
+    if (!query_str(req, "mode", mode, sizeof mode) ||
+        (strcmp(mode, "auto") != 0 && strcmp(mode, "fast") != 0)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "use ?mode=auto or ?mode=fast");
+    }
+    const bool enable = strcmp(mode, "auto") == 0;
+    if (enable && (!s_app.cfg.model || strcmp(s_app.cfg.model, "models/gemini-4-live") != 0)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Auto requires Gemini 4 Live");
+    }
+    /* Never reconnect or arm the microphone for a preference change. */
+    atomic_store(&s_consult_enabled, enable);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, enable ? "{\"ok\":true,\"auto\":true}" :
+                                            "{\"ok\":true,\"auto\":false}");
 }
 
 static esp_err_t voice_control_handler(httpd_req_t *req)
@@ -2565,6 +2592,37 @@ static esp_err_t aquarium_get_handler(httpd_req_t *req)
 /* POST /api/aquarium — control-gated actions:
  * ?action=open|close|feed|clean|shake|biome|add|remove
  * with optional biome=, species=, name=, idx=. */
+/* The legacy feed action has no coordinates. A mirror tap must supply both
+ * pixel indices exactly once, inside the 466 px circular glass. */
+static bool aquarium_feed_point(const char *query, uint16_t *x, uint16_t *y, bool *targeted)
+{
+    unsigned seen = 0;
+    for (const char *key = query; *key; ) {
+        const char *end = strchr(key, '&');
+        if (!end) end = key + strlen(key);
+        const bool is_x = *key == 'x' || *key == 'X';
+        if ((is_x || *key == 'y' || *key == 'Y') && (key + 1 == end || key[1] == '=')) {
+            const unsigned bit = is_x ? 1U : 2U;
+            if ((seen & bit) || end - key < 3 || end - key > 5) return false;
+            unsigned value = 0;
+            for (const char *p = key + 2; p < end; ++p) {
+                if (*p < '0' || *p > '9') return false;
+                value = value * 10U + (unsigned)(*p - '0');
+            }
+            if (value >= 466U) return false;
+            if (bit == 1U) *x = (uint16_t)value;
+            else *y = (uint16_t)value;
+            seen |= bit;
+        }
+        key = *end ? end + 1 : end;
+    }
+    *targeted = seen != 0;
+    if (!seen) return true;
+    if (seen != 3U) return false;
+    const int dx = 2 * *x - 465, dy = 2 * *y - 465;
+    return dx * dx + dy * dy <= 466 * 466;
+}
+
 static esp_err_t aquarium_post_handler(httpd_req_t *req)
 {
     if (!agent_require_auth(req) || !control_intent_required(req)) {
@@ -2589,7 +2647,24 @@ static esp_err_t aquarium_post_handler(httpd_req_t *req)
     } else if (strcasecmp(act, "close") == 0) {
         app_aquarium_set_active(false);
     } else if (strcasecmp(act, "feed") == 0) {
-        (void)app_aquarium_feed(233U, 180U, false);
+        uint16_t x = 233U, y = 180U;
+        bool targeted;
+        if (!aquarium_feed_point(q, &x, &y, &targeted)) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid aquarium coordinates");
+            return ESP_OK;
+        }
+        if (targeted && (!app_aquarium_is_active() || !jr_display_aquarium_visible())) {
+            httpd_resp_set_status(req, "409 Conflict");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"aquarium not visible\"}");
+            return ESP_OK;
+        }
+        if (app_aquarium_feed(x, y, targeted) < 0) {
+            httpd_resp_set_status(req, "503 Service Unavailable");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"aquarium busy\"}");
+            return ESP_OK;
+        }
     } else if (strcasecmp(act, "clean") == 0) {
         app_aquarium_clean();
     } else if (strcasecmp(act, "shake") == 0) {
@@ -3008,7 +3083,7 @@ static esp_err_t touch_status_handler(httpd_req_t *req)
         (unsigned)atomic_load(&s_touch_last_y),
         atomic_load(&s_touch_last_dx), atomic_load(&s_touch_last_dy),
         (unsigned)atomic_load(&s_touch_last_duration_ms),
-        s_ui_shade_open ? "true" : "false",
+        jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_SHADE ? "true" : "false",
         atomic_load(&s_touch_challenge_start_requested) ? "true" : "false",
         active ? "true" : "false", verified ? "true" : "false",
         verified ? "physical_human_challenge" :
@@ -3077,7 +3152,7 @@ static esp_err_t ui_shade_control_handler(httpd_req_t *req)
                             "?action=open|close|toggle");
         return ESP_OK;
     }
-    bool open = atomic_load(&s_ui_shade_open);
+    bool open = jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_SHADE;
     if (strcmp(action, "open") == 0) {
         open = true;
     } else if (strcmp(action, "close") == 0) {
@@ -3089,7 +3164,8 @@ static esp_err_t ui_shade_control_handler(httpd_req_t *req)
                             "?action=open|close|toggle");
         return ESP_OK;
     }
-    atomic_store(&s_ui_shade_open, open);
+    jr_display_nav_shade(open);
+    if (open) atomic_store(&s_glass_poke_req, true);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_sendstr(req, open
@@ -3216,7 +3292,7 @@ static esp_err_t pairing_claim_handler(httpd_req_t *req)
     atomic_store(&s_pairing_claim_until_ms, 0U);
     atomic_store(&s_pairing_claim_code, 0U);
     atomic_store(&s_pairing_claim_attempts, 0U);
-    s_ui_shade_open = false;
+    jr_display_nav_shade(false);
     if (VOICE_ALWAYS_READY) {
         atomic_store(&s_voice_control_request, VOICE_CONTROL_RESUME);
     }
@@ -3261,7 +3337,6 @@ static esp_err_t pairing_claim_handler(httpd_req_t *req)
 
 static bool pairing_token_required(httpd_req_t *req)
 {
-    http_note_activity();
     static const char *header = "X-JarvisNano-Token";
     size_t length = httpd_req_get_hdr_value_len(req, header);
     if (length == 0U || length >= JR_CFG_PAIRING_TOKEN_CAP) {
@@ -3289,14 +3364,14 @@ static bool pairing_token_required(httpd_req_t *req)
             : "{\"ok\":false,\"error\":\"pairing not initialised\"}");
         return false;
     }
+    if (http_needs_boost(req->method == HTTP_GET, req->uri)) http_note_activity();
     return true;
 }
 
 static bool agent_require_auth(httpd_req_t *req)
 {
-    http_note_activity();
 #if JR_DEV_OPEN_DIAGNOSTICS
-    (void)req;
+    if (http_needs_boost(req->method == HTTP_GET, req->uri)) http_note_activity();
     return true;
 #else
     return pairing_token_required(req);
@@ -3562,6 +3637,7 @@ static bool brain_surface_kind_parse(const char *name,
     else if (strcmp(name, "result") == 0) *out = JR_DISPLAY_SURFACE_RESULT;
     else if (strcmp(name, "choice") == 0) *out = JR_DISPLAY_SURFACE_CHOICE;
     else if (strcmp(name, "consent") == 0) *out = JR_DISPLAY_SURFACE_CONSENT;
+    else if (strcmp(name, "expression") == 0) *out = JR_DISPLAY_SURFACE_EXPRESSION;
     else return false;
     return true;
 }
@@ -3573,29 +3649,36 @@ static const char *brain_surface_kind_name(jr_display_surface_kind_t kind)
     case JR_DISPLAY_SURFACE_RESULT:   return "result";
     case JR_DISPLAY_SURFACE_CHOICE:   return "choice";
     case JR_DISPLAY_SURFACE_CONSENT:  return "consent";
+    case JR_DISPLAY_SURFACE_EXPRESSION: return "expression";
     case JR_DISPLAY_SURFACE_NOTICE:
     default:                          return "notice";
     }
+}
+
+/* Called with s_brain_lock held, including during OTA admission. */
+static void brain_surface_expire_locked(uint32_t now)
+{
+    if (!s_brain_surface.active ||
+        (int32_t)(now - s_brain_surface.expires_ms) < 0) {
+        return;
+    }
+    if (s_brain_surface.local_owned && s_tool_consent.active) {
+        device_tool_resolve_consent_locked(TOOL_CONSENT_TIMEOUT);
+        return;
+    }
+    /* Brain state and the glass compositor are one transaction. Keep
+     * the lock order brain -> display everywhere so a newer present
+     * cannot be erased by an older deferred dismiss. */
+    jr_display_surface_dismiss();
+    s_brain_surface.active = false;
+    configASSERT(!jr_display_surface_is_active());
 }
 
 void brain_surface_expire(uint32_t now)
 {
     if (s_brain_lock != NULL &&
         xSemaphoreTake(s_brain_lock, 0) == pdTRUE) {
-        if (s_brain_surface.active &&
-            (int32_t)(now - s_brain_surface.expires_ms) >= 0) {
-            if (s_brain_surface.local_owned && s_tool_consent.active) {
-                device_tool_resolve_consent_locked(TOOL_CONSENT_TIMEOUT);
-                xSemaphoreGive(s_brain_lock);
-                return;
-            }
-            /* Brain state and the glass compositor are one transaction. Keep
-             * the lock order brain -> display everywhere so a newer present
-             * cannot be erased by an older deferred dismiss. */
-            jr_display_surface_dismiss();
-            s_brain_surface.active = false;
-            configASSERT(!jr_display_surface_is_active());
-        }
+        brain_surface_expire_locked(now);
         xSemaphoreGive(s_brain_lock);
     }
 }
@@ -3622,19 +3705,20 @@ bool brain_surface_is_consent_active(void)
 /* Glass 3.7: Commit ALLOW (action_index == 1) after a deliberate 0.8s physical
  * hold on a CONSENT card. Handles BOTH local tool consent and remote Codex
  * surface.action outbox events. */
-bool brain_surface_commit_consent_allow(uint32_t now, uint32_t emitted_ms)
+bool brain_surface_commit_consent_allow(uint32_t now, uint32_t emitted_ms, uint32_t token)
 {
     if (s_brain_lock == NULL ||
         xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return false;
     }
     bool committed = false;
-    if (s_brain_surface.active &&
+    if (token && token == jr_display_consent_token(emitted_ms) &&
+        s_brain_surface.active &&
         (int32_t)(now - s_brain_surface.expires_ms) < 0 &&
         s_brain_surface.view.kind == JR_DISPLAY_SURFACE_CONSENT &&
         s_brain_surface.view.action_count == 2U) {
         if (s_brain_surface.local_owned) {
-            if (emitted_ms >= s_tool_consent.presented_ms) {
+            if ((int32_t)(emitted_ms - s_tool_consent.presented_ms) >= 0) {
                 device_tool_resolve_consent_locked(TOOL_CONSENT_ALLOW);
                 committed = true;
             } else {
@@ -3693,8 +3777,12 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
         const bool is_consent_pair =
             s_brain_surface.view.kind == JR_DISPLAY_SURFACE_CONSENT &&
             s_brain_surface.view.action_count == 2U;
+        if (is_consent_pair && (!physical || !jr_display_consent_token(emitted_ms))) {
+            xSemaphoreGive(s_brain_lock);
+            return true;
+        }
         if (s_brain_surface.local_owned) {
-            if (!physical || emitted_ms < s_tool_consent.presented_ms) {
+            if (!physical || (int32_t)(emitted_ms - s_tool_consent.presented_ms) < 0) {
                 ESP_LOGW(TAG, "consent ignored non-physical/stale tap");
                 xSemaphoreGive(s_brain_lock);
                 return true;
@@ -3820,7 +3908,6 @@ void panic_home_clear_glass(void)
     desk_mode_request_async(&normal_req);
     jr_display_desk_mode_set(0U, 0U, 0U, 0U, 0U, 0U, 4U, false, "");
     jr_display_nav_home();
-    s_ui_shade_open = false;
     s_watch_peek_until_ms = 0U;
     s_hold_start_ms = 0U;
     jr_display_commit_ring(0U);
@@ -4304,8 +4391,12 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
             brain_surface_kind_parse(kind->valuestring, &next.view.kind) &&
             brain_render_text_safe(title->valuestring,
                                    JR_DISPLAY_SURFACE_TITLE_CAP, true) &&
-            brain_render_text_safe(body->valuestring,
-                                   JR_DISPLAY_SURFACE_BODY_CAP, true);
+            (next.view.kind == JR_DISPLAY_SURFACE_EXPRESSION
+                ? (jr_display_expression_valid(title->valuestring) &&
+                   ttl_ms->valueint >= 2000 && ttl_ms->valueint <= 30000 &&
+                   (!body->valuestring[0] ||
+                    brain_render_text_safe(body->valuestring, JR_DISPLAY_EXPRESSION_CAP, true)))
+                : brain_render_text_safe(body->valuestring, JR_DISPLAY_SURFACE_BODY_CAP, true));
         cJSON *action = NULL;
         cJSON_ArrayForEach(action, actions) {
             cJSON *action_id = cJSON_GetObjectItemCaseSensitive(action, "id");
@@ -4333,10 +4424,15 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
         }
         if (valid) {
             if (next.view.kind == JR_DISPLAY_SURFACE_CONSENT) {
-                valid = next.view.action_count == 2U;
+                valid = next.view.action_count == 2U &&
+                    strcasecmp(next.action_ids[0], "deny") == 0 &&
+                    strcasecmp(next.action_ids[1], "allow") == 0 &&
+                    strcasecmp(next.view.action_labels[0], "deny") == 0 &&
+                    strcasecmp(next.view.action_labels[1], "allow") == 0;
             } else if (next.view.kind == JR_DISPLAY_SURFACE_CHOICE) {
                 valid = next.view.action_count >= 2U;
-            } else if (next.view.kind == JR_DISPLAY_SURFACE_PROGRESS) {
+            } else if (next.view.kind == JR_DISPLAY_SURFACE_PROGRESS ||
+                       next.view.kind == JR_DISPLAY_SURFACE_EXPRESSION) {
                 valid = next.view.action_count == 0U;
             }
         }
@@ -4383,6 +4479,20 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
             "{\"ok\":false,\"error\":\"physical consent owns panel\"}");
         return ESP_OK;
     }
+    /* Reactions are decorative. Even a sequence-valid present must not
+     * replace a decision, work in flight, another session or a live turn. */
+    if (present && next.view.kind == JR_DISPLAY_SURFACE_EXPRESSION &&
+        (jr_display_canvas_active() || app_voice_turn_busy() || atomic_load(&s_ota_active) ||
+         jr_display_choices_active() || jr_timer_any_ringing(&s_timers) ||
+         (s_brain_surface.active && (!update ||
+          s_brain_surface.view.kind == JR_DISPLAY_SURFACE_CONSENT ||
+          s_brain_surface.view.kind == JR_DISPLAY_SURFACE_CHOICE)))) {
+        xSemaphoreGive(s_brain_lock);
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"panel busy\"}");
+        return ESP_OK;
+    }
     uint32_t expected = s_brain_inbox_seq_hwm + 1U;
     if (envelope_seq != expected) {
         xSemaphoreGive(s_brain_lock);
@@ -4425,6 +4535,9 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
     }
     s_brain_inbox_seq_hwm = envelope_seq;
     s_brain_last_seen_ms = now;
+    const bool new_expression = present && next.view.kind == JR_DISPLAY_SURFACE_EXPRESSION &&
+        (!update || s_brain_surface.view.kind != next.view.kind ||
+         strcmp(s_brain_surface.view.title, next.view.title) != 0);
     if (present) {
         s_brain_surface = next;
     } else {
@@ -4436,7 +4549,9 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
 
     if (present) {
         atomic_store(&s_glass_poke_req, true);
-        if (!update) {
+        if (new_expression) {
+            app_play_expression(next.view.title);
+        } else if (!update && next.view.kind != JR_DISPLAY_SURFACE_EXPRESSION) {
             app_play_soft_cue(JR_CUE_MODE);
         }
     }
@@ -4502,7 +4617,7 @@ static esp_err_t brain_outbox_handler(httpd_req_t *req)
     }
     int n = snprintf(body, 3072U,
         "{\"v\":1,\"voice_route\":\"%s\","
-        "\"desk_connected\":true,\"next_after\":%u,"
+        "\"desk_connected\":true,\"expressions\":true,\"next_after\":%u,"
         "\"next_inbox_seq\":%u,\"surface\":{\"active\":%s",
         voice_route, (unsigned)latest, (unsigned)next_inbox,
         surface.active ? "true" : "false");
@@ -4624,13 +4739,19 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
     uint32_t te_waits = 0U, te_timeouts = 0U;
     jr_display_get_te_stats(&te_sync, &te_waits, &te_timeouts);
     size_t used = 0U;
+    jr_consult_policy_t consult;
+    uint32_t wait_ms;
+    jr_tools_consult_stats(&consult, &wait_ms);
+    const uint32_t canvas_left = jr_display_canvas_remaining_ms();
     int n = snprintf(body, COCKPIT_BODY_CAP,
         "{\"uptime_ms\":%u,\"ui_sounds\":%s,\"memory\":{\"free_internal\":%u,"
         "\"largest_internal_block\":%u,\"free_psram\":%u},"
         "\"network\":{\"connected\":%s,"
         "\"ip\":\"%s\",\"rssi\":%d,\"channel\":%u,\"disconnects\":%u,"
         "\"retry_count\":%u,\"last_disconnect_reason\":%u,\"ps_level\":\"%s\"},"
-        "\"voice\":{\"phase\":\"%s\","
+        "\"voice\":{\"phase\":\"%s\",\"model\":\"%s\",\"setups\":%u,"
+        "\"consult\":{\"auto\":%s,\"busy\":%s,\"attempts\":%u,\"successes\":%u,"
+        "\"failures\":%u,\"latency_ms\":%u,\"wait_ms\":%u},"
         "\"voice_armed\":%s,\"always_ready\":true,"
         "\"privacy_paused\":%s,\"mood\":\"%s\",\"brightness\":%u,"
         "\"rtc\":%s,\"capturing\":%s,\"ws_connected\":%s,"
@@ -4659,9 +4780,10 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"actual_fps\":%u,\"render_frame_us\":%u,"
         "\"flush_completions\":%u,\"flush_errors\":%u,"
         "\"requested_face\":%d,\"applied_face\":%d,"
+        "\"canvas_active\":%s,\"canvas_ttl_ms\":%u,\"expressions\":true,"
         "\"choices_active\":%s,\"space\":\"%s\",\"watch_style\":\"%s\","
         "\"hbm\":%s,\"holo\":%s,\"hud\":%s,\"glass3_mode\":\"%s\","
-        "\"transition\":\"%s\",\"gist_active\":%s,\"aquarium_active\":%s,\"te_sync\":%s,\"te_waits\":%u,\"te_timeouts\":%u,"
+        "\"transition\":\"%s\",\"gist_active\":%s,\"aquarium_active\":%s,\"aquarium_visible\":%s,\"te_sync\":%s,\"te_waits\":%u,\"te_timeouts\":%u,"
         "\"sun_rise_min\":%d,\"sun_set_min\":%d},\"touch\":{"
         "\"events\":%u,\"last\":{\"kind\":\"%s\",\"x\":%u,\"y\":%u},"
         "\"shade_open\":%s,\"panel_touch_challenge\":{\"pending\":%s,"
@@ -4679,6 +4801,10 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         (unsigned)net.retry_count, (unsigned)net.last_disconnect_reason,
         net_ps_level_name(jr_net_get_ps_level()),
         jr_state_name(voice->phase),
+        s_app.cfg.model, (unsigned)atomic_load(&s_gemini_setups),
+        app_auto_depth() ? "true" : "false", consult.busy ? "true" : "false",
+        (unsigned)consult.attempts, (unsigned)consult.successes, (unsigned)consult.failures,
+        (unsigned)consult.latency_ms, (unsigned)wait_ms,
         voice->phase != JR_ST_IDLE && voice->phase != JR_ST_DRAINING &&
             voice->phase != JR_ST_FATAL ? "true" : "false",
         atomic_load(&s_voice_privacy_paused) ? "true" : "false",
@@ -4736,6 +4862,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         (unsigned)display.flush_completions,
         (unsigned)display.flush_errors,
         (int)display.requested_face, (int)display.applied_face,
+        canvas_left ? "true" : "false", (unsigned)canvas_left,
         jr_display_choices_active() ? "true" : "false",
         device_glass_space_name(jr_display_nav_space()),
         jr_display_watch_style_name(jr_display_watch_style()),
@@ -4746,6 +4873,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         jr_display_transition_name(jr_display_transition_get()),
         jr_display_gist_active() ? "true" : "false",
         app_aquarium_is_active() ? "true" : "false",
+        jr_display_aquarium_visible() ? "true" : "false",
         te_sync ? "true" : "false",
         (unsigned)te_waits, (unsigned)te_timeouts,
         (int)s_wx_sun_rise_min, (int)s_wx_sun_set_min,
@@ -4753,7 +4881,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         touch_kind_name((jr_input_kind_t)atomic_load(&s_touch_last_kind)),
         (unsigned)atomic_load(&s_touch_last_x),
         (unsigned)atomic_load(&s_touch_last_y),
-        s_ui_shade_open ? "true" : "false",
+        jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_SHADE ? "true" : "false",
         atomic_load(&s_touch_challenge_start_requested) ? "true" : "false",
         challenge_active ? "true" : "false",
         challenge_verified ? "true" : "false",
@@ -5179,16 +5307,32 @@ static esp_err_t display_canvas_handler(httpd_req_t *req)
         return ESP_OK;
     }
     char query[64];
+    bool idle_only = false;
     uint32_t ttl_ms = 0;
     if (httpd_req_get_url_query_str(req, query, sizeof query) == ESP_OK) {
         char val[16] = {0};
         if (httpd_query_key_value(query, "clear", val, sizeof val) == ESP_OK &&
             val[0] == '1') {
-            jr_display_canvas_clear();
+            const esp_err_t have_id = httpd_query_key_value(query, "canvas_id", val, sizeof val);
+            if (have_id == ESP_ERR_NOT_FOUND) {
+                jr_display_canvas_clear();  /* explicit legacy/operator clear */
+            } else {
+                char *end = NULL;
+                const uint64_t id = have_id == ESP_OK ? strtoull(val, &end, 10) : 0;
+                if (!id || id > UINT32_MAX || !end || *end || val[0] < '1' || val[0] > '9' ||
+                    !jr_display_canvas_clear_if((uint32_t)id)) {
+                    httpd_resp_set_status(req, "409 Conflict");
+                    httpd_resp_set_type(req, "application/json");
+                    httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"image changed\"}");
+                    return ESP_OK;
+                }
+            }
             httpd_resp_set_type(req, "application/json");
             httpd_resp_sendstr(req, "{\"ok\":true,\"cleared\":true}");
             return ESP_OK;
         }
+        idle_only = httpd_query_key_value(query, "idle", val, sizeof val) == ESP_OK &&
+                    strcmp(val, "1") == 0;
         if (httpd_query_key_value(query, "ttl", val, sizeof val) == ESP_OK) {
             ttl_ms = (uint32_t)strtoul(val, NULL, 10);
         }
@@ -5214,18 +5358,41 @@ static esp_err_t display_canvas_handler(httpd_req_t *req)
         }
         got += (size_t)r;
     }
-    esp_err_t err = jr_display_canvas_show((const uint16_t *)buf, 466U, 466U,
-                                           ttl_ms);
-    heap_caps_free(buf);
-    if (err != ESP_OK) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                            esp_err_to_name(err));
+    /* Admission is checked after the last byte. A turn, approval or alarm
+     * could have started while the photo was crossing Wi-Fi. */
+    const uint32_t crc = esp_rom_crc32_le(0, buf, want);
+    if (s_brain_lock == NULL ||
+        xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        heap_caps_free(buf);
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_sendstr(req, "panel unavailable");
         return ESP_OK;
     }
-    ESP_LOGI(TAG, "canvas: image pushed (ttl=%u ms)",
-             (unsigned)(ttl_ms ? ttl_ms : 30000U));
+    if (s_brain_surface.active || jr_display_choices_active() ||
+        (idle_only && jr_display_canvas_active()) || app_voice_turn_busy() || atomic_load(&s_ota_active) || jr_timer_any_ringing(&s_timers)) {
+        xSemaphoreGive(s_brain_lock);
+        heap_caps_free(buf);
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"panel busy\"}");
+        return ESP_OK;
+    }
+    uint32_t canvas_id;
+    do { canvas_id = esp_random(); } while (!canvas_id);
+    const esp_err_t err = jr_display_canvas_submit((uint16_t *)buf, 466U, 466U,
+                                                    ttl_ms, canvas_id);
+    xSemaphoreGive(s_brain_lock);
+    if (err != ESP_OK) {
+        heap_caps_free(buf);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        return ESP_OK;
+    }
+    atomic_store(&s_glass_poke_req, true);
+    char receipt[96];
+    snprintf(receipt, sizeof receipt, "{\"ok\":true,\"crc32\":\"%08x\",\"ttl_ms\":%u,\"canvas_id\":%u}",
+             (unsigned)crc, (unsigned)jr_display_canvas_remaining_ms(), (unsigned)canvas_id);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, "{\"ok\":true}");
+    httpd_resp_sendstr(req, receipt);
     return ESP_OK;
 }
 
@@ -5499,7 +5666,16 @@ static esp_err_t ota_admit_upload(uint32_t *started_ms,
         xSemaphoreGive(s_brain_lock);
         return ESP_ERR_INVALID_STATE;
     }
-    *started_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    /* A card or an ask obscures the pinned update warning. Never dismiss
+     * live consent to make room, even for an authenticated uploader. */
+    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    brain_surface_expire_locked(now);
+    if (s_brain_surface.active || jr_display_surface_is_active() ||
+        jr_display_choices_active()) {
+        xSemaphoreGive(s_brain_lock);
+        return ESP_ERR_NOT_FINISHED;
+    }
+    *started_ms = now;
     *previous_lease_until_ms = atomic_load(&s_operator_lease_until_ms);
     *was_privacy_paused = atomic_load(&s_voice_privacy_paused);
     atomic_store(&s_ota_active, true);
@@ -5507,6 +5683,17 @@ static esp_err_t ota_admit_upload(uint32_t *started_ms,
     atomic_store(&s_voice_control_request, VOICE_CONTROL_PAUSE);
     xSemaphoreGive(s_brain_lock);
     return ESP_OK;
+}
+
+static void ota_admission_error(httpd_req_t *req, esp_err_t admission)
+{
+    httpd_resp_set_status(req, admission == ESP_ERR_TIMEOUT
+        ? "503 Service Unavailable" : "409 Conflict");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_sendstr(req, admission == ESP_ERR_NOT_FINISHED
+        ? "Panel busy. Wait for the current card or question to close, then retry."
+        : admission == ESP_ERR_TIMEOUT ? "Update admission unavailable. Retry shortly."
+                                      : "An update is already in progress.");
 }
 
 static void ota_restore_control_state(bool was_privacy_paused,
@@ -5624,8 +5811,6 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
         return ESP_OK;
     }
     const size_t len = req->content_len;
-    atomic_store(&s_ota_received_bytes, 0U);
-    atomic_store(&s_ota_total_bytes, (uint32_t)len);
     if (len < 256U * 1024U || len > 0x400000U) {
         atomic_store(&s_ota_last_error, ESP_ERR_INVALID_SIZE);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
@@ -5634,12 +5819,6 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
     }
     atomic_store(&s_ota_preflight_blocked, false);
     const ota_preflight_t preflight = ota_preflight();
-    /* No navigation: the update ring is shell-wide and draws on whatever is
-     * up. This used to jump the glass to SETTINGS and open its sheet, which
-     * was the only production visit that screen ever had. */
-    jr_display_ota_set(JR_DISPLAY_OTA_PREFLIGHT, 0U,
-                       preflight.active_slot, preflight.target_slot,
-                       preflight.ok);
     if (!preflight.ok) {
         atomic_store(&s_ota_preflight_blocked, true);
         atomic_store(&s_ota_last_error, ESP_OK);
@@ -5658,14 +5837,15 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
     const esp_err_t admission = ota_admit_upload(
         &upload_started_ms, &previous_lease_until_ms, &was_privacy_paused);
     if (admission != ESP_OK) {
-        httpd_resp_set_status(req, admission == ESP_ERR_TIMEOUT
-            ? "503 Service Unavailable" : "409 Conflict");
-        httpd_resp_sendstr(req, "update admission unavailable");
+        ota_admission_error(req, admission);
         return ESP_OK;
     }
     const uint32_t upload_deadline_ms = upload_started_ms + 240000U;
+    atomic_store(&s_ota_received_bytes, 0U);
+    atomic_store(&s_ota_total_bytes, (uint32_t)len);
     atomic_store(&s_ota_last_error, ESP_OK);
-    jr_display_caption_pin("UPDATING - DO NOT UNPLUG");
+    jr_display_ota_set(JR_DISPLAY_OTA_PREFLIGHT, 0U,
+                       preflight.active_slot, preflight.target_slot, true);
     ESP_LOGI(TAG, "ota: receiving %u bytes into %s", (unsigned)len,
              next->label);
 
@@ -5673,8 +5853,8 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
     esp_err_t err = esp_ota_begin(next, len, &ota);
     if (err != ESP_OK) {
         atomic_store(&s_ota_last_error, err);
-        jr_display_caption_unpin();
-        jr_display_caption_set("UPDATE FAILED - STILL ON OLD");
+        jr_display_ota_set(JR_DISPLAY_OTA_FAILED, 0U, preflight.active_slot,
+                           preflight.target_slot, true);
         ota_restore_control_state(was_privacy_paused,
                                   previous_lease_until_ms);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -5685,7 +5865,7 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
     const uint8_t active_slot = preflight.active_slot;
     jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, 0U, active_slot,
                        preflight.target_slot, true);
-    /* Settings detail already owns the glass from preflight. */
+    uint8_t shown_pct = 0;
     /* Keep the staging buffer internal: esp_ota_write performs flash
      * operations with the cache disabled, so this avoids depending on
      * external-memory cache behavior in the update path. */
@@ -5719,13 +5899,21 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
         }
         recv_timeouts = 0U;
         err = esp_ota_write(ota, buf, (size_t)r);
+        if (err != ESP_OK) break;
         got += (size_t)r;
         atomic_store(&s_ota_received_bytes, (uint32_t)got);
+        const uint8_t pct = (uint8_t)(got * 100U / len);
+        if (pct != shown_pct) {
+            shown_pct = pct;
+            jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, pct, active_slot, preflight.target_slot, true);
+        }
         atomic_store(&s_operator_lease_until_ms,
                      (uint32_t)(esp_timer_get_time() / 1000) + 180000U);
     }
     heap_caps_free(buf);
     if (err == ESP_OK && got == len) {
+        jr_display_ota_set(JR_DISPLAY_OTA_VERIFYING, 100U, active_slot,
+                           preflight.target_slot, true);
         err = esp_ota_end(ota);
     } else {
         (void)esp_ota_abort(ota);
@@ -5749,8 +5937,6 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
             JR_DISPLAY_OTA_FAILED,
             len > 0U ? (uint8_t)((got * 100U) / len) : 0U,
             active_slot, strcmp(next->label, "ota_0") == 0 ? 0U : 1U, true);
-        jr_display_caption_unpin();
-        jr_display_caption_set("UPDATE FAILED - STILL ON OLD");
         ota_restore_control_state(was_privacy_paused,
                                   previous_lease_until_ms);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -5761,8 +5947,8 @@ static esp_err_t ota_upload_handler(httpd_req_t *req)
     persist_ota_attempt(strcmp(next->label, "ota_0") == 0 ? 0 : 1);
     ESP_LOGI(TAG, "ota: %u bytes verified into %s — rebooting to swap",
              (unsigned)got, next->label);
-    jr_display_caption_unpin();
-    jr_display_caption_set("UPDATE OK - RESTARTING");
+    jr_display_ota_set(JR_DISPLAY_OTA_REBOOTING, 100U, active_slot,
+                       preflight.target_slot, true);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"ok\":true,\"rebooting\":true}");
     vTaskDelay(pdMS_TO_TICKS(600));
@@ -5813,15 +5999,14 @@ static esp_err_t ota_assets_handler(httpd_req_t *req)
     const esp_err_t admission = ota_admit_upload(
         &started_ms, &previous_lease_until_ms, &was_privacy_paused);
     if (admission != ESP_OK) {
-        httpd_resp_set_status(req, admission == ESP_ERR_TIMEOUT
-            ? "503 Service Unavailable" : "409 Conflict");
-        httpd_resp_sendstr(req, "update admission unavailable");
+        ota_admission_error(req, admission);
         return ESP_OK;
     }
     const uint32_t deadline_ms = started_ms + 420000U;
     atomic_store(&s_ota_received_bytes, 0U);
     atomic_store(&s_ota_total_bytes, (uint32_t)len);
-    jr_display_caption_pin("UPDATING ART - DO NOT UNPLUG");
+    jr_display_ota_set(JR_DISPLAY_OTA_PREFLIGHT, 0U, 0xFFu, 0xFFu, true);
+    uint8_t shown_pct = 0;
     ESP_LOGI(TAG, "art: receiving %u bytes into %s (%u bytes)", (unsigned)len,
              part->label, (unsigned)part->size);
 
@@ -5856,8 +6041,14 @@ static esp_err_t ota_assets_handler(httpd_req_t *req)
         }
         recv_timeouts = 0U;
         err = esp_partition_write(part, got, buf, (size_t)r);
+        if (err != ESP_OK) break;
         got += (size_t)r;
         atomic_store(&s_ota_received_bytes, (uint32_t)got);
+        const uint8_t pct = (uint8_t)(got * 100U / len);
+        if (pct != shown_pct) {
+            shown_pct = pct;
+            jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, pct, 0xFFu, 0xFFu, true);
+        }
         atomic_store(&s_operator_lease_until_ms, now_ms + 180000U);
     }
     heap_caps_free(buf);
@@ -5866,8 +6057,7 @@ static esp_err_t ota_assets_handler(httpd_req_t *req)
     }
     atomic_store(&s_ota_last_error, err);
     if (err != ESP_OK) {
-        jr_display_caption_unpin();
-        jr_display_caption_set("ART UPDATE FAILED - SEND IT AGAIN");
+        jr_display_ota_set(JR_DISPLAY_OTA_FAILED, shown_pct, 0xFFu, 0xFFu, true);
         ota_restore_control_state(was_privacy_paused, previous_lease_until_ms);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                             esp_err_to_name(err));
@@ -5877,8 +6067,7 @@ static esp_err_t ota_assets_handler(httpd_req_t *req)
     }
     ESP_LOGI(TAG, "art: %u bytes written into %s — rebooting to remount",
              (unsigned)got, part->label);
-    jr_display_caption_unpin();
-    jr_display_caption_set("ART OK - RESTARTING");
+    jr_display_ota_set(JR_DISPLAY_OTA_REBOOTING, 100U, 0xFFu, 0xFFu, true);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"ok\":true,\"rebooting\":true}");
     vTaskDelay(pdMS_TO_TICKS(600));
@@ -6551,6 +6740,21 @@ static void panel_rgb565_to_rgb888(uint16_t panel_px, uint8_t out[3])
     out[2] = (uint8_t)((b << 3) | (b >> 2));
 }
 
+/* The panel geometry is fixed. Asking the renderer for metadata first
+ * would force a second full refresh before either image could be served. */
+static uint16_t *display_snapshot_frame(jr_display_snapshot_info_t *info)
+{
+    size_t bytes = jr_display_snapshot_size();
+    uint16_t *frame = bytes
+        ? heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+        : NULL;
+    if (frame && jr_display_snapshot_copy_rgb565(frame, bytes, info) != ESP_OK) {
+        heap_caps_free(frame);
+        return NULL;
+    }
+    return frame;
+}
+
 static esp_err_t display_snapshot_ppm_handler(httpd_req_t *req)
 {
     if (!agent_require_auth(req)) {
@@ -6558,22 +6762,9 @@ static esp_err_t display_snapshot_ppm_handler(httpd_req_t *req)
     }
     enum { PPM_BATCH_ROWS = 8 };
     jr_display_snapshot_info_t info;
-    esp_err_t err = jr_display_snapshot_get_info(&info);
-    if (err != ESP_OK) {
-        httpd_resp_set_status(req, "503 Service Unavailable");
-        httpd_resp_sendstr(req, "display mirror unavailable");
-        return ESP_OK;
-    }
-    if (!info.valid) {
-        vTaskDelay(pdMS_TO_TICKS(120));
-        err = jr_display_snapshot_get_info(&info);
-    }
-    uint16_t *frame = err == ESP_OK && info.bytes > 0
-        ? heap_caps_malloc(info.bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-        : NULL;
-    if (frame == NULL ||
-        jr_display_snapshot_copy_rgb565(frame, info.bytes, &info) != ESP_OK) {
-        heap_caps_free(frame);
+    esp_err_t err = ESP_OK;
+    uint16_t *frame = display_snapshot_frame(&info);
+    if (frame == NULL) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_sendstr(req, "display mirror not ready");
         return ESP_OK;
@@ -6680,19 +6871,55 @@ static esp_err_t display_snapshot_ppm_handler(httpd_req_t *req)
  * 50% PPM expansion and conversion/network churn on-device. On this
  * little-endian S3 with panel byte swap enabled, the byte stream is native
  * RGB565 in big-endian order (high byte, low byte). */
+/* rle1 preserves the native byte order. The low seven bits are count-1.
+ * A high bit repeats one pixel, otherwise the packet holds literal pixels.
+ * Stop a literal before three identical pixels. No second full-frame buffer
+ * or extra work for clients requesting the original raw format. */
+static esp_err_t display_send_rle1(httpd_req_t *req, const uint16_t *src,
+                                   size_t count, uint8_t *buf, size_t capacity)
+{
+    const size_t max_packet = 1U + 128U * sizeof *src;
+    if (capacity < max_packet) return ESP_ERR_INVALID_SIZE;
+    size_t used = 0;
+    while (count) {
+        if (capacity - used < max_packet) {
+            esp_err_t err = httpd_resp_send_chunk(req, (const char *)buf, used);
+            if (err != ESP_OK) return err;
+            used = 0;
+        }
+        size_t limit = count < 128 ? count : 128;
+        size_t n = 1;
+        while (n < limit && src[n] == src[0]) ++n;
+        bool repeat = n >= 3;
+        if (!repeat) {
+            while (n < limit) {
+                if (n + 2 < count && src[n] == src[n + 1] && src[n] == src[n + 2]) break;
+                ++n;
+            }
+        }
+        buf[used++] = (uint8_t)((repeat ? 0x80 : 0) | (n - 1));
+        size_t bytes = (repeat ? 1 : n) * sizeof *src;
+        memcpy(buf + used, src, bytes);
+        used += bytes;
+        src += n;
+        count -= n;
+    }
+    if (used) {
+        esp_err_t err = httpd_resp_send_chunk(req, (const char *)buf, used);
+        if (err != ESP_OK) return err;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
 static esp_err_t display_snapshot_rgb565_handler(httpd_req_t *req)
 {
     if (!agent_require_auth(req)) {
         return ESP_OK;
     }
     jr_display_snapshot_info_t info;
-    esp_err_t err = jr_display_snapshot_get_info(&info);
-    uint16_t *frame = err == ESP_OK && info.bytes > 0U
-        ? heap_caps_malloc(info.bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-        : NULL;
-    if (frame == NULL ||
-        jr_display_snapshot_copy_rgb565(frame, info.bytes, &info) != ESP_OK) {
-        heap_caps_free(frame);
+    esp_err_t err = ESP_OK;
+    uint16_t *frame = display_snapshot_frame(&info);
+    if (frame == NULL) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_sendstr(req, "display mirror not ready");
         return ESP_OK;
@@ -6729,14 +6956,45 @@ static esp_err_t display_snapshot_rgb565_handler(httpd_req_t *req)
         httpd_resp_sendstr(req, "display metadata unavailable");
         return ESP_OK;
     }
-    err = httpd_resp_send(req, (const char *)frame, (ssize_t)info.bytes);
+    enum { PACK_BUFFER_BYTES = 8192 };
+    char query[32], value[4];
+    const bool pack =
+        httpd_req_get_url_query_str(req, query, sizeof query) == ESP_OK &&
+        httpd_query_key_value(query, "rle", value, sizeof value) == ESP_OK &&
+        strcmp(value, "1") == 0;
+    uint8_t *scratch = pack
+        ? heap_caps_malloc(PACK_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+        : NULL;
+    if (scratch) {
+        err = httpd_resp_set_hdr(req, "X-Jarvis-RGB565-Packing", "rle1");
+        if (err == ESP_OK) {
+            err = display_send_rle1(req, frame, info.bytes / sizeof *frame,
+                                    scratch, PACK_BUFFER_BYTES);
+        }
+        heap_caps_free(scratch);
+    } else {
+        err = httpd_resp_send(req, (const char *)frame, (ssize_t)info.bytes);
+    }
     heap_caps_free(frame);
     return err;
 }
 
 /* Handler slots the server allocates (4 B each, internal RAM). The table
  * below is checked against it at compile time. */
-#define JR_HTTP_ROUTE_SLOTS 72
+/* Request only a radio switch. Passkey entry and recording remain physical. */
+static esp_err_t phone_mode_handler(httpd_req_t *req)
+{
+    if (!pairing_token_required(req) || !control_intent_required(req)) return ESP_OK;
+    httpd_resp_set_type(req, "application/json");
+    if (!phone_request()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"mute and finish updates first\"}");
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_sendstr(req, "{\"ok\":true,\"queued\":true}");
+}
+
+#define JR_HTTP_ROUTE_SLOTS 73
 
 void start_diag_http(void)
 {
@@ -6766,6 +7024,7 @@ void start_diag_http(void)
         { .uri = "/api/notes",       .method = HTTP_GET,  .handler = notes_get_handler },
         { .uri = "/api/notes",       .method = HTTP_POST, .handler = notes_post_handler },
         { .uri = "/api/debug/gain",  .method = HTTP_POST, .handler = gain_get_handler },
+        { .uri = "/api/voice/depth", .method = HTTP_POST, .handler = voice_depth_handler },
         { .uri = "/api/voice/control", .method = HTTP_POST,
           .handler = voice_control_handler },
         { .uri = "/api/audio/self-test", .method = HTTP_POST,
@@ -6872,6 +7131,8 @@ void start_diag_http(void)
           .handler = debug_sleep_handler },
         { .uri = "/api/debug/sleep", .method = HTTP_POST,
           .handler = debug_sleep_handler },
+        { .uri = "/api/phone/local", .method = HTTP_POST,
+          .handler = phone_mode_handler },
         { .uri = "/api/ota/upload", .method = HTTP_POST,
           .handler = ota_upload_handler },
         { .uri = "/api/ota/assets", .method = HTTP_POST,

@@ -4,9 +4,9 @@
  * showpiece_gfx.c — Wave 4 Showpiece OLED Graphics Engine.
  *
  * Pure C11, integer-only, zero-libm, zero-heap, 100% strip-invariant.
- *   1. Real-Time 3D Rotating Geodesic Hologram Engine (18 vertices, 42 edges)
+ *   1. Audio-reactive voice wave for Home and Reactor
  *   2. WATCH:ORRERY (J2000 astronomical planetarium + live synodic Moon phase)
- *   3. WATCH:REACTOR (32-bar radial audio spectrum + 3D holo + HH:MM + pip)
+ *   3. WATCH:REACTOR (32-bar radial audio spectrum + voice wave + HH:MM + pip)
  */
 #include "showpiece_gfx.h"
 
@@ -176,470 +176,136 @@ static void sp_glow_orb_rows(uint16_t *dst, int y0, int y1, bool swap_bytes,
     }
 }
 
-/* ==========================================================================
- * SHOWPIECE #3 (SHARED): REAL-TIME 3D ROTATING GEODESIC HOLOGRAM ENGINE
- *
- * Outer geodesic icosahedron (12 vertices, 30 edges) + inner counter-rotating
- * octahedron (6 vertices, 12 edges) = 18 vertices, 42 edges in flash .rodata.
- * ========================================================================== */
-
-#define HOLO_VERTS  18
-#define HOLO_EDGES  42
-#define ICO_A       2153   /* 4096 / sqrt(1 + phi^2) */
-#define ICO_B       3484   /* 4096 * phi / sqrt(1 + phi^2) */
-#define OCT_C       2294   /* 0.56 * 4096 */
-
-static const int16_t s_holo_verts[HOLO_VERTS][3] = {
-    /* 0..11: unit icosahedron (Q12) */
-    {     0,  ICO_A,  ICO_B },
-    {     0, -ICO_A,  ICO_B },
-    {     0,  ICO_A, -ICO_B },
-    {     0, -ICO_A, -ICO_B },
-    {  ICO_A,  ICO_B,     0 },
-    { -ICO_A,  ICO_B,     0 },
-    {  ICO_A, -ICO_B,     0 },
-    { -ICO_A, -ICO_B,     0 },
-    {  ICO_B,     0,  ICO_A },
-    {  ICO_B,     0, -ICO_A },
-    { -ICO_B,     0,  ICO_A },
-    { -ICO_B,     0, -ICO_A },
-    /* 12..17: inner octahedron crystal (Q12) */
-    {  OCT_C,      0,      0 },
-    { -OCT_C,      0,      0 },
-    {      0,  OCT_C,      0 },
-    {      0, -OCT_C,      0 },
-    {      0,      0,  OCT_C },
-    {      0,      0, -OCT_C },
-};
-
-static const uint8_t s_holo_edges[HOLO_EDGES][2] = {
-    /* 30 icosahedron edges */
-    {  0,  1 }, {  0,  4 }, {  0,  5 }, {  0,  8 }, {  0, 10 },
-    {  1,  6 }, {  1,  7 }, {  1,  8 }, {  1, 10 },
-    {  2,  3 }, {  2,  4 }, {  2,  5 }, {  2,  9 }, {  2, 11 },
-    {  3,  6 }, {  3,  7 }, {  3,  9 }, {  3, 11 },
-    {  4,  5 }, {  4,  8 }, {  4,  9 },
-    {  5, 10 }, {  5, 11 },
-    {  6,  7 }, {  6,  8 }, {  6,  9 },
-    {  7, 10 }, {  7, 11 },
-    {  8,  9 }, { 10, 11 },
-    /* 12 inner octahedron edges */
-    { 12, 14 }, { 12, 15 }, { 12, 16 }, { 12, 17 },
-    { 13, 14 }, { 13, 15 }, { 13, 16 }, { 13, 17 },
-    { 14, 16 }, { 14, 17 }, { 15, 16 }, { 15, 17 },
-};
+/* The two edges and spine of a moving ribbon are sampled at four-pixel
+ * intervals. Nine strands share them. Cache geometry, never PCM or pixels.
+ * One render task calls this for arbitrary strips and either panel byte order. */
+typedef struct {
+    int16_t y16[3];
+    uint16_t color;
+    uint8_t light;
+} wave_knot_t;
 
 typedef struct {
-    int16_t sx16;    /* projected x in Q4 px */
-    int16_t sy16;    /* projected y in Q4 px */
-    uint8_t depth;   /* 0 (far) .. 255 (near) */
-    uint8_t energy;  /* audio excitation 0..255 */
-} holo_pv_t;
+    wave_knot_t knot[97];
+    uint32_t ms;
+    int radius, tx, ty;
+    jr_wave_mode_t mode;
+    uint8_t bands[16], amp;
+} wave_frame_t;
 
-typedef struct {
-    int16_t y_min, y_max;  /* inclusive pixel row bounds */
-    int16_t x0, y0, x1, y1;/* endpoints in Q4 px */
-    int16_t nx, ny;        /* Q12 unit perpendicular normal */
-    int16_t tx, ty;        /* Q12 unit tangent */
-    int16_t len16;         /* segment length in Q4 px */
-    uint16_t color;        /* native RGB565 */
-    uint8_t alpha;         /* 0..255 */
-} holo_pe_t;
-
-typedef struct {
-    bool     valid;
-    uint32_t now_ms;
-    int      max_r;
-    int      mode;
-    int      tilt_x, tilt_y;
-    uint8_t  amp;
-    int      strength;
-    uint8_t  bands[16];
-    uint16_t near_col, mid_col, far_col, inner_col, core_col;
-    holo_pv_t v[HOLO_VERTS];
-    holo_pe_t e[HOLO_EDGES];
-} holo_cache_t;
-
-static holo_cache_t s_holo_cache;
-
-static void holo_rotate_pt(int32_t x, int32_t y, int32_t z,
-                           int32_t sy, int32_t cy,
-                           int32_t sp, int32_t cp,
-                           int32_t sr, int32_t cr,
-                           int32_t *ox, int32_t *oy, int32_t *oz)
+static void wave_prepare(wave_frame_t *f, uint32_t ms, int r, jr_wave_mode_t mode,
+                         int tx, int ty, const uint8_t *bands, int amp)
 {
-    /* Yaw around Y */
-    const int32_t x1 = (int32_t)(((int64_t)x * cy + (int64_t)z * sy) >> 15);
-    const int32_t z1 = (int32_t)(((int64_t)-x * sy + (int64_t)z * cy) >> 15);
-    /* Pitch around X */
-    const int32_t y2 = (int32_t)(((int64_t)y * cp - (int64_t)z1 * sp) >> 15);
-    const int32_t z2 = (int32_t)(((int64_t)y * sp + (int64_t)z1 * cp) >> 15);
-    /* Roll around Z */
-    const int32_t x3 = (int32_t)(((int64_t)x1 * cr - (int64_t)y2 * sr) >> 15);
-    const int32_t y3 = (int32_t)(((int64_t)x1 * sr + (int64_t)y2 * cr) >> 15);
-    *ox = x3;
-    *oy = y3;
-    *oz = z2;
-}
+    static const uint8_t silent[16] = {0};
+    const bool audio = mode == JR_WAVE_SPEAK || mode == JR_WAVE_LISTEN || mode == JR_WAVE_REACTOR;
+    if (!audio) amp = 0;
+    if (!amp || !bands) bands = silent;
+    if (!ms) tx = ty = 0;
+    if (f->ms == ms && f->radius == r && f->mode == mode && f->tx == tx &&
+        f->ty == ty && f->amp == amp && memcmp(f->bands, bands, 16) == 0) return;
+    f->ms = ms;
+    f->radius = r;
+    f->mode = mode;
+    f->tx = tx;
+    f->ty = ty;
+    f->amp = (uint8_t)amp;
+    memcpy(f->bands, bands, 16);
 
-static void holo_prepare(holo_cache_t *c, uint32_t now_ms, int max_r,
-                         jr_holo_mode_t mode, int tilt_x, int tilt_y,
-                         const uint8_t bands[16], uint8_t amp, int strength)
-{
-    uint8_t zero_bands[16] = { 0 };
-    const uint8_t *b = bands ? bands : zero_bands;
-
-    const bool frozen = (mode == JR_HOLO_MUTED) || (now_ms == 0u);
-    const uint32_t key_ms = frozen ? 0u : now_ms;
-
-    if (c->valid && c->now_ms == key_ms && c->max_r == max_r &&
-        c->mode == (int)mode && c->tilt_x == tilt_x && c->tilt_y == tilt_y &&
-        c->amp == amp && c->strength == strength &&
-        memcmp(c->bands, b, 16) == 0) {
-        return;
-    }
-
-    c->valid = true;
-    c->now_ms = key_ms;
-    c->max_r = max_r;
-    c->mode = (int)mode;
-    c->tilt_x = tilt_x;
-    c->tilt_y = tilt_y;
-    c->amp = amp;
-    c->strength = strength;
-    memcpy(c->bands, b, 16);
-
-    /* State-aware OLED palettes + angular velocities */
-    uint32_t yaw_speed = 5u;   /* Q16 turns per ~13 s */
-    uint32_t pitch_speed = 3u;
-    switch (mode) {
-    case JR_HOLO_SPEAK:
-        c->near_col  = 0xFFFFu;  /* ice-white */
-        c->mid_col   = 0x07FFu;  /* neon cyan */
-        c->far_col   = 0x0276u;  /* deep electric sapphire */
-        c->inner_col = 0x5FFFu;  /* bright aqua core */
-        c->core_col  = 0xFFFFu;
-        yaw_speed = 9u;
-        pitch_speed = 5u;
-        break;
-    case JR_HOLO_LISTEN:
-        c->near_col  = 0x7FFEu;  /* bright turquoise */
-        c->mid_col   = 0x07F8u;  /* electric turquoise */
-        c->far_col   = 0x02B3u;  /* deep teal */
-        c->inner_col = 0x47FDu;
-        c->core_col  = 0xCFFFu;
-        yaw_speed = 7u;
-        pitch_speed = 4u;
-        break;
-    case JR_HOLO_THINK:
-        c->near_col  = 0x47FFu;  /* electric cyan */
-        c->mid_col   = 0x05FFu;
-        c->far_col   = 0x419Au;  /* deep indigo-violet */
-        c->inner_col = 0xC47Fu;  /* vibrant violet-indigo inner crystal */
-        c->core_col  = 0xE6FFu;
-        yaw_speed = 14u;
-        pitch_speed = 10u;
-        break;
-    case JR_HOLO_MUTED:
-        c->near_col  = 0xFFEBu;  /* champagne-gold highlight */
-        c->mid_col   = 0xFD66u;  /* warm luxury gold */
-        c->far_col   = 0x6241u;  /* deep bronze-gold */
-        c->inner_col = 0xFEA8u;  /* soft warm gold inner crystal */
-        c->core_col  = 0xFFF2u;
-        yaw_speed = 0u;
-        pitch_speed = 0u;
-        break;
-    case JR_HOLO_REACTOR:
-        c->near_col  = 0xEFFFu;  /* ice-white cyan */
-        c->mid_col   = 0x07FFu;  /* electric cyan */
-        c->far_col   = 0x0215u;  /* deep cobalt */
-        c->inner_col = 0x67FFu;  /* hot plasma cyan */
-        c->core_col  = 0xFFFFu;
-        yaw_speed = 8u;
-        pitch_speed = 5u;
-        break;
-    case JR_HOLO_IDLE:
-    default:
-        c->near_col  = 0x57FFu;  /* cool crystalline cyan */
-        c->mid_col   = 0x059Fu;  /* cyan-cobalt */
-        c->far_col   = 0x0194u;  /* deep sapphire */
-        c->inner_col = 0x26FFu;  /* cobalt-cyan crystal */
-        c->core_col  = 0xBFFFu;
-        yaw_speed = 4u;
-        pitch_speed = 2u;
-        break;
-    }
-
-    int bass = ((int)b[0] + b[1] + b[2] + b[3]) >> 2;
-    int mid_e = ((int)b[4] + b[5] + b[6] + b[7] + b[8] + b[9]) / 6;
-    if (bass == 0 && amp > 0u) {
-        bass = (int)amp;
-        mid_e = (int)(amp * 3u / 4u);
-    }
-
-    /* Smooth rotation + QMI8658 IMU tilt response (frozen in muted/WHISPER rest) */
-    const uint32_t yaw   = frozen ? 8192u : ((now_ms * yaw_speed) & 0xFFFFu);
-    const uint32_t pitch = frozen
-        ? ((5120u + (uint32_t)(tilt_y * 28)) & 0xFFFFu)
-        : (((now_ms * pitch_speed) + (uint32_t)(tilt_y * 28)) & 0xFFFFu);
-    const uint32_t roll  = frozen
-        ? ((uint32_t)(tilt_x * 28) & 0xFFFFu)
-        : (((now_ms * 1u) + (uint32_t)(tilt_x * 28)) & 0xFFFFu);
-
-    const uint32_t iyaw   = (uint32_t)(-((int32_t)yaw * 3 / 2)) & 0xFFFFu;
-    const uint32_t ipitch = (pitch + (pitch >> 2) + 12288u) & 0xFFFFu;
-    const uint32_t iroll  = (uint32_t)(-(int32_t)roll) & 0xFFFFu;
-
-    const int32_t sy = glass_sin_q15(yaw),   cy = glass_cos_q15(yaw);
-    const int32_t sp = glass_sin_q15(pitch), cp = glass_cos_q15(pitch);
-    const int32_t sr = glass_sin_q15(roll),  cr = glass_cos_q15(roll);
-
-    const int32_t isy = glass_sin_q15(iyaw),   icy = glass_cos_q15(iyaw);
-    const int32_t isp = glass_sin_q15(ipitch), icp = glass_cos_q15(ipitch);
-    const int32_t isr = glass_sin_q15(iroll),  icr = glass_cos_q15(iroll);
-
-    /* Keep max projected vertex radius comfortably inside (max_r - 5) px so
-     * vertex halos never spill outside r <= max_r. */
-    const int safe_r = max_r > 10 ? max_r - 5 : max_r;
-    const int32_t z_cam = 13500; /* ~3.3 * 4096 */
-    /* Perspective scale: at z=+4096 (front), (z_cam - z) = 9404.
-     * At base radius 0.72 * safe_r and max audio burst 1.18x, max front extent
-     * stays <= safe_r. */
-    const int32_t base_scale = (safe_r * 16 * 7600) / 4096;
-
-    /* Subtle breathing on LISTEN/IDLE (frozen at rest) */
-    const int breath = frozen ? 0 : ((glass_sin_q15((now_ms * 14u) & 0xFFFFu) * 140) >> 15); /* +-140 in Q12 */
-
-    for (int i = 0; i < HOLO_VERTS; ++i) {
-        const bool inner = (i >= 12);
-        int32_t vx = s_holo_verts[i][0];
-        int32_t vy = s_holo_verts[i][1];
-        int32_t vz = s_holo_verts[i][2];
-
-        /* Radial modulation from live 16-band spectrum + breathing */
-        int v_energy = inner ? bass : (int)b[(i * 16) / 12];
-        if (!inner && v_energy == 0 && mid_e > 0) {
-            v_energy = (mid_e * (2 + (i & 1))) / 3;
-        }
-        int32_t rad_q12 = 4096 + breath;
-        if (mode == JR_HOLO_SPEAK) {
-            rad_q12 += (v_energy * 820) >> 8;
-        } else if (mode == JR_HOLO_LISTEN || mode == JR_HOLO_REACTOR) {
-            rad_q12 += (v_energy * 640) >> 8;
-        } else if (mode == JR_HOLO_THINK) {
-            rad_q12 += (v_energy * 360) >> 8;
-        }
-        if (rad_q12 > 4800) {
-            rad_q12 = 4800;
-        }
-        vx = (vx * rad_q12) >> 12;
-        vy = (vy * rad_q12) >> 12;
-        vz = (vz * rad_q12) >> 12;
-
-        int32_t rx, ry, rz;
-        if (!inner) {
-            holo_rotate_pt(vx, vy, vz, sy, cy, sp, cp, sr, cr, &rx, &ry, &rz);
-        } else {
-            holo_rotate_pt(vx, vy, vz, isy, icy, isp, icp, isr, icr, &rx, &ry, &rz);
-        }
-
-        int32_t denom = z_cam - rz;
-        if (denom < 4096) {
-            denom = 4096;
-        }
-        int32_t sx16 = SP_CX16 + (int32_t)(((int64_t)rx * base_scale) / denom);
-        int32_t sy16 = SP_CY16 + (int32_t)(((int64_t)ry * base_scale) / denom);
-
-        /* Hard radial clamp in Q4 to guarantee vertex stays inside safe_r */
-        int32_t dx = sx16 - SP_CX16;
-        int32_t dy = sy16 - SP_CY16;
-        const int32_t max_q4 = safe_r * 16;
-        const int64_t d2 = (int64_t)dx * dx + (int64_t)dy * dy;
-        if (d2 > (int64_t)max_q4 * max_q4) {
-            const uint32_t d = sp_isqrt((uint32_t)d2);
-            if (d > 0u) {
-                sx16 = SP_CX16 + (int32_t)(((int64_t)dx * max_q4) / (int64_t)d);
-                sy16 = SP_CY16 + (int32_t)(((int64_t)dy * max_q4) / (int64_t)d);
-            }
-        }
-
-        int depth = ((rz + 4200) * 255) / 8400;
-        c->v[i].sx16 = (int16_t)sx16;
-        c->v[i].sy16 = (int16_t)sy16;
-        c->v[i].depth = (uint8_t)sp_clamp(depth, 0, 255);
-        c->v[i].energy = (uint8_t)sp_clamp(v_energy, 0, 255);
-    }
-
-    for (int i = 0; i < HOLO_EDGES; ++i) {
-        const bool inner = (i >= 30);
-        const holo_pv_t *a = &c->v[s_holo_edges[i][0]];
-        const holo_pv_t *b_v = &c->v[s_holo_edges[i][1]];
-        holo_pe_t *pe = &c->e[i];
-
-        pe->x0 = a->sx16;
-        pe->y0 = a->sy16;
-        pe->x1 = b_v->sx16;
-        pe->y1 = b_v->sy16;
-
-        const int32_t dx = (int32_t)pe->x1 - pe->x0;
-        const int32_t dy = (int32_t)pe->y1 - pe->y0;
-        const uint32_t len = sp_isqrt((uint32_t)(dx * dx + dy * dy));
-        pe->len16 = (int16_t)(len > 32000u ? 32000u : len);
-        if (len > 0u) {
-            pe->tx = (int16_t)((dx * 4096) / (int32_t)len);
-            pe->ty = (int16_t)((dy * 4096) / (int32_t)len);
-            pe->nx = (int16_t)((-dy * 4096) / (int32_t)len);
-            pe->ny = (int16_t)((dx * 4096) / (int32_t)len);
-        } else {
-            pe->tx = 4096; pe->ty = 0; pe->nx = 0; pe->ny = 4096;
-        }
-
-        const int ylo = (pe->y0 < pe->y1 ? pe->y0 : pe->y1) - 24;
-        const int yhi = (pe->y0 > pe->y1 ? pe->y0 : pe->y1) + 24;
-        pe->y_min = (int16_t)sp_clamp(ylo >> 4, 0, SP_H - 1);
-        pe->y_max = (int16_t)sp_clamp((yhi + 15) >> 4, 0, SP_H - 1);
-
-        const int d_avg = ((int)a->depth + b_v->depth) >> 1;
-        const int e_avg = ((int)a->energy + b_v->energy) >> 1;
-        if (inner) {
-            pe->color = sp_lerp565(c->far_col, c->inner_col, 90 + ((d_avg * 165) >> 8));
-        } else if (d_avg >= 128) {
-            pe->color = sp_lerp565(c->mid_col, c->near_col, (d_avg - 128) * 2);
-        } else {
-            pe->color = sp_lerp565(c->far_col, c->mid_col, d_avg * 2);
-        }
-
-        int base_a = inner ? (75 + ((d_avg * 130) >> 8))
-                           : (58 + ((d_avg * 175) >> 8));
-        if (e_avg > 0) {
-            base_a += (e_avg * 45) >> 8;
-        }
-        base_a = (base_a * strength) >> 8;
-        pe->alpha = (uint8_t)sp_clamp(base_a, 0, 255);
+    /* Five colour stops across the glass. The warm voice is intentionally
+     * reserved for privacy. Pauses collapse to a low pilot trace. */
+    static const uint16_t palette[][5] = {
+        {0x127f, 0x067f, 0x1ffc, 0x259f, 0x99bf}, /* ready */
+        {0x051f, 0x075f, 0x0ff5, 0x2fe9, 0x05df}, /* listening */
+        {0x211f, 0x72bf, 0xc3ff, 0xf1f3, 0x795f}, /* thinking */
+        {0x07b8, 0x07bf, 0x343f, 0xb25f, 0xfb32}, /* speaking */
+        {0xf8e0, 0xfbc0, 0xff69, 0xfc41, 0xf960}, /* muted */
+        {0x02df, 0x05df, 0x2ffb, 0x067f, 0x1aff}, /* Reactor */
+    };
+    const uint16_t *pal = palette[mode];
+    const int breath = (32768 + glass_sin_q15(ms * 13u)) >> 8;
+    const int lift = mode == JR_WAVE_THINK ? 70 + breath / 14 :
+                     (audio && mode != JR_WAVE_REACTOR) ? 9 + (amp * 93 >> 8) :
+                     46 + (breath >> 4) + (amp >> 3);
+    const uint32_t phase = ms * (mode == JR_WAVE_THINK ? 36u : audio ? 25u : 11u);
+    const int dy = sp_clamp(ty, -256, 256) * r / 400;
+    const int dx = sp_clamp(tx, -256, 256) * 31;
+    for (int i = 0; i <= r/2; ++i) {
+        wave_knot_t *k = &f->knot[i];
+        const int u = (i * 2048) / r; /* 0..1024 */
+        const int edge = (32768 - glass_cos_q15((uint32_t)u * 64u)) >> 8;
+        const int window = ((u * (1024 - u)) >> 11) + (edge >> 1);
+        const int bin = u * 15, b = bin >> 10;
+        const int accent = bands[b] + (b < 15 ? ((bands[b+1] - bands[b]) * (bin & 1023) >> 10) : 0);
+        const int h = (r * window * (lift + (accent >> 3))) >> 12;
+        const uint32_t a = (uint32_t)(u * (audio ? 146 : 110) + dx);
+        const int swell = glass_sin_q15(a - phase);
+        const int counter = glass_sin_q15(phase + a + 10000u);
+        const int harmonic = glass_sin_q15(3u * a - 2u * phase);
+        const int bend = (harmonic * (amp + accent)) >> 11;
+        const int y = SP_CY16 + ((dy * window) >> 8);
+        k->y16[0] = (int16_t)(y + ((h * (swell + bend)) >> 15));
+        k->y16[1] = (int16_t)(y + ((h * (counter - bend)) >> 16));
+        k->y16[2] = (int16_t)(y + ((h * (glass_sin_q15(2u*a + phase) - swell)) >> 16));
+        k->light = (uint8_t)sp_clamp(24 + (window * 270 >> 8), 0, 255);
+        const int stop = u == 1024 ? 3 : u >> 8;
+        k->color = sp_lerp565(pal[stop], pal[stop + 1], u - stop * 256);
     }
 }
 
-/* Rasterize one anti-aliased additive 3D edge onto rows [y0, y1), strictly
- * clipped to circle r <= clip_r. Zero divides per pixel. */
-static void holo_draw_edge(uint16_t *dst, int y0, int y1, bool swap_bytes,
-                           const holo_pe_t *pe, int clip_r)
+void jr_showpiece_wave_rows(uint16_t *dst, int y0, int nrows, bool swap,
+                            uint32_t ms, int max_r, jr_wave_mode_t mode,
+                            int tx, int ty, const uint8_t bands[16], uint8_t amp, int strength)
 {
-    if (pe->alpha == 0u || pe->len16 <= 0) {
-        return;
-    }
-    int ry0 = pe->y_min;
-    int ry1 = pe->y_max;
-    if (ry0 < y0) { ry0 = y0; }
-    if (ry1 >= y1) { ry1 = y1 - 1; }
-    if (ry0 > ry1) {
-        return;
-    }
-
-    const int32_t x_min_q4 = (pe->x0 < pe->x1 ? pe->x0 : pe->x1) - 24;
-    const int32_t x_max_q4 = (pe->x0 > pe->x1 ? pe->x0 : pe->x1) + 24;
-    const int32_t dx = (int32_t)pe->x1 - pe->x0;
-    const int32_t dy = (int32_t)pe->y1 - pe->y0;
-    const int32_t half_w = 20; /* 1.25 px anti-aliased half-width in Q4 */
-    const int lim2 = 2 * clip_r;
-    const int lim2_sq = lim2 * lim2;
-
-    for (int y = ry0; y <= ry1; ++y) {
-        const int dy2 = 2 * y - SP_CY2;
-        const int dy2_sq = dy2 * dy2;
-        if (dy2_sq > lim2_sq) {
-            continue;
-        }
-        const int32_t py16 = y * 16 + 8;
-        int xlo, xhi;
-        if (sp_abs(dy) < 16) {
-            xlo = x_min_q4 >> 4;
-            xhi = (x_max_q4 + 15) >> 4;
-        } else {
-            /* Intersect [py16 - 24, py16 + 24] with segment line */
-            const int32_t xa = pe->x0 + (int32_t)(((int64_t)(py16 - 24 - pe->y0) * dx) / dy);
-            const int32_t xb = pe->x0 + (int32_t)(((int64_t)(py16 + 24 - pe->y0) * dx) / dy);
-            int32_t lo_q4 = xa < xb ? xa : xb;
-            int32_t hi_q4 = xa > xb ? xa : xb;
-            lo_q4 -= 24;
-            hi_q4 += 24;
-            if (lo_q4 < x_min_q4) { lo_q4 = x_min_q4; }
-            if (hi_q4 > x_max_q4) { hi_q4 = x_max_q4; }
-            xlo = lo_q4 >> 4;
-            xhi = (hi_q4 + 15) >> 4;
-        }
-        if (xlo < 0) { xlo = 0; }
-        if (xhi >= SP_W) { xhi = SP_W - 1; }
-
-        uint16_t *row = dst + (size_t)(y - y0) * SP_W;
-        const int32_t dpy = py16 - pe->y0;
-        for (int x = xlo; x <= xhi; ++x) {
-            const int dx2 = 2 * x - SP_CX2;
-            if (dx2 * dx2 + dy2_sq > lim2_sq) {
-                continue;
-            }
-            const int32_t dpx = x * 16 + 8 - pe->x0;
-            /* Perpendicular distance in Q4 */
-            const int32_t perp = sp_abs((dpx * pe->nx + dpy * pe->ny) >> 12);
-            if (perp >= half_w) {
-                continue;
-            }
-            /* Tangential projection in Q4 (clamp smoothly at endpoints) */
-            const int32_t tang = (dpx * pe->tx + dpy * pe->ty) >> 12;
-            int cov = ((half_w - perp) * 255) / half_w;
-            if (tang < 0) {
-                if (tang <= -half_w) { continue; }
-                cov = (cov * (half_w + tang)) / half_w;
-            } else if (tang > pe->len16) {
-                const int32_t over = tang - pe->len16;
-                if (over >= half_w) { continue; }
-                cov = (cov * (half_w - over)) / half_w;
-            }
-            const unsigned a = (unsigned)((cov * pe->alpha) >> 8);
-            if (a > 0u) {
-                row[x] = sp_add565(row[x], pe->color, a, swap_bytes);
-            }
-        }
-    }
-}
-
-void jr_showpiece_holo_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes,
-                            uint32_t now_ms, int max_r, jr_holo_mode_t mode,
-                            int tilt_x, int tilt_y,
-                            const uint8_t bands[16], uint8_t amp, int strength)
-{
-    if (dst == NULL || nrows <= 0 || strength <= 0 || max_r <= 4) {
-        return;
-    }
+    if (!dst || nrows <= 0 || strength <= 0 || (unsigned)mode > JR_WAVE_REACTOR) return;
+    const int r = sp_clamp(max_r, 0, 192) & ~3;
     const int y1 = y0 + nrows;
-    if (y1 <= 232 - max_r || y0 > 233 + max_r) {
-        return;
-    }
-    if (strength > 255) {
-        strength = 255;
-    }
-
-    holo_prepare(&s_holo_cache, now_ms, max_r, mode, tilt_x, tilt_y, bands, amp, strength);
-    const holo_cache_t *c = &s_holo_cache;
-
-    /* 1. Depth-cued anti-aliased wireframe edges */
-    for (int i = 0; i < HOLO_EDGES; ++i) {
-        holo_draw_edge(dst, y0, y1, swap_bytes, &c->e[i], max_r);
-    }
-
-    /* 2. Glowing depth-cued vertex orbs (near = bright ice-white + halo) */
-    for (int i = 0; i < HOLO_VERTS; ++i) {
-        const holo_pv_t *v = &c->v[i];
-        const bool inner = (i >= 12);
-        const int halo_r = v->depth > 150 ? 5 : (v->depth > 80 ? 4 : 3);
-        const uint16_t halo_col = inner ? c->inner_col
-            : sp_lerp565(c->far_col, c->near_col, v->depth);
-        const int halo_a = ((85 + ((v->depth * 145) >> 8) + (v->energy >> 2)) * strength) >> 8;
-        sp_glow_orb_rows(dst, y0, y1, swap_bytes, v->sx16, v->sy16, halo_r,
-                         halo_col, (uint8_t)sp_clamp(halo_a, 0, 255), max_r);
-        if (v->depth >= 96) {
-            const int core_a = ((110 + (((v->depth - 96) * 145) / 159)) * strength) >> 8;
-            sp_glow_orb_rows(dst, y0, y1, swap_bytes, v->sx16, v->sy16, 2,
-                             c->core_col, (uint8_t)sp_clamp(core_a, 0, 255), max_r);
+    if (!r || y1 <= 233-r || y0 >= 233+r) return;
+    static wave_frame_t frame;
+    wave_prepare(&frame, ms, r, mode, tx, ty, bands, amp);
+    strength = sp_clamp(strength, 0, 255);
+    static const uint8_t energy[] = {228,85,59,42,162,41,57,81,212};
+    for (int i = 0; i < r/2; ++i) {
+        const wave_knot_t *k = &frame.knot[i];
+        int low = SP_H*16, high = 0;
+        for (int j = 0; j < 2; ++j) {
+            for (int m = 0; m < 3; ++m) {
+                const int y = k[j].y16[m];
+                if (low > y) low = y;
+                if (high < y) high = y;
+            }
+        }
+        if (y0*16 > high+176 || y1*16 < low-176) continue;
+        for (int l = 0; l <= 8; ++l) {
+            const int j = l >= 4, t = l - j*4;
+            const int start = (k->y16[j]*(4-t) + k->y16[j+1]*t) >> 2;
+            const int end = (k[1].y16[j]*(4-t) + k[1].y16[j+1]*t) >> 2;
+            const bool ridge = (l & 3) == 0;
+            const int width = (ridge ? 26 : 16) + sp_abs(end-start)/9;
+            const int spread = ridge ? 160 : width;
+            if (y0*16 > (start > end ? start : end)+spread ||
+                y1*16 < (start < end ? start : end)-spread) continue;
+            const int light = (k->light * strength * energy[l]) >> 16;
+            const int ink = ridge ? (l == 4 ? 32 : 58) : 0;
+            const uint16_t c = sp_lerp565(k->color, 0xffff, ink);
+            for (int s = 0; s < 4; ++s) {
+                const int x = 233 - r + i*4 + s;
+                const int yc = start + ((end-start)*(s*2+1) >> 3);
+                const int lo = sp_clamp((yc - spread) >> 4, y0, y1);
+                const int hi = sp_clamp(((yc + spread) >> 4) + 1, y0, y1);
+                for (int y = lo; y < hi; ++y) {
+                    const int d = sp_abs(y*16 + 8 - yc);
+                    if (d >= spread || !sp_in_circle(x, y, r)) continue;
+                    uint16_t *p = dst + (size_t)(y-y0)*SP_W + x;
+                    if (ridge) {
+                        const int a = ((spread - d)*(spread - d)*light) >> 17;
+                        *p = sp_add565(*p, k->color, a, swap);
+                    }
+                    if (d < width) {
+                        const int a = light * (width-d) / width;
+                        *p = sp_add565(*p, c, a, swap);
+                    }
+                }
+            }
         }
     }
 }
@@ -1139,7 +805,7 @@ void jr_showpiece_orrery_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes,
 }
 
 /* ==========================================================================
- * SHOWPIECE #2: WATCH:REACTOR (32-BAR RADIAL SPECTRUM + 3D HOLO + HH:MM)
+ * SHOWPIECE #2: WATCH:REACTOR (32-BAR RADIAL SPECTRUM + 3D WAVE + HH:MM)
  *
  * Strictly confined inside dial_reactor.eaf's recessed chamber (r <= 122).
  * ========================================================================== */
@@ -1148,7 +814,7 @@ void jr_showpiece_orrery_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes,
 #define REACTOR_BARS       32
 #define REACTOR_BAR_R0     82
 #define REACTOR_BAR_R1_MAX 119
-#define REACTOR_HOLO_R     72
+#define REACTOR_WAVE_R     60
 #define REACTOR_PIP_R      120
 
 typedef struct {
@@ -1358,7 +1024,7 @@ void jr_showpiece_reactor_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes
         }
     }
 
-    /* 3. Thin glowing inner retaining ring at r=76 separating 3D Holo from Spectrum */
+    /* 3. Thin glowing inner retaining ring at r=76 separating voice wave from Spectrum */
     for (int y = y0; y < y1; ++y) {
         uint16_t *row = dst + (size_t)(y - y0) * SP_W;
         glass_ring_row(row, y, 232 - 80, 233 + 80, SP_CX16, SP_CY16,
@@ -1366,71 +1032,20 @@ void jr_showpiece_reactor_rows(uint16_t *dst, int y0, int nrows, bool swap_bytes
                        0x04B9u, (uint8_t)((120 * strength) >> 8), swap_bytes);
     }
 
-    /* 4. Real-Time 3D Rotating Geodesic Hologram Sphere in the dead center (r <= 72) */
-    jr_showpiece_holo_rows(dst, y0, nrows, swap_bytes,
-                           still ? 0u : now_ms, REACTOR_HOLO_R, JR_HOLO_REACTOR,
+    /* Offset the wave's local row origin. This leaves the lower
+     * chord entirely clear for a high-contrast time, without a second
+     * canvas or the old per-pixel elliptical backing pass. */
+    jr_showpiece_wave_rows(dst, y0 + 23, nrows, swap_bytes,
+                           still ? 0u : now_ms, REACTOR_WAVE_R, JR_WAVE_REACTOR,
                            alive ? tilt_x : 0, alive ? tilt_y : 0,
                            bands, amp, strength);
-
-    /* 5. Crisp Luminous Digital Time Readout (HH:MM) with subtle dark backing pill */
-    {
-        char time_str[6];
-        time_str[0] = (char)('0' + (hh / 10));
-        time_str[1] = (char)('0' + (hh % 10));
-        time_str[2] = ':';
-        time_str[3] = (char)('0' + (mm / 10));
-        time_str[4] = (char)('0' + (mm % 10));
-        time_str[5] = '\0';
-
-        const glass_metrics_t mv = glass_font_metrics(GLASS_FONT_VALUE);
-        const int track = 2;
-        const int tw = glass_text_width(GLASS_FONT_VALUE, time_str, 5u, track);
-        const int tx = (SP_W - tw) / 2 + track / 2;
-        const int ty = (SP_H - mv.cap_h) / 2;
-
-        /* Subtle dark elliptical backing halo so digits read sharply over 3D lattice */
-        const int rx_pill = tw / 2 + 12;
-        const int ry_pill = mv.cap_h / 2 + 8;
-        int py0 = 233 - ry_pill;
-        int py1 = 233 + ry_pill;
-        if (py0 < y0) { py0 = y0; }
-        if (py1 >= y1) { py1 = y1 - 1; }
-        for (int y = py0; y <= py1; ++y) {
-            const int dy = y - 233;
-            const int dy_n = (dy * 256) / ry_pill;
-            const int rem = 256 * 256 - dy_n * dy_n;
-            if (rem <= 0) {
-                continue;
-            }
-            const int half_x = (rx_pill * (int)sp_isqrt((uint32_t)rem)) >> 8;
-            const int xlo = sp_clamp(233 - half_x, 0, SP_W - 1);
-            const int xhi = sp_clamp(233 + half_x, 0, SP_W - 1);
-            uint16_t *row = dst + (size_t)(y - y0) * SP_W;
-            for (int x = xlo; x <= xhi; ++x) {
-                const int dx_n = ((x - 233) * 256) / rx_pill;
-                const int e2 = dx_n * dx_n + dy_n * dy_n;
-                if (e2 >= 65536) {
-                    continue;
-                }
-                const int fade = (65536 - e2) >> 8; /* 0..256 */
-                const unsigned da = (unsigned)((fade * 175 * strength) >> 16);
-                row[x] = glass_blend565(row[x], 0x0000u, da, swap_bytes);
-            }
-        }
-
-        /* Cyan subtle shadow + crisp ice-white HH:MM digits */
-        const int text_y0 = ty + mv.ink_top - 1;
-        const int text_y1 = ty + mv.ink_bottom + 1;
+    if (y0 <= 282 && y1 > 244) {
+        const char clock[6] = {'0' + hh / 10, '0' + hh % 10, ':',
+                               '0' + mm / 10, '0' + mm % 10, '\0'};
+        const int tx = (SP_W - glass_text_width(GLASS_FONT_VALUE, clock, 5, 3)) / 2;
         for (int y = y0; y < y1; ++y) {
-            if (y < text_y0 || y > text_y1) {
-                continue;
-            }
             uint16_t *row = dst + (size_t)(y - y0) * SP_W;
-            glass_text_row(row, y, 232 - 70, 233 + 70, GLASS_FONT_VALUE,
-                           time_str, 5u, tx, ty + 1, track,
-                           0x07FFu, (uint8_t)((120 * strength) >> 8), swap_bytes);
-            glass_text_row(row, y, 232 - 70, 233 + 70, GLASS_FONT_VALUE,
-                           time_str, 5u, tx, ty, track,
+            glass_text_row(row, y, 174, 292, GLASS_FONT_VALUE, clock, 5, tx, 249, 3,
                            0xF7FFu, (uint8_t)strength, swap_bytes);
         }
     }

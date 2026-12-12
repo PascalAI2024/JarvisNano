@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# JarvisNano v5 — top-level plain ESP-IDF project (ESP-IDF v5.5.4).
+# JarvisNano v5 — top-level plain ESP-IDF project (ESP-IDF v5.5.6).
 #
 # The release image is rooted here: no ESP-Claw/bootstrap patch layer.
 # Components under components/ are auto-discovered and main/ is the composition

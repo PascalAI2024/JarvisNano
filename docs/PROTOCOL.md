@@ -1,9 +1,9 @@
 # JarvisNano v5 Protocol
 
 > **Runtime authority:** `main/http_routes.c` on the 32 MB **Waveshare ESP32-S3-Touch-AMOLED-1.75C**.
-> Last reconciled with compiled source: **2026-11-23**.
+> Last reconciled with compiled source: **2026-11-23**. Android local mode reviewed against `main/phone.c` and `components/jr_ble` on **2026-12-12**.
 
-JarvisNano runs standalone on the ESP32-S3 by default — owning audio, display, touch, Gemini Live, 18 instant offline tools, and 6 JarvisMCP gateway tools. A browser **Command Deck**, **Codex** operator client, or paired **ZeroChat** phone can interact over the local HTTP control plane on port 80.
+JarvisNano runs standalone on the ESP32-S3 by default — owning audio, display, touch, Gemini 4 Live, 24 local tools, an optional second opinion and six JarvisMCP gateway tools. A browser **Command Deck**, **Codex** operator client, or paired **ZeroChat** phone can interact over the local HTTP control plane on port 80.
 
 ---
 
@@ -11,12 +11,27 @@ JarvisNano runs standalone on the ESP32-S3 by default — owning audio, display,
 
 | Route | Status | Owner of reasoning & audio |
 |---|---|---|
-| `cloud_gemini` | **Active (default)** | Direct ESP32 → Gemini Live WSS; 18 local tools (0 ms) + 6 persistent keep-alive JarvisMCP tools |
+| `cloud_gemini` | **Active (default)** | Direct ESP32 → Gemini 4 Live over WSS with [adaptive voice](ADAPTIVE_VOICE.md) |
 | `private_wifi` | **Active while leased** | Paired ZeroChat phone claims `mode=zerochat`, reads 16 kHz mic PCM, returns sequenced 24 kHz speaker PCM |
 | `desk_codex` | **Optional surface** | Paired desktop/CLI claims `mode=codex`, presents rim-arc choice/notice/progress cards or 466×466 canvases |
-| `private_android` | Planned | Future mutually exclusive BLE audio route (not wired in firmware) |
+| [Android local](#android-local-mode) | **Optional, one boot** | Authenticated Bluetooth LE to a phone running local speech recognition and inference. Replies are text on Nano with optional speech on the phone. |
 
 Entering a `zerochat` lease pauses Gemini with no automatic cloud fallback; lease release, expiry, or physical double-tap restores the prior privacy-safe state.
+
+## Android local mode
+
+With Nano manually muted, hold and release **BOOT** twice for about two seconds each. Repeat while the first hold’s 60-second Wi-Fi claim code is visible. Alternatively, an already paired Wi-Fi client can send `POST /api/phone/local` with token and control headers. No request fields are required.
+
+| Response | Meaning |
+|---|---|
+| `202 {"ok":true,"queued":true}` | Request queued for the normal voice task to review. Wait for `PAIR IN LOCAL AI` on the physical display. |
+| `409 {"ok":false,"error":"mute and finish updates first"}` | Manual privacy pause required, voice task unavailable, switch already pending, admission lock busy, or OTA or boot probation active. A face-down mute alone does not qualify. |
+
+The voice task gives the response 600 ms to leave before switching radios. A queued request also blocks deep sleep. The task discards requests older than two seconds and rechecks privacy and update state before restarting. An active timer, stopwatch, operator lease, desk session, voice turn, card, pending choice or unavailable admission lock can prevent a restart even after a 202. The one-shot boot marker applies only to a software reset outside OTA probation.
+
+During the Bluetooth boot, Wi-Fi, HTTP, OTA, Gemini and wake-word listening are offline. Android authenticates with a **new Bluetooth PIN** displayed on Nano. Pairing enables Studio. The user must separately enable **Serve Nano** for tap shortcuts and optional audio. Neither HTTP nor a Bluetooth write can trigger recording. Nano mutes before sending up to eight seconds of held-button audio. No clip falls back to the cloud.
+
+Swipe down on the idle glass to restart normally. With no authenticated session, two minutes without activity also returns Nano to Wi-Fi. See [Android setup](../android/README.md) and the [GATT packet reference](../android/app/src/main/kotlin/com/ingeniousdigital/jarvisnano/ble/README.md).
 
 ---
 
@@ -38,19 +53,19 @@ Entering a `zerochat` lease pauses Gemini with no automatic cloud fallback; leas
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `/` | Open (LAN) | Embedded **Wi-Fi Command Deck** (`main/diagnostics.html`): live 466×466 mirror, 8-watch switcher, timers/stopwatch, NVS notes, canvas pusher, board probe, crash forensics, logs |
-| `POST` | `/api/glass` | Token + Control | Switch glass & display toggles via query params: `screen=jarvis\|watch\|weather\|status\|activity`, `style=jarvis\|diver\|dress\|pilot\|minimal\|future\|skeleton\|celestial`, `hbm=0\|1` (returns `409` if thermal/battery guard refuses), `ui_sounds=0\|1`. Never touches privacy or lease state. |
+| `GET` | `/` | Open (LAN) | Embedded **Wi-Fi Command Deck** (`main/diagnostics.html`) with a live 466×466 mirror, 10 watch dials, timers, stopwatch, NVS notes, Codex Studio, board probe, crash forensics and logs |
+| `POST` | `/api/glass` | Token + Control | Accepts `screen=jarvis\|watch\|weather\|status\|activity\|desk`, `style=jarvis\|diver\|dress\|pilot\|minimal\|future\|skeleton\|celestial\|orrery\|reactor`, `hbm=0\|1` (returns `409` if thermal or battery limits prevent activation), `ui_sounds=0\|1` and `holo=0\|1` (Home voice wave). Preserves privacy and lease state. |
 | `GET` | `/api/notes` | Token | Read NVS-persisted quick desk notes (`{count, max, notes:[{id, text, created_s}]}`) |
 | `POST` | `/api/notes` | Token + Control | Add a note via JSON `{"text":"..."}` (or `?text=...`), delete one (`?delete=<id>`), or clear all (`?clear=1`) |
 | `POST` | `/api/debug/timer` | Token + Control | Set/manage on-device timers: `?sec=N[&label=...]`, Pomodoro `?focus=M[&label=...]`, `?cancel=1[&label=...]`, or `?dismiss=1` |
 | `POST` | `/api/debug/stopwatch` | Token + Control | Control the 4-lap chronograph: `?action=start\|stop\|lap\|reset` |
-| `POST` | `/api/display/canvas` | Token + Control | Push a raw 466×466 RGB565 LE frame (`434,312` bytes) with `?ttl=ms` (default 30,000 ms), or clear via `?clear=1` |
+| `POST` | `/api/display/canvas` | Token + Control | Push a raw 466×466 RGB565 LE frame (`434,312` bytes) with `?ttl=ms` (default 30,000 ms), or clear a specific upload via `?clear=1&canvas_id=<receipt id>` (409 if stale). Unscoped `?clear=1` remains an explicit operator clear. |
 
 ### Diagnostics, hardware probe & crash forensics
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `/api/cockpit` | Token | Full network, voice, tool, display (`watch_style` across all 8 dials, `sun_rise_min`/`sun_set_min`, HBM, timers), touch, Agent Link, and Brain Link state |
+| `GET` | `/api/cockpit` | Token | Full network, voice, tool, display (`watch_style` across all 10 dials, `sun_rise_min`/`sun_set_min`, HBM, timers), touch, Agent Link, and Brain Link state |
 | `GET` | `/api/device/health` | Token | Derived health verdict, memory headroom, playback jitter counters (`underruns`, `max_gap_ms`, `low_water_ms`, `dac_failures`, `replies`), OTA slot/probation state |
 | `GET` | `/api/gemini/live` | Token | Detailed Gemini WebSocket, audio, tool counters, and transcript tail |
 | `GET` | `/api/diag/board` | Token | Live 1.75C hardware probe (`?gyro=1`, `?watch=pwr\|touch`): GPIO13 TE frequency/period, GPIO3 PWR mirror, QMI8658C registers/temp/gyro, CST9217 15-byte touch report, AXP2101 ADC telemetry, QSPI clock |
@@ -73,12 +88,15 @@ Entering a `zerochat` lease pauses Gemini with no automatic cloud fallback; leas
 | `GET` | `/api/display` | Open (LAN) | Display health, `render_us`/`render_frame_us`, TE wait/timeout stats, and `boot_timing` |
 | `GET` | `/api/display/snapshot.json` | Open (LAN) | Submission-mirror metadata and freshness |
 | `GET` | `/api/display/snapshot.ppm` | Token | Exact submitted 466×466 frame as PPM (software mirror, not panel readback) |
-| `GET` | `/api/display/snapshot.rgb565` | Token | Exact submitted 466×466 frame as raw RGB565 LE |
+| `GET` | `/api/display/snapshot.rgb565` | Token | One fresh 466×466 frame as RGB565 LE. Add `?rle=1` to request [compression](#display-mirror). |
 | `POST` | `/api/display/test?pattern=...` | Token + Control | Deterministic display diagnostic pattern |
 | `POST` | `/api/display/hud?on=0\|1` | Token + Control | HUD frame-cost toggle |
 | `POST` | `/api/display/choices?n=0..3` | Token + Control | Static choice-arc rendering diagnostic (`GET /api/display/choices/hit?x=&y=` checks geometry) |
 | `POST` | `/api/debug/display?knob=N` | Token + Control | Dev renderer perf knob (`0` = shipped path) |
 | `GET/POST` | `/api/device/levels` | Token (+ Control on POST) | Read or persist `volume` (`10..100`) and `brightness` ceiling (`10..100`) |
+| `POST` | `/api/voice/depth?mode=fast\|auto` | Token + Control | Set [voice depth](ADAPTIVE_VOICE.md) for this boot. Read `voice.consult` in the cockpit. |
+| `GET` | `/api/aquarium` | Token | Read the tank state |
+| `POST` | `/api/aquarium?action=...` | Token + Control | Open, close, feed, clean, shake, change biome, add or remove a creature. Targeted feed requires both `x` and `y` inside the circular display and returns 409 if the tank is hidden. |
 | `POST` | `/api/voice/control` | Token + Control | `?armed=0` mutes; `?armed=1` or `?resume=1` resumes **only** if physical privacy is not held |
 | `POST` | `/api/debug/say?text=...` | Token + Control | Inject a text turn into the live Gemini session (works even when mic is muted) |
 | `POST` | `/api/debug/briefing` | Token + Control | Deliver the daily briefing immediately without modifying the once-a-day latch |
@@ -93,6 +111,7 @@ Entering a `zerochat` lease pauses Gemini with no automatic cloud fallback; leas
 | `POST` | `/api/diag/panel-touch?action=start\|cancel` | Token + Control | Physical panel/touch proof challenge |
 | `GET/POST` | `/api/tools/config` | Token + Control | Redacted JarvisMCP status (`GET`) or write-only provisioning (`POST` `{"url","key","project_id"}`) |
 | `POST` | `/api/pairing/claim?rotate=1` | Control + Pair Code | Claim pairing token during 60 s BOOT-hold window |
+| `POST` | `/api/phone/local` | Token + Control | Queue a [one-boot Bluetooth switch](#android-local-mode) on a muted, idle Nano |
 | `POST` | `/api/ota/upload` | Token + Control | Stream `jarvisrobot_v5.bin` into inactive 4 MB OTA slot and reboot into probation |
 | `POST` | `/api/ota/assets` | Token + Control | Stream `emote_assets.bin` into art partition and reboot (`409` during app probation) |
 
@@ -103,17 +122,25 @@ Entering a `zerochat` lease pauses Gemini with no automatic cloud fallback; leas
 | `GET/POST` | `/api/operator/lease` | Open (`GET`) / Token + Control (`POST`) | Read `{active, mode, ttl_ms}` or enter/renew/release `?ttl=S&mode=codex\|zerochat` / `?release=1` |
 | `GET/POST` | `/api/agent/link` | Token | Bounded coding-status companion rim (`working\|verifying\|waiting\|succeeded\|failed`) |
 | `GET` | `/api/brain/outbox?after=N` | Token | Poll physical `surface.action` touch events (8-event monotonic ring) |
-| `POST` | `/api/brain/inbox` | Token + Control | Present, update, or dismiss a bounded Codex card (`surface.present\|update\|dismiss`) |
+| `POST` | `/api/brain/inbox` | Token + Control | Present, update or dismiss a Codex card or [expression](CODEX.md#send-an-expression-or-a-picture) (`surface.present\|update\|dismiss`) |
 | `GET` | `/api/companion/audio/in` | Token + Lease | ZeroChat 16 kHz mono PCM16 LE mic stream (`?after=latest\|N&max_samples=512..8192`); returns `423 Locked` while muted |
 | `POST` | `/api/companion/audio/out` | Token + Control + Lease | Sequenced 24 kHz mono PCM16 LE speaker upload (`?seq=N&end=0\|1`, monotonic `seq`, idempotent retry of immediate previous `seq`) |
 
 ---
 
-## Built-in voice tools (24 declared)
+## Display mirror
 
-Defined in `main/main.c` (`DEVICE_TOOL_DECL_COUNT == 24U`) and routed by `components/jr_core/src/tool_policy.c`:
+The [Command Deck](CODEX.md) requests `GET /api/display/snapshot.rgb565?rle=1`. Check the response before decoding. A busy display can return 503. The pairing code stays masked.
 
-### 18 instant offline tools (0 ms, no gateway required)
+* With `X-Jarvis-RGB565-Packing: rle1`, each packet starts with one byte. The low seven bits plus one give the pixel count. If the high bit is set, repeat the next two bytes that many times. Otherwise read that many two-byte pixels.
+* Without the packing header, read raw RGB565. The server can fall back to raw when scratch space is tight.
+* Both paths must produce exactly 434,312 bytes. Discard incomplete frames and reject runs that exceed the output buffer.
+
+## Built-in voice tools
+
+The [catalogue](../main/main.c) holds 31 declarations. Fast omits `second_opinion` at setup. Without a usable gateway, the device omits six more.
+
+### 24 local handlers
 
 | Tool | Arguments | Behavior |
 |---|---|---|
@@ -128,13 +155,23 @@ Defined in `main/main.c` (`DEVICE_TOOL_DECL_COUNT == 24U`) and routed by `compon
 | `list_notes` | *(none)* | Read all pinned NVS desk notes |
 | `clear_notes` | `target?` (`'all'`, ID, or keyword) | Remove pinned NVS desk notes |
 | `daily_briefing` | *(none)* | Live summary: date, weather, 12 h rain outlook, notes, timers, tasks, battery |
-| `set_glass` | `screen?`, `watch_style?` | Switch ring screen and/or persist any of the 8 watch dials |
+| `set_glass` | `screen?`, `watch_style?` | Switch ring screen and/or persist any of the 10 watch dials |
 | `device_status` | *(none)* | Live battery, USB/charge, RSSI, die temp, levels, watch style, mute, uptime, timers |
 | `set_volume` | `level` (`10..100`) | Persist speaker volume with on-glass receipt |
 | `set_brightness` | `level` (`10..100`) | Persist mood-capped brightness ceiling with on-glass receipt |
-| `set_ui_sounds` | `enabled` (`bool`) | Toggle and persist subtle touch feedback cues |
+| `set_ui_sounds` | `enabled` (`bool`) | Toggle and persist control and expression sounds |
 | `set_sunlight` | `enabled` (`bool`) | Toggle CO5300 HBM (`0x66`; 5 min auto-revert; refused if chip > 65 °C or battery < 25% off USB) |
 | `ask_user` | `question`, `options[]` | Render interactive rim-arc choice card on glass; returns user's physical tap |
+| `set_desk_mode` | `mode`, `minutes?`, `label?`, `silent?` | Choose on_air, focus, breathe or normal |
+| `start_breathe` | `pattern?`, `cycles?`, `silent?` | Start a guided breathing session |
+| `complete_note` | `target` | Mark a note complete |
+| `set_battery_care` | `enable` | Choose the desk or travel charging limit |
+| `show_gist` | `eyebrow`, `hero`, `detail?`, `footer?` | Show a short reply on the glass |
+| `aquarium` | `action`, `species?`, `name?`, `biome?` | Manage Nano Reef or read tank status |
+
+### Auto only
+
+`second_opinion(question)` sends one bounded text question to a separate Gemini 4 Live session at Medium depth. See [privacy and provider usage](ADAPTIVE_VOICE.md).
 
 ### 6 JarvisMCP gateway tools (persistent HTTPS keep-alive)
 

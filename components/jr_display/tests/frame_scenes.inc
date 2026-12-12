@@ -55,7 +55,8 @@ static const fc_scene_t FC_SCENES[] = {
     { "desk",          JR_DISPLAY_SPACE_DESK,    JR_DISPLAY_OVERLAY_NONE,   0,                74, true,  false, FC_SETTLED, FC_SETTLED, false, 0, 0, 0, 0 },
     { "activity",      JR_DISPLAY_SPACE_ACTIVITY,JR_DISPLAY_OVERLAY_NONE,   0,                74, true,  false, FC_SETTLED, FC_SETTLED, false, 0, 0, 0, 0 },
     { "shade",         JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_SHADE,  0,                74, true,  false, FC_SETTLED, FC_SETTLED, false, 0, 0, 0, 0 },
-    { "detail",        JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_DETAIL, 0,                74, true,  false, FC_SETTLED, FC_SETTLED, true,  0, 0, 0, 0 },
+    { "detail",        JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_DETAIL, 0,                74, true,  false, FC_SETTLED, FC_SETTLED, false, 0, 0, 0, 0 },
+    { "ota",           JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_DETAIL, 0,                74, true,  false, FC_SETTLED, FC_SETTLED, true,  0, 0, 1, 0 },
     /* the recorded shapes' edges: the ring at a sliver and at nearly full, the desk ring and the shade part-way through their entry */
     { "status-1",      JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_NONE,   0,                1,  false, false, FC_SETTLED, FC_SETTLED, false, 0, 0, 0, 0 },
     { "status-99",     JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_NONE,   0,                99, false, false, FC_SETTLED, FC_SETTLED, false, 0, 0, 0, 0 },
@@ -70,7 +71,7 @@ static const fc_scene_t FC_SCENES[] = {
     /* the lease caption over the home face, over the control shade and over the detail sheet */
     { "home-lease",   JR_DISPLAY_SPACE_JARVIS,  JR_DISPLAY_OVERLAY_NONE,   0, 74, true, false, FC_SETTLED, FC_SETTLED, false, 0, 0, 1, 0 },
     { "shade-lease",  JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_SHADE,  0, 74, true, false, FC_SETTLED, FC_SETTLED, false, 0, 0, 1, 0 },
-    { "detail-lease", JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_DETAIL, 0, 74, true, false, FC_SETTLED, FC_SETTLED, true,  0, 0, 1, 0 },
+    { "detail-lease", JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_DETAIL, 0, 74, true, false, FC_SETTLED, FC_SETTLED, false, 0, 0, 1, 0 },
     /* the control shade while the mood ladder has the panel dimmed (the owner's setting is 80) */
     { "shade-dimmed", JR_DISPLAY_SPACE_STATUS,  JR_DISPLAY_OVERLAY_SHADE,  0, 74, true, false, FC_SETTLED, FC_SETTLED, false, 0, 0, 0, 30 },
 };
@@ -310,10 +311,10 @@ static inline __attribute__((always_inline)) void fc_frame_body(const fc_scene_t
     for (int y = 0; y < 466; y += 12) {
         const int y2 = y + 12 > 466 ? 466 : y + 12;
         uint16_t *p = fb + (size_t)y * 466;
+        if (apply_foreground_screen(ctx, y, y2, p)) continue;
         (void)rest_eligible(ctx);
         apply_hud_overlay(ctx, 0, y, 466, y2, p);
         apply_shell_overlay(ctx, 0, y, 466, y2, p);
-        apply_surface_overlay(ctx, 0, y, 466, y2, p);
     }
 }
 

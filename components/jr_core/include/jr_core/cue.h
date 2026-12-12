@@ -3,7 +3,7 @@
  *
  * jr_cue — quiet interface sounds. Pure: no drivers, no FreeRTOS.
  *
- * Eight generated cues (24 kHz mono, multi-harmonic, nothing stored in flash):
+ * Eight control cues and seven voices for each of 16 expressions (24 kHz mono, multi-harmonic, no stored PCM):
  *   TICK     the screen changed          ~22 ms, crisp mechanical crown click
  *   CONFIRM  a control went on           ~90 ms, dual-harmonic G5 -> D6 glass chime
  *   DISMISS  a control went off / closed ~70 ms, smooth A5 -> D5 optical glass drop
@@ -13,8 +13,8 @@
  *   MUTE_ON  privacy mute engaged        ~65 ms, warm descending mechanical thock
  *   MUTE_OFF privacy mute released       ~75 ms, bright airy ascending octave bloom
  *
- * jr_cue_allow() is the single gate. A cue is silent unless every rule holds:
- * the owner's ui_sounds setting is on, the touch was physical, the speaker is
+ * jr_cue_allow() permits physical controls or a paired expression while idle.
+ * The owner's ui_sounds setting must be on, the speaker is
  * not muted by the owner, no voice session has the microphone open, the mood
  * is AWAKE or AMBIENT, no update is running, and rate-limit gaps hold (120 ms
  * for TICK, 45 ms for SCRUB).
@@ -28,6 +28,7 @@
 
 #include "jr_core/mood.h"
 #include "jr_core/session.h"
+#include "jr_ports/expression.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,9 +40,10 @@ extern "C" {
 #define JR_CUE_MAX_PERMILLE     50u
 #define JR_CUE_TICK_MIN_GAP_MS  120u
 #define JR_CUE_SCRUB_MIN_GAP_MS 45u
-/* Largest cue budget, in samples (max 130 ms; MODE is 120 ms): sizes a caller's
+#define JR_CUE_EXPRESSION_MIN_GAP_MS 1000u
+/* Largest cue budget, in samples (including the celebration): sizes a caller's
  * scratch buffer. */
-#define JR_CUE_MAX_SAMPLES      (JR_CUE_SAMPLE_RATE_HZ * 130u / 1000u)
+#define JR_CUE_MAX_SAMPLES      (JR_CUE_SAMPLE_RATE_HZ * 260u / 1000u)
 
 typedef enum {
     JR_CUE_TICK = 0,
@@ -52,11 +54,13 @@ typedef enum {
     JR_CUE_MODE,
     JR_CUE_MUTE_ON,
     JR_CUE_MUTE_OFF,
-    JR_CUE_KIND_COUNT,
+    JR_CUE_EXPRESSION,
+    JR_CUE_KIND_COUNT = JR_CUE_EXPRESSION + JR_EX_COUNT,
 } jr_cue_kind_t;
 
 typedef enum {
     JR_CUE_SOURCE_PHYSICAL = 0,   /* a finger on the glass */
+    JR_CUE_SOURCE_COMPANION,      /* a new paired expression */
     JR_CUE_SOURCE_SYNTHETIC,      /* injected over HTTP: never makes a sound */
 } jr_cue_source_t;
 
@@ -74,6 +78,8 @@ typedef struct {
     bool tick_seen;
     uint32_t last_scrub_ms;
     bool scrub_seen;
+    bool expression_seen;
+    uint32_t last_expression_ms;
 } jr_cue_gate_t;
 
 /* True while the microphone is open to the model or the model is answering:
@@ -88,6 +94,9 @@ bool jr_cue_allow(jr_cue_gate_t *gate, const jr_cue_ctx_t *ctx,
 /* Amplitude, in permille of full scale, for an owner volume of 10..100. Never
  * above JR_CUE_MAX_PERMILLE. */
 uint16_t jr_cue_amplitude_permille(jr_cue_kind_t kind, int owner_volume);
+
+/* Convert an exact wire key, or return JR_CUE_KIND_COUNT for unknown names. */
+jr_cue_kind_t jr_cue_expression(const char *name);
 
 /* Samples one cue renders to (0 for an invalid kind). */
 size_t jr_cue_samples(jr_cue_kind_t kind);

@@ -33,8 +33,49 @@ static esp_err_t httpd_resp_set_hdr(httpd_req_t *r,const char *n,const char *s)
 { (void)r; if(strcmp(n,"Cache-Control")) abort(); snprintf(cache,sizeof cache,"%s",s); return ESP_OK; }
 static esp_err_t httpd_resp_send(httpd_req_t *r,const char *s,size_t n)
 { (void)r; if(n>=sizeof response) abort(); memcpy(response,s,n);response[n]=0;++sent;return ESP_OK; }
+/* Check the actual packet writer with a streaming client and forced partial
+ * packets. A dropped connection must terminate the transfer immediately. */
+#include <assert.h>
+static uint16_t source[466 * 466];
+static size_t pixels, packed, ended;
+static bool fail_send;
+static esp_err_t httpd_resp_send_chunk(httpd_req_t *req, const char *data, size_t size)
+{
+    (void)req;
+    if (fail_send) return ESP_FAIL;
+    if (!size) { ++ended; return ESP_OK; }
+    packed += size;
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < size;) {
+        unsigned h = p[i++], n = (h & 127) + 1;
+        for (unsigned j = 0; j < n; ++j) {
+            assert(i + 2 <= size && pixels < sizeof source / sizeof *source);
+            assert(memcmp(p + i, source + pixels++, 2) == 0);
+            if (!(h & 128) || j + 1 == n) i += 2;
+        }
+    }
+    return ESP_OK;
+}
 __PRODUCTION_HANDLER__
+static void test_packets(void)
+{
+    uint8_t buf[257]; /* exactly one worst-case literal packet */
+    size_t count = sizeof source / sizeof *source;
+    assert(display_send_rle1(NULL, source, count, buf, 256) == ESP_ERR_INVALID_SIZE);
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        for (size_t i = 0; i < count; ++i)
+            source[i] = kind == 0 ? 0 : kind == 1 || i % 263 < 130 ? (uint16_t)i : 0xabcd;
+        pixels = packed = ended = 0;
+        assert(display_send_rle1(NULL, source, count, buf, sizeof buf) == ESP_OK);
+        assert(pixels == count && ended == 1);
+        if (kind == 0) assert(packed == 3 * ((count + 127) / 128));
+        if (kind == 1) assert(packed == sizeof source + (count + 127) / 128);
+    }
+    fail_send = true;
+    assert(display_send_rle1(NULL, source, count, buf, sizeof buf) == ESP_FAIL);
+}
 int main(int argc,char **argv) {
+    test_packets();
  if(argc!=2) return 2;
  unsigned bits=(unsigned)strtoul(argv[1],NULL,10);
  cached.init_state=JR_DISPLAY_INIT_READY;

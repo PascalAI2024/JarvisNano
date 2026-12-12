@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "jr_core/consult_policy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,8 @@ typedef enum {
     JR_TOOL_STATUS_HTTP_ERROR,
     JR_TOOL_STATUS_BAD_RESPONSE,
     JR_TOOL_STATUS_INTERNAL_ERROR,
+    JR_TOOL_STATUS_UNAVAILABLE,
+    JR_TOOL_STATUS_RATE_LIMITED,
 } jr_tool_status_t;
 
 typedef struct {
@@ -52,6 +55,9 @@ typedef struct {
     /* Set only after an on-device physical approval. This is carried outside
      * model-provided args so Gemini cannot forge a confirmation field. */
     bool physical_confirmed;
+    /* Optional firmware callback, valid for the worker's lifetime. Only a
+     * second_opinion job uses it and a missing callback denies the request. */
+    bool (*consult_allowed)(void);
 } jr_tool_job_t;
 
 typedef struct {
@@ -89,8 +95,8 @@ esp_err_t jr_tools_start(void);
 esp_err_t jr_tools_reload_config(void);
 bool jr_tools_is_configured(void);
 
-/* Nonblocking, deep-copying queue API. ESP_ERR_TIMEOUT means the fixed job
- * queue is full; no caller pointer is retained. */
+/* Nonblocking queue API. ESP_ERR_TIMEOUT means the fixed job queue is full.
+ * Strings are deep-copied. The optional firmware callback is copied by value. */
 esp_err_t jr_tools_submit(const jr_tool_job_t *job);
 
 /* session_gen for a job the DEVICE owns (a weather glance, a status probe):
@@ -159,6 +165,10 @@ bool jr_tools_oversize_result(char *out, size_t out_cap, int64_t announced,
  * `out` always ends up NUL-terminated; it reads "" before the first job. */
 uint32_t jr_tools_oversize_count(void);
 void jr_tools_last_target(char *out, size_t out_cap);
+
+/* Snapshot of the local consult budget. Either output may be NULL.
+ * A wait of UINT32_MAX means a request is still in flight. */
+void jr_tools_consult_stats(jr_consult_policy_t *out, uint32_t *wait_ms);
 
 /* Stable idempotency key for physically confirmed mutations. The boot/session
  * namespace prevents provider-local ids (for example, "call_1") from

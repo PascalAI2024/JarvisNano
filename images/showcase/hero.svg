@@ -1,0 +1,214 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1440" height="490" viewBox="0 0 1440 490" role="img"
+     aria-labelledby="title description">
+  <title id="title">JarvisNano — A voice companion for your desk</title>
+  <desc id="description">ESP32-S3, Gemini 4 Live and Codex. A round AMOLED concept with a luminous orange voice waveform, a machined graphite bezel and cool cyan reflections.</desc>
+  <defs>
+    <linearGradient id="midnight" x2=".92" y2=".35">
+      <stop stop-color="#121c27"/>
+      <stop offset=".54" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#090e14"/>
+    </linearGradient>
+    <radialGradient id="pool">
+      <stop stop-color="#3697ad" stop-opacity=".4"/>
+      <stop offset="1" stop-color="#2e93ac" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ember">
+      <stop stop-color="#ff6d29" stop-opacity=".82"/>
+      <stop offset=".47" stop-color="#ff5722" stop-opacity=".33"/>
+      <stop offset="1" stop-color="#ff4600" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse" x="35" y="42">
+      <path d="M0 48V0H48" fill="none" stroke="#a1d7e8" stroke-opacity=".18"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".72" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity=".4"/>
+    </linearGradient>
+    <mask id="field"><path d="M555 0H1440V490H555Z" fill="url(#fade)"/></mask>
+    <linearGradient id="wall" x1=".35" y1="1" x2=".97" y2=".08">
+      <stop stop-color="#050608"/>
+      <stop offset=".19" stop-color="#42211a"/>
+      <stop offset=".36" stop-color="#15171c"/>
+      <stop offset=".54" stop-color="#252831"/>
+      <stop offset=".74" stop-color="#0d0f13"/>
+      <stop offset=".88" stop-color="#56606a"/>
+      <stop offset="1" stop-color="#141a23"/>
+    </linearGradient>
+    <linearGradient id="steel" x1=".18" y1="0" x2=".82" y2="1">
+      <stop stop-color="#576977"/>
+      <stop offset=".1" stop-color="#cbe4ee"/>
+      <stop offset=".19" stop-color="#607786"/>
+      <stop offset=".36" stop-color="#26303a"/>
+      <stop offset=".55" stop-color="#0f1319"/>
+      <stop offset=".78" stop-color="#4c4b4a"/>
+      <stop offset=".9" stop-color="#89756d"/>
+      <stop offset="1" stop-color="#272331"/>
+    </linearGradient>
+    <linearGradient id="bezel" x1=".22" y1=".04" x2=".71" y2="1">
+      <stop stop-color="#384352"/>
+      <stop offset=".18" stop-color="#18222d"/>
+      <stop offset=".56" stop-color="#090d12"/>
+      <stop offset=".88" stop-color="#282931"/>
+      <stop offset="1" stop-color="#141117"/>
+    </linearGradient>
+    <linearGradient id="inlay" x1=".18" y1="0" x2=".83" y2=".98">
+      <stop stop-color="#020308"/>
+      <stop offset=".45" stop-color="#303945"/>
+      <stop offset=".54" stop-color="#151b22"/>
+      <stop offset=".85" stop-color="#4c4a4e"/>
+      <stop offset="1" stop-color="#ef9974"/>
+    </linearGradient>
+    <radialGradient id="glass" cx=".38" cy=".22" r=".81">
+      <stop stop-color="#10202a"/>
+      <stop offset=".52" stop-color="#050b12"/>
+      <stop offset=".85" stop-color="#020509"/>
+      <stop offset="1" stop-color="#130e11"/>
+    </radialGradient>
+    <linearGradient id="specular" x1=".25" y1="0" x2=".46" y2=".73">
+      <stop stop-color="#c5efff" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#79dfff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="voice" gradientUnits="userSpaceOnUse" x1="0" y1="-94" x2="0" y2="94">
+      <stop stop-color="#ff5722"/>
+      <stop offset=".36" stop-color="#ff884a"/>
+      <stop offset=".51" stop-color="#ffda99"/>
+      <stop offset=".63" stop-color="#ff9354"/>
+      <stop offset="1" stop-color="#ff5722"/>
+    </linearGradient>
+    <linearGradient id="charge">
+      <stop stop-color="#ff5722" stop-opacity="0"/>
+      <stop offset=".28" stop-color="#ff5722"/>
+      <stop offset=".6" stop-color="#ffb975"/>
+      <stop offset=".94" stop-color="#ff5722" stop-opacity=".51"/>
+      <stop offset="1" stop-color="#ff5722" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="bloom" x="-1" y="-1" width="3" height="3">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <filter id="halo" x="-1" y="-1" width="3" height="3">
+      <feGaussianBlur stdDeviation="3.5"/>
+    </filter>
+    <path id="wave" d="M-141 -1V1 M-132 -4V4 M-123 -10V10 M-114 -5V5
+      M-105 -15V15 M-96 -32V32 M-87 -21V21 M-78 -8V8 M-69 -17V17
+      M-60 -47V47 M-51 -62V62 M-42 -33V33 M-33 -13V13 M-24 -23V23
+      M-15 -54V54 M-6 -97V97 M3 -75V75 M12 -38V38 M21 -18V18 M30 -33V33
+      M39 -66V66 M48 -49V49 M57 -27V27 M66 -9V9 M75 -21V21 M84 -33V33
+      M93 -18V18 M102 -7V7 M111 -12V12 M120 -6V6 M129 -3V3 M138 -1V1"/>
+    <path id="cross" d="M-5 0H5M0 -5V5"/>
+    <path id="index" d="M0 -159V-151"/>
+    <g id="quadrant">
+      <use xlink:href="#index" transform="rotate(15)"/>
+      <use xlink:href="#index" transform="rotate(30)"/>
+      <use xlink:href="#index" transform="rotate(45)"/>
+      <use xlink:href="#index" transform="rotate(60)"/>
+      <use xlink:href="#index" transform="rotate(75)"/>
+    </g>
+    <!-- Reusable double-storey a in the outlined logotype. -->
+    <path id="letter-a" fill-rule="evenodd" d="M3 47C5 32 19 23 39 23C61 23 73 33 73 52V100H53V91
+      C48 98 39 102 27 102C11 102 0 93 0 79C0 64 11 56 32 55L52 54V51
+      C52 43 47 39 38 39C30 39 25 42 24 47Z M52 67L36 68C26 69 21 72 21 78
+      C21 84 26 87 34 87C44 87 52 81 52 72Z"/>
+  </defs>
+
+  <!-- A quiet drafting grid behind the instrument. -->
+  <path fill="url(#midnight)" d="M0 0H1440V490H0Z"/>
+  <ellipse cx="1060" cy="159" rx="430" ry="380" fill="url(#pool)" opacity=".66"/>
+  <path fill="url(#grid)" mask="url(#field)" d="M555 0H1440V490H555Z"/>
+  <g transform="translate(1091 234)" fill="none" stroke="#9be4f9">
+    <g stroke-opacity=".14">
+      <circle r="250"/>
+      <circle r="283" stroke-dasharray="1 7"/>
+      <path d="M-307 0H349M0 -234V256"/>
+      <path d="M-220 -172A279 279 0 0 1 -172 -220M220 172A279 279 0 0 1 172 220"/>
+    </g>
+    <g stroke-opacity=".48">
+      <use xlink:href="#cross" x="-250"/>
+      <use xlink:href="#cross" x="250"/>
+      <use xlink:href="#cross" x="-240" y="-192"/>
+      <use xlink:href="#cross" x="240" y="-192"/>
+      <use xlink:href="#cross" x="-240" y="192"/>
+      <use xlink:href="#cross" x="240" y="192"/>
+    </g>
+  </g>
+
+  <!-- Custom JarvisNano lettering keeps its spacing on every host. -->
+  <g transform="translate(82 129) scale(.97)">
+    <g fill="#f5f9fc">
+      <path d="M52 0H74V66C74 89 60 102 37 102C14 102 0 89 0 67H22
+        C22 78 28 83 37 83C47 83 52 77 52 66Z"/>
+      <use xlink:href="#letter-a" x="80"/>
+      <path d="M163 25H183V39C187 28 196 22 209 24V44C192 42 184 49 184 63V100H163Z"/>
+      <path d="M211 25H234L251 79L268 25H290L263 100H238Z"/>
+      <circle cx="306" cy="5" r="11.5"/>
+      <path d="M295.5 25H316.5V100H295.5Z"/>
+      <path d="M390 47H370C369 41 364 38 356 38C349 38 345 41 345 45
+        C345 50 349 51 363 54C383 58 392 64 392 77C392 92 379 102 358 102
+        C337 102 324 92 323 77H344C345 83 350 87 359 87C367 87 371 84 371 80
+        C371 75 367 73 353 70C334 67 325 60 325 47C325 32 338 23 357 23C377 23 389 32 390 47Z"/>
+    </g>
+    <g fill="#FF5722">
+      <path d="M403 100V0H423L469 63V0H490V100H471L424 37V100Z"/>
+      <use xlink:href="#letter-a" x="500"/>
+      <path d="M584 25H604V36C609 28 617 23 629 23C646 23 656 34 656 53V100
+        H635V57C635 47 630 41 621 41C611 41 605 48 605 59V100H584Z"/>
+      <path fill-rule="evenodd" d="M703 23C726 23 742 39 742 62.5C742 86 726 102 703 102
+        C680 102 664 86 664 62.5C664 39 680 23 703 23Z M703 40C692 40 685 49 685 62.5
+        C685 76 692 85 703 85C714 85 721 76 721 62.5C721 49 714 40 703 40Z"/>
+    </g>
+  </g>
+  <text x="84" y="292" font-family="Arial, Helvetica, sans-serif" font-size="39"
+        letter-spacing="-.45" fill="#e3ebf3">A voice companion for your desk</text>
+  <g font-family="'Courier New', monospace" font-size="22" font-weight="bold" letter-spacing="1.8" fill="#a7bfd0">
+    <text x="86" y="365">ESP32-S3</text>
+    <text x="270" y="365">GEMINI 4 LIVE</text>
+    <text x="530" y="365">CODEX</text>
+    <path stroke="#FF5722" stroke-width="2.5" d="M231 368L240 347M491 368L500 347"/>
+  </g>
+
+  <!-- Warm contact light and a recessed base. -->
+  <ellipse cx="1107" cy="443" rx="313" ry="46" fill="url(#ember)" opacity=".7"/>
+  <ellipse cx="1108" cy="436" rx="162" ry="17" fill="#050506"/>
+  <ellipse cx="1108" cy="435" rx="155" ry="17" fill="none" stroke="#ff5722" stroke-width="5" filter="url(#halo)"/>
+  <ellipse cx="1108" cy="435" rx="155" ry="17" fill="#0a0909" stroke="url(#charge)" stroke-width="2.5"/>
+  <ellipse cx="1108" cy="428" rx="150" ry="17" fill="#171821" stroke="#07080c" stroke-width="3"/>
+
+  <g transform="translate(1091 234)">
+    <!-- The offset back and chamfered rim give the disc its depth. -->
+    <circle cx="16" cy="12" r="203" fill="url(#wall)" stroke="#06080a" stroke-width="2"/>
+    <circle cx="11" cy="8" r="203" fill="none" stroke="#000" stroke-opacity=".72" stroke-width="10" stroke-dasharray="1.5 2.3"/>
+    <circle cx="6" cy="4" r="203" fill="#0a0c10" stroke="url(#inlay)"/>
+    <circle r="203" fill="url(#steel)"/>
+    <circle r="199.5" fill="url(#bezel)" stroke="#00050c" stroke-width="1.5"/>
+    <circle r="195" fill="none" stroke="url(#steel)" stroke-opacity=".36"/>
+    <circle r="190" fill="none" stroke="#a7c4d6" stroke-opacity=".39" stroke-width="5" stroke-dasharray=".92 4.054"/>
+    <circle r="183.5" fill="url(#inlay)" stroke="#000" stroke-width="1.5"/>
+    <circle r="180.5" fill="#010204"/>
+    <circle r="174.5" fill="url(#glass)" stroke="#35404c" stroke-width="1.2"/>
+    <path d="M-173 0A173 173 0 0 1 144 -96Q-50 -83 -173 42Z" fill="url(#specular)" opacity=".55"/>
+    <g fill="none" stroke-linecap="round">
+      <path d="M-194 -55A201.7 201.7 0 0 1 -50 -195" stroke="#d8f7ff" stroke-opacity=".8"/>
+      <path d="M-164 -47A170.6 170.6 0 0 1 -77 -152" stroke="#62daff" stroke-opacity=".65"/>
+      <path d="M119 159A198.6 198.6 0 0 1 -76 183.5" stroke="url(#charge)" stroke-width="2"/>
+      <circle r="157" stroke="#7bacc4" stroke-opacity=".55" stroke-width="3" stroke-dasharray=".75 7.47"/>
+      <g stroke="#abcad8" stroke-width="1.6" stroke-opacity=".88">
+        <use xlink:href="#quadrant"/>
+        <use xlink:href="#quadrant" transform="rotate(90)"/>
+        <use xlink:href="#quadrant" transform="rotate(180)"/>
+        <use xlink:href="#quadrant" transform="rotate(270)"/>
+      </g>
+      <path d="M-35 -154A158 158 0 0 1 35 -154" stroke="#69e5ff" stroke-width="5" filter="url(#halo)" opacity=".68"/>
+      <path d="M-35 -154A158 158 0 0 1 35 -154" stroke="#93f4ff" stroke-width="2.5"/>
+      <path d="M-35 154A158 158 0 0 0 35 154" stroke="#ff5722" stroke-width="5" filter="url(#halo)"/>
+      <path d="M-35 154A158 158 0 0 0 35 154" stroke="#ff9156" stroke-width="2.5"/>
+    </g>
+    <!-- A distinct core and two scales of falloff keep the waveform crisp at README size. -->
+    <ellipse rx="170" ry="105" fill="url(#ember)" opacity=".5"/>
+    <g fill="none" stroke-linecap="round" transform="translate(1.5 0)">
+      <use xlink:href="#wave" stroke="#ff4600" stroke-width="10" filter="url(#bloom)" opacity=".85"/>
+      <use xlink:href="#wave" stroke="#ff5722" stroke-width="7" filter="url(#halo)"/>
+      <use xlink:href="#wave" stroke="url(#voice)" stroke-width="5.7"/>
+    </g>
+  </g>
+</svg>

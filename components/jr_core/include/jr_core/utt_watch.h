@@ -41,8 +41,9 @@ typedef enum {
 
 typedef struct {
     uint32_t start_ms;      /* local VAD speech start */
-    uint32_t deadline_ms;   /* when silence becomes a miss (valid while armed) */
-    bool     armed;
+    uint32_t deadline_ms;   /* valid while armed and speech is inactive */
+    bool     armed;         /* an unanswered question, including during a continuation */
+    bool     speech_active; /* an accepted start awaits a matching end */
     bool     pardon_turn;   /* a PARDON text turn is in flight: its reply is not an answer */
     uint8_t  misses;        /* consecutive, since the server last answered */
     uint32_t misses_total;  /* lifetime, for the cockpit */
@@ -52,13 +53,17 @@ typedef struct {
 
 void jr_utt_init(jr_utt_watch_t *w);
 
-/* The local VAD saw speech begin. */
+/* Reset alongside the VAD on a new listening window. Preserve the miss
+ * streak and PARDON attribution until a real answer or new speech arrives. */
+void jr_utt_cancel_turn(jr_utt_watch_t *w);
+
+/* An accepted speech start suspends any pending reply deadline. */
 void jr_utt_speech_start(jr_utt_watch_t *w, uint32_t now_ms);
 
 /* The local VAD saw speech end. `listening` is the orchestrator's phase and
  * `text_turn_pending` whether the device itself has a text turn queued (that
- * turn is its own answer to wait for, not this one). Arms the clock when the
- * utterance was long enough. */
+ * turn is its own answer to wait for, not this one). A matched end starts a
+ * full wait after a substantial utterance or a continuation of one. */
 void jr_utt_speech_end(jr_utt_watch_t *w, uint32_t now_ms, bool listening,
                        bool text_turn_pending);
 

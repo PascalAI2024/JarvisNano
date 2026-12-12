@@ -73,6 +73,15 @@ for name, expected_partition in expected_partitions.items():
 if any(partitions[name][0] >= 0x1000000 for name in ("ota_0", "ota_1")):
     raise SystemExit("application slot begins outside the ESP32-S3 mapping window")
 
+# A different WakeNet dispatcher can silently drag ESP-DL into an otherwise
+# identical image and starve the internal heap before the first voice turn.
+link_map = (build / "jarvisrobot_v5.map").read_text(encoding="utf-8", errors="replace")
+if "esp_sr_wakenet9_quantized" not in link_map or "wakenetx.cpp.obj" in link_map:
+    raise SystemExit("unexpected WakeNet engine in link map, check the internal RAM budget")
+model = (build / "srmodels/srmodels.bin").read_bytes()
+if model[:4] != (1).to_bytes(4, "little") or model[4:36].split(b"\0", 1)[0] != b"wn9_jarvis_tts":
+    raise SystemExit("release needs exactly one wn9_jarvis_tts model")
+
 app_size = (build / "jarvisrobot_v5.bin").stat().st_size
 slot_size = min(partitions["ota_0"][1], partitions["ota_1"][1])
 if app_size > slot_size:

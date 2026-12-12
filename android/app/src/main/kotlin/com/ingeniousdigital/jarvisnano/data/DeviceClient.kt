@@ -38,6 +38,7 @@ private fun defaultDeviceClient(): OkHttpClient = OkHttpClient.Builder()
 class DeviceClient(
     val http: OkHttpClient = defaultDeviceClient(),
     private val json: Json = defaultDeviceJson,
+    private val nano: NanoClient? = null,
 ) {
 
     /**
@@ -49,6 +50,9 @@ class DeviceClient(
      * 503 so the cockpit can report the device as degraded honestly.
     */
     suspend fun getCockpit(host: String): DeviceCockpit = withContext(Dispatchers.IO) {
+        if (nano != null && nano.hasToken && nano.host == host) {
+            return@withContext nano.getCockpit(host)
+        }
         val currentBody = http.newCall(get(host, "/api/cockpit")).execute().use { response ->
             if (response.code == 404) {
                 null

@@ -1,39 +1,37 @@
 package com.ingeniousdigital.jarvisnano.llm
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.fold
 
-/**
- * Phase 3 — on-device inference.
- *
- * The companion app will eventually run a multimodal model fully on the phone so the
- * device can keep working without an LLM key, without a network, and without leaking
- * the user's voice to a third-party API.
- *
- * Plan: bind https://github.com/ggerganov/llama.cpp's Android port (jllama / llama.cpp
- * NDK build) and load `unsloth/gemma-4-E4B-it-GGUF` Q4_K_M (~3 GB on disk, ~3.5 GB
- * RAM peak; native multimodal incl. audio in).
- *
- * Roadmap:
- *   - Phase 3a: text-only chat. Token streaming via [generate].
- *   - Phase 3b: audio-in → text via the model's native audio encoder.
- *   - Phase 3c: tool-use bridge so the local model can poke the device's
- *               capabilities the same way the cloud LLM does.
- */
+enum class LlmBackend { CPU, GPU }
+
+data class ModelInfo(val name: String, val bytes: Long)
+
+/** Fixed messages are safe to show. Never forward provider errors, native logs, paths or prompts. */
+enum class LlmError(val description: String) {
+    INVALID_INPUT("Enter a short text prompt (up to 1,408 UTF-8 bytes) and request 1–512 tokens."),
+    NOT_READY("Import and load a local model first."),
+    BUSY("The phone is processing another request. Try again when it finishes."),
+    INVALID_MODEL("Choose a complete .litertlm language model up to 8 GiB."),
+    STORAGE("Check free space on the phone. Keep room for a private copy and its cache."),
+    IMPORT("Could not read the model. Save it on the phone and choose it again."),
+    LOAD("Could not load this model. Try a smaller, compatible .litertlm file."),
+    GPU("GPU loading failed. Try CPU or choose a smaller model."),
+    INFERENCE("The local model could not answer. Try a shorter prompt or reload on CPU."),
+    UNSUPPORTED("Local inference requires a supported 64-bit Android runtime."),
+}
+
+class LlmException(val code: LlmError) : Exception(code.description)
+
+/** Each collection starts an independent text-only conversation. Cancel the collector to stop. */
 interface LocalLlm {
-    /**
-     * Streams generated tokens. The flow completes when the model emits an EOS token
-     * or [maxTokens] is reached.
-     *
-     * @param prompt user / system text concatenated per the model's chat template.
-     * @param audio optional 16 kHz mono PCM S16LE bytes, fed into the audio encoder
-     *              when the loaded model supports it.
-     */
-    suspend fun generate(
-        prompt: String,
-        audio: ByteArray? = null,
-        maxTokens: Int = 512,
-    ): Flow<String>
-
-    /** True once weights are loaded into RAM and inference is ready. */
     val isReady: Boolean
+    val backend: LlmBackend?
+
+    fun generate(prompt: String, maxTokens: Int = 256): Flow<String>
+
+    suspend fun reply(prompt: String, maxTokens: Int = 256): String =
+        generate(prompt, maxTokens).fold(StringBuilder()) { answer, text ->
+            answer.append(text)
+        }.toString().trim()
 }

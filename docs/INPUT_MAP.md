@@ -1,7 +1,7 @@
 # Input Map
 
 **Companion to [`docs/GLASS_DESIGN.md`](GLASS_DESIGN.md).**
-Last reconciled with live firmware (`main/main.c`, `components/jr_hal/src/input_touch.c`, `components/jr_power/src/jr_power.c`, `components/jr_imu/src/jr_imu.c`): **2026-11-23**.
+Last reconciled with live firmware (`main/main.c`, `components/jr_hal/src/input_touch.c`, `components/jr_power/src/jr_power.c`, `components/jr_imu/src/jr_imu.c`): **2026-12-12**.
 
 ---
 
@@ -15,7 +15,7 @@ Last reconciled with live firmware (`main/main.c`, `components/jr_hal/src/input_
 | **Glass** (CST9217 touch) | Contextual UI & levels | **Place is scope:** inner disc (`r < 168`) owns the conversation & privacy commit; outer rim (`r ≥ 168`) owns sliding device knobs. |
 | **Body** (QMI8658C IMU) | Physical reality | Self-explaining physical states (face-down = quiet, shake = dismiss/cancel, lift = wake). |
 
-**Coverage invariant:** Every daily action is reachable by voice or by the five core moves (*talk · tap what you see · hold inner glass to mute · slide the rim for levels · flip face-down for quiet*). The only deliberately physical-only actions are **BOOT hold pairing** (proof of presence) and **physical privacy unmute** (remote APIs can never unmute).
+**Coverage invariant:** Every daily action is reachable by voice or by the five core moves (*talk · tap what you see · hold inner glass to mute · slide the rim for levels · flip face-down for quiet*). Pairing, clearing a physical mute and approving a consent card require physical input on the Nano.
 
 ---
 
@@ -23,14 +23,15 @@ Last reconciled with live firmware (`main/main.c`, `components/jr_hal/src/input_
 
 ### 2.1 Buttons (`PWR` and `BOOT`)
 
-The 1.75C has two programmable buttons and **no hardware reset button**.
+The 1.75C has two programmable buttons and **no hardware reset button**. Sections 2.1–2.3 cover the normal Wi-Fi boot. Section 2.4 covers the separate Android Bluetooth boot.
 
 | Input | Hardware path | Live firmware action | Voice equivalent |
 |---|---|---|---|
 | **PWR short press** | AXP2101 `INTSTS2` (500 ms I²C poll) | Dismiss a ringing timer; otherwise wake/re-arm `LISTENING` (never mutes) | Say `"Jarvis"` / `"cancel timer"` |
 | **PWR long press** | AXP2101 `INTSTS2` | Power off completely via `jr_power_off()` (drops all rails; hold PWR 1 s to start; refused during OTA probation) | — |
 | **BOOT short** (`200–1500 ms`) | `GPIO0` (~10 Hz poll) | Open or close the control shade | `"set volume / brightness"` |
-| **BOOT hold** (`1.5–5.0 s`) | `GPIO0` | Display random 6-digit pairing code and open 60 s claim window | *Physical-only (security)* |
+| **BOOT hold** (1.5 s to under 5 s) | `GPIO0` | Open a 60 s Wi-Fi claim window. The code replaces the shade shortcuts on the panel. The software mirror blacks out those rows. | *Physical only* |
+| **Repeat BOOT hold** while that code is visible | `GPIO0` | Request a single Bluetooth boot on a manually muted, idle Nano. Release after about 2 s each time. Face-down mute alone is insufficient. | Paired [HTTP request](PROTOCOL.md#android-local-mode) |
 | **BOOT hold** (`≥ 5.0 s`) | `GPIO0` | Panic-home: clear all modals/overlays and return to Home | Double-tap glass |
 | **BOOT held during reset** | `GPIO0` strapping | ESP32-S3 ROM downloader (hardware boot mode, not app input) | — |
 
@@ -45,23 +46,55 @@ Touch thresholds (`components/jr_hal/src/input_touch.c`): tap/hold drift slop = 
 | **Tap** | Dismiss a ringing timer → act on rim choice arc or shade control → speak an open detail sheet aloud | Same hit-test for choice arcs (`r223–231`) when an ask or Desk card is active |
 | **Double-tap** | **Home** — dismiss overlays and immediately release any Codex/ZeroChat operator lease (never outranks a live ask) | — *(rim rolls under a thumb)* |
 | **Hold (850 ms)** | **Physical privacy mute / unmute** — commit ring fills to 850 ms; lifting early cancels in silence. Rising chime on unmute, descending chime on mute. | **Ignored** — neutral ripple + legend `RIM - SLIDE FOR VOLUME OR LIGHT` so a slow level slide can never accidentally mute |
-| **Vertical slide (↑ / ↓)** | Walk the 5-screen spatial ring (`JARVIS ↔ WATCH ↔ WEATHER ↔ STATUS ↔ (DESK) ↔ ACTIVITY`, wrapping); open/close the current screen's detail sheet | **Left rim (`x ≤ 232`):** Volume ±5 with live rim arc<br>**Right rim (`x > 232`):** Brightness ±5 with live rim arc<br>*(UP increases on both halves; top-edge pull excluded)* |
-| **Horizontal swipe (← / →)** | **10 s WATCH peek** from any ring screen; on **`WATCH`**, cycles all **8 luxury watch styles** (`JARVIS · DIVER · DRESS · PILOT · MINIMAL · FUTURE · SKELETON · CELESTIAL`, persisted to NVS); on open shade, adjusts volume ±10 | Same horizontal gesture |
+| **Top-edge pull** | On the ring, start at `y < 72` and drag mostly vertically down at least 70 px to open the shade. A downward swipe closes an open detail sheet first. | Takes priority over a rim slide. |
+| **Vertical slide (↑ / ↓)** | Down selects the next ring screen, up the previous. Either direction closes the shade. | Slide up to raise volume on the left (`x ≤ 232`) or brightness on the right by 5. Slide down to lower it. |
+| **Horizontal swipe (← / →)** | On WATCH, step through all 10 dials. Other ring screens open Nano Reef on left swipe or show WATCH for 10 s on right swipe. On the shade, change volume by ±10. | Same horizontal gesture. |
+
+**Apps.** On Home, tap **Apps** while muted, idle or waiting between voice turns. An active conversation, timer or stopwatch can take its place. Swipe up to advance, down to go back, or sideways to close. Tap **Close** for the same exit. Tap a row once to select it. The list ignores row taps while moving.
+
+| Page | Top | Middle | Bottom |
+|---|---|---|---|
+| 1 | Watch | Weather | Reef |
+| 2 | Inbox | Codex | Status |
+| 3 | Focus (25 min) | Breathe (4 cycles) | Controls |
+
+Focus and Breathe require a physical tap. To change pages one-handed, hold the display steady for about 0.4 s, lower the right edge for the next page or the left for the previous page, then return to centre. Hold the lean for about 0.3 s. A lean can only change pages. Swipe controls work even without a motion sensor.
+
+**Glass 3 shade.** Tap the upper or lower part of the left arc to raise or lower volume by 10. The right arc does the same for brightness. Tap the microphone to toggle privacy or a blank area to dismiss. The shortcut buttons appear when the panel is clear. A physical tap on Focus starts a silent 25-minute session. Breathe starts four silent box breathing cycles. An active desk mode or ringing timer takes precedence.
+
+**Nano Reef.** Tap to drop food. Swipe left or right to change habitat, up to clear algae or stir bubbles on clean glass, and down to return. The paired Command Deck can aim a drop with `POST /api/aquarium?action=feed&x=233&y=180` using the usual control headers. Supply both pixel coordinates inside the circular 466 × 466 display or omit both for the standard feed. Invalid coordinates return 400. A targeted feed returns 409 when the aquarium is hidden (`display.aquarium_visible` is false in `/api/cockpit`). A busy tank returns 503.
 
 ### 2.3 Body (QMI8658C accelerometer)
 
 | Physical motion | Live firmware action |
 |---|---|
-| **Flip face-down** (~600 ms sustained) | Enter flip privacy mute (gold ring, closed slit). Turning face-up clears **only** a flip-origin mute — never a glass-hold mute. |
-| **Shake** (2 polls, 1.5 s cooldown) | Dismiss a ringing timer; otherwise cancel the active voice turn. |
+| **Flip face-down** (~600 ms sustained) | Enter flip privacy mute. Six fresh face-up readings can clear **only** a flip-origin mute. Stale, duplicate or sideways readings interrupt the count. A manual mute stays in place. |
+| **Shake** (2 polls, 1.5 s cooldown) | Dismiss a ringing timer, cancel the active voice turn or stir bubbles in the open aquarium, in that order. |
 | **Lift after rest** | Weather glance (8 s) while awake/resting; wakes the ESP32-S3 from deep sleep via QMI8658 Wake-on-Motion (`INT1 → GPIO21`). |
-| **Tilt** | Smooth specular bevel/hand lighting on watch dials and 14-star foreground parallax on `CELESTIAL`. **Never** triggers a control action. |
+| **Tilt** | Scroll one page at a time in Apps. Elsewhere, tilt shifts the Home wave and rings, watch reflections, stars and aquarium scenery. |
 
 ---
 
+### 2.4 Android Bluetooth mode
+
+After the restart, open **Local AI → Connect** and enter the new Bluetooth PIN from Nano. The [Android guide](../android/README.md) covers pairing, model import and serving. The dedicated input loop in `main/phone.c` replaces the normal Wi-Fi gesture map for this boot.
+
+| Physical input | Action |
+|---|---|
+| Tap glass | Dismiss a card, or run the phone’s tap shortcut when idle and serving. |
+| Hold BOOT after `HOLD BOOT TO TALK` appears | Wait about 350 ms for `RELEASE TO SEND`. Speak while held. Release to send, or reach the 8 s cap. A fresh release and hold is required for another turn. |
+| Face down | Abort capture or transfer. Missing orientation, a reading at least 250 ms old or loss of the authenticated session also aborts it. |
+| Swipe down while idle | Restart in normal Wi-Fi mode. Without a connected phone, Nano also restarts after 120 s of inactivity. |
+
+Synthetic touches are ignored. The microphone stays muted except during physical push-to-talk. The screen dims after 45 seconds of inactivity outside PIN entry.
+
 ## 3. Precedence rules
 
-When multiple surfaces are active, inputs resolve strictly in this order (highest first):
+The full-screen updater consumes touch events until the update or startup check ends. A tap or hold during an update cannot act on a hidden button or approve a card. Keep the board powered during the [startup check](BUILD.md#daily-wi-fi-ota--operator-commands).
+
+Home owns the idle hints. On Watch, Weather, Status, Desk and Activity, the privacy indicator remains visible without repeating the idle text. Alerts, lease prompts and watch style names can still appear.
+
+For normal use, the highest priority appears first.
 
 | Priority | Owner | Behavior |
 |---|---|---|
@@ -70,8 +103,9 @@ When multiple surfaces are active, inputs resolve strictly in this order (highes
 | **3** | **Commit ring** | An 850 ms inner-disc hold in progress cannot be stolen mid-hold. |
 | **4** | **Active Ask / Consent / Codex card** | Owns taps and choice arcs (`r223–231`); double-tap exits Codex lease but never steals a live local ask. |
 | **5** | **Ringing Timer** | Physical tap, shake, or PWR short dismisses the ringing alarm cleanly before normal screen actions run. |
-| **6** | **Rim level arcs (`r ≥ 168`)** | Transient left-volume / right-brightness vertical slides from any screen. |
-| **7** | **Ring & Shade navigation** | Spatial ring swipes, detail sheets, watch style stepping, and shade controls. |
+| **6** | **Apps or Nano Reef** | The visible screen owns taps and directional swipes. A physical hold still controls privacy. |
+| **7** | **Rim level arcs (`r ≥ 168`)** | Vertical slides control volume or brightness outside the top-edge pull gesture. |
+| **8** | **Ring & Shade navigation** | Spatial ring swipes, detail sheets, watch style stepping, and shade controls. |
 
 ---
 

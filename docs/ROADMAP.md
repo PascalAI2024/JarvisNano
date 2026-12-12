@@ -20,6 +20,7 @@ Last reconciled: **2026-11-23**. This is the product milestone arc.
 
 Features compiled and host-tested still require physical 1.75C measurements before closing hardware acceptance:
 
+- **[Android local mode](../android/README.md).** The one-boot Bluetooth route, tap shortcut and held-to-talk transfer are implemented. An API 35 emulator imported Qwen3-0.6B and Vosk, and answered a typed capital-city question on 12 December 2026. Verify PIN pairing, a spoken turn, phone playback, face-down cancellation and Wi-Fi recovery on a real phone and Nano.
 - **CO5300 HBM & TE sync proof:** Capture live `/api/diag/board` 60 Hz TE phase stability and verify visual/thermal behavior of `0x66` sunlight boost on battery and USB.
 - **Open hardware probes:** Validate `GPIO3` (`SYS_OUT`) PWR-key mirror polarity/strapping via `board-probe.py --watch pwr` (potential deep-sleep wake source) and check 2-finger CST9217 reporting via `board-probe.py --watch touch`.
 - **Battery & unattended deep-sleep curves:** Record fresh unplugged drain curves across `AWAKE → WHISPER → DREAM → DEEP SLEEP` and close unattended 4-hour natural ladder acceptance.
@@ -41,7 +42,6 @@ Mandatory before publishing prebuilt binaries or operating outside an isolated t
 
 ## Post-v1 — Spatial & private expansion
 
-- **Private Android BLE route:** Mutually exclusive BLE audio transport to an on-phone STT/LLM/TTS stack (`android/` scaffold exists; GATT audio service not yet wired in firmware).
 - **Seamless Gemini session resumption:** Preserve multi-turn conversational context cleanly across provider session boundaries and watchdog reconnects.
 - **Dual-mic directionality:** Only after real enclosure captures classify left/right speech above 90%.
 - **Unused FAT partition decision:** Either adopt for documented durable local storage or reclaim via an explicit partition-table migration.

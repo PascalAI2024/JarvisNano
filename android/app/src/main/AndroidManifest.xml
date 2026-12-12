@@ -2,13 +2,17 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Network: HTTP + WebSocket to esp-claw + multicast for mDNS discovery. -->
+    <!-- Network: HTTP to Nano + multicast for mDNS discovery. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Phase 2 — BLE GATT bridge. Runtime-prompted on Android 12+. -->
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+    </queries>
+
+    <!-- Nearby devices. Runtime-prompted on Android 12+. -->
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation"
@@ -25,8 +29,6 @@
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="30" />
 
-    <!-- Phase 3 — on-device Gemma 4 E4B local mic input. Declared but no code path uses it yet. -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
@@ -40,6 +42,10 @@
         android:theme="@style/Theme.JarvisNano"
         android:usesCleartextTraffic="true"
         tools:targetApi="35">
+
+        <!-- Optional accelerator libraries. CPU inference needs neither. -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
 
         <activity
             android:name=".MainActivity"

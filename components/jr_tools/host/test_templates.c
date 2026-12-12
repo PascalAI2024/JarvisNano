@@ -14,6 +14,7 @@
 
 #include "cJSON.h"
 #include "jr_tools/jr_tools.h"
+#include "jr_tools/jr_consult_protocol.h"
 
 static int g_checks;
 
@@ -372,6 +373,65 @@ static int test_oversize_body_is_a_bounded_answer(void)
     return 0;
 }
 
+static jr_consult_step_t receive(jr_consult_state_t *s, const char *text)
+{
+    return jr_consult_receive(s, text, strlen(text));
+}
+
+static int test_consult(void)
+{
+    char question[481], out[1024];
+    CHECK(jr_consult_question("{\"question\":\"2 + \\\"3\\\"?\"}", question, sizeof question), "one question");
+    char *prompt = jr_consult_prompt(question);
+    cJSON *root = cJSON_Parse(prompt);
+    CHECK(root && strstr(prompt, "\\\"3\\\"") && strstr(prompt, "\"turnComplete\":true"), "one escaped turn");
+    cJSON_Delete(root);
+    free(prompt);
+    const char *bad[] = {"{}", "{\"question\":\"  \"}", "{\"question\":2}",
+        "{\"question\":\"a\",\"question\":\"b\"}", "{\"question\":\"foo\",\"extra\":1}",
+        "{\"question\":\"test\\u0000\"}", "{\"question\":\"test\"} trailing",
+        "{\"question\":\"PassWord: abc\"}", "{\"question\":\"BEARER test\"}"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        CHECK(!jr_consult_question(bad[i], question, sizeof question) && !question[0], "invalid input");
+    }
+    char large[821];
+    memset(large, 'z', 820);
+    large[820] = 0;
+    snprintf(out, sizeof out, "{\"question\":\"%s\"}", large);
+    CHECK(!jr_consult_question(out, question, sizeof question), "length cap");
+    const char *setup = jr_consult_setup();
+    root = cJSON_Parse(setup);
+    CHECK(root && strstr(setup, "gemini-4-live") && strstr(setup, "\"MEDIUM\"") &&
+          !strstr(setup, "\"tools\"") && !strstr(setup, "inputAudio"), "no tools or audio input");
+    cJSON_Delete(root);
+    const char *ack = "{\"setupComplete\":{}}";
+    const char *end = "{\"serverContent\":{\"turnComplete\":true,\"interactionStatus\":\"IDLE\"}}";
+    jr_consult_state_t s = {0};
+    CHECK(receive(&s, ack) == JR_CONSULT_SEND, "ready");
+    CHECK(receive(&s, "{\"serverContent\":{\"outputTranscription\":{\"text\":\"One moment.\"},"
+        "\"turnComplete\":true,\"interactionStatus\":\"IN_PROGRESS\"}}") == JR_CONSULT_WAIT && !s.used,
+        "discard progress");
+    CHECK(receive(&s, "{\"serverContent\":{\"modelTurn\":{\"parts\":[]}}}") == JR_CONSULT_WAIT, "discard audio");
+    CHECK(receive(&s, "{\"serverContent\":{\"outputTranscription\":{\"text\":\"Three \"}}}") ==
+          JR_CONSULT_WAIT, "partial");
+    CHECK(receive(&s, "{\"serverContent\":{\"generationComplete\":true}}") == JR_CONSULT_WAIT &&
+          !jr_consult_result(&s, out, sizeof out), "not final");
+    CHECK(receive(&s, "{\"serverContent\":{\"outputTranscription\":{\"text\":\"stations.\"}}}") ==
+          JR_CONSULT_WAIT, "late transcript");
+    CHECK(receive(&s, end) == JR_CONSULT_DONE && jr_consult_result(&s, out, sizeof out) &&
+          strcmp(out, "{\"result\":{\"answer\":\"Three stations.\",\"mode\":\"medium\"}}") == 0, "final only");
+    CHECK(!jr_consult_result(&s, out, 10) && !out[0], "no truncated result");
+    snprintf(out, sizeof out, "{\"serverContent\":{\"outputTranscription\":{\"text\":\"%s\"}}}", large);
+    const char *errors[] = {ack, end, out, "{", "{}{}", "{\"goAway\":{}}", "{\"error\":{}}",
+        "{\"toolCall\":{}}", "{\"serverContent\":{\"interrupted\":true}}"};
+    for (size_t i = 0; i < sizeof errors / sizeof *errors; ++i) {
+        jr_consult_state_t t = {0};
+        CHECK(receive(&t, ack) == JR_CONSULT_SEND && receive(&t, errors[i]) == JR_CONSULT_ERROR &&
+              receive(&t, end) == JR_CONSULT_ERROR, "fail closed");
+    }
+    return 0;
+}
+
 int main(void)
 {
     char request_id[JR_TOOLS_REQUEST_ID_CAP];
@@ -383,7 +443,7 @@ int main(void)
     CHECK(!jr_tools_build_request_id(0U, 7U, 1U, "call-1", request_id, sizeof request_id),
           "a zero nonce is refused");
 
-    if (test_fixed_templates() || test_execute_tool_policy() || test_invalid_arguments() ||
+    if (test_consult() || test_fixed_templates() || test_execute_tool_policy() || test_invalid_arguments() ||
         test_delegate_task_is_one_work_item() || test_delegated_tasks_and_poll_are_projected() ||
         test_board_project_is_a_literal_not_a_program() || test_exec_program_budget() ||
         test_oversize_body_is_a_bounded_answer() || weather_tests(&g_checks) ||

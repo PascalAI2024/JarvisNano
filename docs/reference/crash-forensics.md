@@ -1,6 +1,6 @@
 # Crash forensics
 
-**What it is** — The reset reason read at boot plus the ESP-IDF flash coredump (`espcoredump`, IDF v5.5.4, ELF format, partition `coredump`, 64 KiB), exposed over HTTP so an unexplained restart can be read after the fact.
+**What it is** — The reset reason read at boot plus the ESP-IDF flash coredump (`espcoredump`, IDF v5.5.6, ELF format, partition `coredump`, 64 KiB), exposed over HTTP so an unexplained restart can be read after the fact.
 
 **How we use it here** — `crash_note_boot()` (`main/http_routes.c`) logs `boot: reset reason=<name>` as the first line of `app_main` and `/api/device/health` carries it as `"reset"`. `GET /api/diag/crash` reports the reset reason and the stored dump's summary. Nothing erases the dump except an explicit `POST /api/diag/crash?clear=1`: the dump survives OTA and reboots, so read it before clearing.
 
@@ -23,7 +23,7 @@ Host side: `scripts/jarvisctl.py crash` (summary), `crash dump [out.bin]` (raw i
 
 ## Turning a backtrace into lines
 
-The ELF must be the crashed image's own: compare `elf_sha` with the prefix of `esp_app_desc` SHA of the build you hold (`xtensa-esp32s3-elf-readelf` or `idf.py size`); a different build gives plausible but wrong lines. Run inside the `espressif/idf:v5.5.4` image:
+Use the ELF from the exact build that crashed. Compare `elf_sha` with the prefix of the build's `esp_app_desc` ELF SHA. Another build can produce plausible but wrong line numbers. Run the command below in the matching IDF image, currently `espressif/idf:v5.5.6`.
 
 ```
 xtensa-esp32s3-elf-addr2line -pfiaC -e build/jarvisrobot_v5.elf <exc_pc> <bt...>

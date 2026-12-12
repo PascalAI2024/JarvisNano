@@ -83,7 +83,7 @@ static const char *TAG = "jr_display";
 #define JR_DISPLAY_DECAY_HOLD_MS     600U
 #define JR_DISPLAY_ASSET_MAX         (2U * 1024U * 1024U)
 #define JR_DISPLAY_SNAPSHOT_ACTIVE_MS 1500U
-#define JR_DISPLAY_SNAPSHOT_WAIT_MS   750U
+#define JR_DISPLAY_SNAPSHOT_WAIT_MS  1150U
 
 #define JR_DISPLAY_CMD_BLANK         0x00010000U
 #define JR_DISPLAY_CMD_FACE_SHIFT    8U
@@ -136,6 +136,7 @@ typedef struct {
     size_t snapshot_bytes;
     volatile uint32_t snapshot_initialized;
     volatile uint32_t snapshot_consumer_ms;
+    volatile uint32_t snapshot_armed;
     volatile uint32_t snapshot_refresh_requested;
     volatile uint32_t snapshot_frame_dropped;
     uint16_t snapshot_next_y;
@@ -168,7 +169,7 @@ typedef struct {
     uint32_t quiet_flush_error_key, quiet_facts_key;
     uint32_t dream_clock_key;
     uint32_t dream_rim_key;
-    uint32_t dream_power_info_key;
+    int32_t rest_charger_key;
     jr_display_rest_mode_t rest_mode;
     jr_companion_view_t rest_view;
     bool panel_touched;
@@ -236,6 +237,11 @@ static jr_display_ctx_t s_display = {
 static portMUX_TYPE s_snapshot_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_surface_mux = portMUX_INITIALIZER_UNLOCKED;
 static jr_display_surface_t s_surface;
+static uint32_t s_surface_serial;
+/* A hold belongs to one uninterrupted presentation, even if the same
+ * prompt is shown again. All three fields use s_surface_mux. */
+static uint32_t s_consent_token, s_visible_epoch, s_visible_since;
+static _Atomic bool s_canvas_visible;
 static bool s_surface_active;
 static _Atomic uint8_t s_surface_hold_pct;
 
@@ -663,19 +669,14 @@ static uint16_t test_pattern_pixel(const jr_display_ctx_t *ctx,
     return panel_order_color(ctx, native);
 }
 
-/* ---- pushed canvas: a full-frame RGB565 image supplied over the network
- * (companion tool / JarvisMCP) that temporarily replaces the face, exactly
- * like a test pattern does. The buffer lives in PSRAM, is written ONLY by
- * jr_display_canvas_show (single copy, pre-converted to panel byte order),
- * and read ONLY by the render task; `s_canvas_until_ms` gives it a TTL so an
- * abandoned push can never permanently cover the face. The word is the
- * INTENT; the render task eases its own presentation level toward it (see
- * overlay_fade_tick), so arrivals and departures crossfade with the face
- * instead of popping. A show during the exit fade re-targets the SAME buffer
- * with the new pixels already in it — accepted: a low-level content swap is
- * barely visible and a second full-frame buffer is not worth it. ---- */
-static uint16_t         *s_canvas;              /* PSRAM, 466*466 */
-static volatile uint32_t s_canvas_until_ms;     /* 0 = inactive   */
+/* HTTP publishes one immutable PSRAM image. The renderer takes the newest
+ * complete frame at scan start. No writes into a visible frame, even if two
+ * uploads finish before the next scan. No reserved idle framebuffer. */
+static uint16_t *s_canvas;          /* render task only */
+static uint32_t s_canvas_id;       /* guarded by s_canvas_mux */
+static uint16_t *s_canvas_next;     /* published under s_canvas_mux */
+static portMUX_TYPE s_canvas_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_canvas_until_ms;  /* zero is inactive */
 
 /* TRANS: watch + canvas entrance/exit easing. RENDER-TASK-OWNED — written
  * only by overlay_fade_tick (once per frame, from panel_flush) and read only
@@ -940,53 +941,92 @@ static void dip_frame_done(void)
     }
 }
 
-esp_err_t jr_display_canvas_show(const uint16_t *rgb565, size_t width,
-                                 size_t height, uint32_t ttl_ms)
+esp_err_t jr_display_canvas_submit(uint16_t *rgb565, size_t width,
+                                   size_t height, uint32_t ttl_ms, uint32_t receipt_id)
 {
-    jr_display_ctx_t *ctx = &s_display;
-    if (rgb565 == NULL || width != ctx->board.width ||
-        height != ctx->board.height) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (ttl_ms == 0U || ttl_ms > 300000U) {
-        ttl_ms = 30000U;
-    }
-    const size_t px = (size_t)ctx->board.width * ctx->board.height;
-    if (s_canvas == NULL) {
-        s_canvas = heap_caps_malloc(px * sizeof(uint16_t),
-                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (s_canvas == NULL) {
-            return ESP_ERR_NO_MEM;
+    if (!rgb565 || !width || !height || width != s_display.board.width ||
+        height != s_display.board.height) return ESP_ERR_INVALID_ARG;
+    if (!ttl_ms || ttl_ms > 300000U) ttl_ms = 30000U;
+    if (s_display.board.swap_color_bytes) {
+        for (size_t i = 0; i < width * height; ++i) {
+            rgb565[i] = __builtin_bswap16(rgb565[i]);
         }
     }
-    /* convert once at push time so the render task can memcpy rows */
-    if (ctx->board.swap_color_bytes) {
-        for (size_t i = 0; i < px; ++i) {
-            uint16_t v = rgb565[i];
-            s_canvas[i] = (uint16_t)((v >> 8) | (v << 8));
-        }
-    } else {
-        memcpy(s_canvas, rgb565, px * sizeof(uint16_t));
-    }
-    __atomic_store_n(&s_canvas_until_ms,
-                     (uint32_t)(esp_timer_get_time() / 1000) + ttl_ms,
-                     __ATOMIC_RELEASE);
+    const uint32_t until = (uint32_t)(esp_timer_get_time() / 1000) + ttl_ms;
+    taskENTER_CRITICAL(&s_canvas_mux);
+    uint16_t *stale = s_canvas_next;
+    s_canvas_next = rgb565;
+    s_canvas_id = receipt_id;
+    __atomic_store_n(&s_canvas_until_ms, until ? until : 1U, __ATOMIC_RELEASE);
+    taskEXIT_CRITICAL(&s_canvas_mux);
+    if (stale) heap_caps_free(stale);
     nav_wake();
     return ESP_OK;
 }
 
+esp_err_t jr_display_canvas_show(const uint16_t *rgb565, size_t width,
+                                 size_t height, uint32_t ttl_ms)
+{
+    if (!rgb565 || !width || !height || width != s_display.board.width ||
+        height != s_display.board.height) return ESP_ERR_INVALID_ARG;
+    const size_t bytes = width * height * sizeof *rgb565;
+    uint16_t *copy = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!copy) return ESP_ERR_NO_MEM;
+    memcpy(copy, rgb565, bytes);
+    const esp_err_t err = jr_display_canvas_submit(copy, width, height, ttl_ms, 0);
+    if (err != ESP_OK) heap_caps_free(copy);
+    return err;
+}
+
+bool jr_display_canvas_clear_if(uint32_t receipt_id)
+{
+    taskENTER_CRITICAL(&s_canvas_mux);
+    const bool cleared = (!receipt_id || s_canvas_id == receipt_id) &&
+        __atomic_exchange_n(&s_canvas_until_ms, 0U, __ATOMIC_ACQ_REL) != 0U;
+    taskEXIT_CRITICAL(&s_canvas_mux);
+    if (cleared) nav_wake();
+    return cleared;
+}
+
 void jr_display_canvas_clear(void)
 {
-    if (__atomic_exchange_n(&s_canvas_until_ms, 0U, __ATOMIC_ACQ_REL) != 0U) {
-        nav_wake();
-    }
+    (void)jr_display_canvas_clear_if(0);
+}
+
+uint32_t jr_display_canvas_remaining_ms(void)
+{
+    const uint32_t until = __atomic_load_n(&s_canvas_until_ms, __ATOMIC_ACQUIRE);
+    if (!until) return 0;
+    const int32_t left = (int32_t)(until - (uint32_t)(esp_timer_get_time() / 1000));
+    return left > 0 ? (uint32_t)left : 0;
 }
 
 bool jr_display_canvas_active(void)
 {
-    uint32_t until = __atomic_load_n(&s_canvas_until_ms, __ATOMIC_ACQUIRE);
-    return until != 0U &&
-           (int32_t)((uint32_t)(esp_timer_get_time() / 1000) - until) < 0;
+    return jr_display_canvas_remaining_ms() != 0;
+}
+
+static bool canvas_begin_scan(void)
+{
+    taskENTER_CRITICAL(&s_canvas_mux);
+    uint16_t *fresh = s_canvas_next;
+    s_canvas_next = NULL;
+    uint32_t until = __atomic_load_n(&s_canvas_until_ms, __ATOMIC_RELAXED);
+    const bool active = until && (int32_t)(until - s_fade_prev_ms) > 0;
+    if (until && !active) {
+        __atomic_store_n(&s_canvas_until_ms, 0U, __ATOMIC_RELEASE);
+    }
+    taskEXIT_CRITICAL(&s_canvas_mux);
+    if (fresh) {
+        if (active) {
+            if (s_canvas) heap_caps_free(s_canvas);
+            s_canvas = fresh;
+        } else {
+            /* A cancelled replacement must never appear during the exit fade. */
+            heap_caps_free(fresh);
+        }
+    }
+    return active;
 }
 
 /* THE DIAL OFF THE ENGINE (N14.2). A baked dial is one still frame, yet as
@@ -1110,17 +1150,13 @@ static void apply_dial(const jr_display_ctx_t *ctx, int x1, int y1,
     }
 }
 
-/* Glass 3.7: 3-Slot Evictable PSRAM Static Plate Cache for ATMOSPHAERA
- * (slot 0), Cortex STATUS (slot 1), and Cortex DESK (slot 2). Each 434 KB slot
- * is lazily allocated only while free PSRAM stays above DIAL_PSRAM_FLOOR + 450 KB
- * and evicted cleanly in dial_cache_release() on low PSRAM or rest, so swiping
- * Weather <-> Status <-> Desk never rebakes static art. */
+/* Weather and Status each have an optional evictable static plate.
+ * Desk is drawn directly into the active strip without a frame buffer. */
 #define G3_PLATE_BYTES       ((size_t)HUD_W * (size_t)HUD_H * sizeof(uint16_t))
 #define G3_PLATE_PSRAM_HEAD  (450U * 1024U)
 #define G3_PLATE_SLOT_WX     0u   /* Atmosphaera Weather (kind=1) */
 #define G3_PLATE_SLOT_STATUS 1u   /* Cortex STATUS (kind=2)       */
-#define G3_PLATE_SLOT_DESK   2u   /* Cortex DESK (kind=3)         */
-#define G3_PLATE_SLOTS       3u
+#define G3_PLATE_SLOTS       2u
 
 typedef struct {
     uint16_t *px;
@@ -1243,7 +1279,7 @@ static void apply_canvas(jr_display_ctx_t *ctx, int x1, int y1,
 {
     /* Gate on the eased level, not on canvas_active(): after a clear or TTL
      * expiry the intent is off but the exit fade still needs the buffer —
-     * which outlives the fade (only the next show ever rewrites it). */
+     * which is retired at the first fully hidden frame. */
     const int e = s_canvas_ease;
     if (pixels == NULL || s_canvas == NULL || e <= 0) {
         return;
@@ -1473,8 +1509,8 @@ static uint16_t surface_accent(jr_display_surface_kind_t kind, bool is_fail)
 static const char *surface_eyebrow_text(jr_display_surface_kind_t kind)
 {
     switch (kind) {
-    case JR_DISPLAY_SURFACE_CONSENT:  return "CONSENT";
-    case JR_DISPLAY_SURFACE_CHOICE:   return "CODEX CHOICE";
+    case JR_DISPLAY_SURFACE_CONSENT:  return "APPROVAL";
+    case JR_DISPLAY_SURFACE_CHOICE:   return "CHOOSE ONE";
     case JR_DISPLAY_SURFACE_PROGRESS: return "IN PROGRESS";
     case JR_DISPLAY_SURFACE_RESULT:   return "RESULT";
     case JR_DISPLAY_SURFACE_NOTICE:
@@ -1572,14 +1608,16 @@ static int surface_parse_pct_one(const char *s)
         if (s[i] >= '0' && s[i] <= '9') {
             int val = 0;
             size_t j = i;
-            while (s[j] >= '0' && s[j] <= '9' && (j - i) < 3u) {
-                val = val * 10 + (int)(s[j] - '0');
+            while (s[j] >= '0' && s[j] <= '9') {
+                if (val <= 100) val = val * 10 + (int)(s[j] - '0');
                 j++;
             }
-            if (s[j] == '%' && val >= 0 && val <= 100) {
+            /* Never promote a suffix of 1000%, 1.5% or -5% into a reading. */
+            if (s[j] == '%' && j - i <= 3u && val <= 100 &&
+                (i == 0u || (s[i - 1] != '.' && s[i - 1] != '-'))) {
                 return val;
             }
-            i = j > i ? j - 1u : i;
+            i = j - 1u;
         }
     }
     return -1;
@@ -1648,395 +1686,313 @@ static bool surface_wrap_text(glass_font_id_t font, int track, const char *src,
     return pos >= src_len;
 }
 
+static bool gist_font_covers(glass_font_id_t font, const char *s, size_t len);
+
+/* Short titles get the 24px value face. Never trade a glyph for a larger
+ * letter, especially in a permission question or the name of an action. */
+typedef struct {
+    const char *line[3];
+    size_t len[3];
+    int x[3], y[3], n, track;
+    glass_font_id_t font;
+    glass_metrics_t metrics;
+} surface_text_t;
+
+static void surface_layout(surface_text_t *t, const char *s, int cx, int cy,
+                           int width, int lines, glass_font_id_t preferred)
+{
+    const size_t len = strlen(s);
+    t->font = preferred;
+    t->track = preferred == GLASS_FONT_LABEL ? 1 : 0;
+    if (preferred == GLASS_FONT_VALUE &&
+        (!gist_font_covers(preferred, s, len) ||
+         glass_text_width(preferred, s, len, 0) > width)) {
+        t->font = GLASS_FONT_TEXT;
+    }
+    if (!surface_wrap_text(t->font, t->track, s, len, width, lines,
+                           t->line, t->len, &t->n)) {
+        t->font = GLASS_FONT_LABEL;
+        t->track = 0;
+        (void)surface_wrap_text(t->font, 0, s, len, width, lines, t->line, t->len, &t->n);
+    }
+    t->metrics = glass_font_metrics(t->font);
+    const int step = t->metrics.cap_h + 7;
+    const int top = cy - (t->metrics.cap_h + (t->n - 1) * step) / 2;
+    for (int i = 0; i < t->n; ++i) {
+        t->x[i] = cx - glass_text_width(t->font, t->line[i], t->len[i], t->track) / 2;
+        t->y[i] = top + i * step;
+    }
+}
+
+static void surface_lines_row(uint16_t *row, int y, int lo, int hi, bool swap,
+                              const surface_text_t *t, uint16_t ink)
+{
+    for (int i = 0; i < t->n; ++i) {
+        if (y >= t->y[i] + t->metrics.ink_top && y <= t->y[i] + t->metrics.ink_bottom) {
+            glass_text_row(row, y, lo, hi, t->font, t->line[i], t->len[i],
+                           t->x[i], t->y[i], t->track, ink, 255u, swap);
+        }
+    }
+}
+
+/* A 45 degree stroke with round ends for the two result marks. */
+static void surface_stroke_row(uint16_t *row, int y, int lo, int hi, bool swap,
+                               int x0, int y0, int y1, int dir, uint16_t ink)
+{
+    if (y < y0 - 3 || y > y1 + 3) return;
+    const int x = x0 + dir * (y - y0);
+    for (int i = -4; i <= 4; ++i) {
+        const int p = (y - y0) * 2 + dir * i;
+        if (p >= 0 && p <= (y1 - y0) * 2 && x + i >= lo && x + i <= hi) {
+            row[x + i] = glass_blend565(row[x + i], ink, i == -4 || i == 4 ? 128u : 255u, swap);
+        }
+    }
+    glass_disc_row(row, y, lo, hi, x0 * 16, y0 * 16, 44, ink, 255, swap);
+    glass_disc_row(row, y, lo, hi, (x0 + dir * (y1 - y0)) * 16, y1 * 16, 44, ink, 255, swap);
+}
+
+static void surface_symbol_row(uint16_t *row, int y, int lo, int hi, bool swap,
+                               int cy, jr_display_surface_kind_t kind, bool failed,
+                               uint16_t accent, uint16_t ink)
+{
+    if (y < cy - 43 || y > cy + 43) return;
+    const int cx = HUD_W / 2;
+    glass_disc_row(row, y, lo, hi, cx * 16, cy * 16, 32 * 16, accent, 39, swap);
+    glass_ring_row(row, y, lo, hi, cx * 16, cy * 16, 31 * 16, 32 * 16,
+                   0, GLASS_TURN_Q16, accent, 165, swap);
+    glass_glow_row(row, y, lo, hi, cx * 16, cy * 16, 30 * 16, 32 * 16,
+                   0, GLASS_TURN_Q16, false, 10 * 16, 30, accent, 255, swap);
+    if (kind == JR_DISPLAY_SURFACE_RESULT) {
+        if (failed) {
+            surface_stroke_row(row, y, lo, hi, swap, cx - 10, cy - 10, cy + 10, 1, ink);
+            surface_stroke_row(row, y, lo, hi, swap, cx + 10, cy - 10, cy + 10, -1, ink);
+        } else {
+            surface_stroke_row(row, y, lo, hi, swap, cx - 14, cy, cy + 10, 1, ink);
+            surface_stroke_row(row, y, lo, hi, swap, cx + 15, cy - 9, cy + 10, -1, ink);
+        }
+    } else if (kind == JR_DISPLAY_SURFACE_CONSENT) {
+        glass_arc_row(row, y, lo, hi, cx * 16, (cy - 6) * 16, 7 * 16, 11 * 16,
+                      GLASS_TURN_Q16 / 2, GLASS_TURN_Q16 / 2, ink, 255, swap);
+        surface_rrect_row(row, y, lo, hi, cx - 14, cy - 5, cx + 14, cy + 15,
+                          5, ink, 255, ink, 255, 0, 0, swap);
+        glass_disc_row(row, y, lo, hi, cx * 16, (cy + 4) * 16, 3 * 16, 0x1860, 255, swap);
+        surface_rrect_row(row, y, lo, hi, cx - 1, cy + 5, cx + 1, cy + 10,
+                          1, 0x1860, 255, 0x1860, 255, 0, 0, swap);
+    } else if (kind == JR_DISPLAY_SURFACE_NOTICE) {
+        glass_disc_row(row, y, lo, hi, cx * 16, (cy - 12) * 16, 4 * 16, ink, 255, swap);
+        surface_rrect_row(row, y, lo, hi, cx - 3, cy - 4, cx + 3, cy + 14,
+                          3, ink, 255, ink, 255, 0, 0, swap);
+    } else if (kind == JR_DISPLAY_SURFACE_CHOICE) {
+        for (int i = -1; i <= 1; ++i)
+            glass_disc_row(row, y, lo, hi, (cx + 13 * i) * 16, cy * 16, 4 * 16, ink, 255, swap);
+    } else {
+        /* No estimate supplied. Five bars breathe in sequence on the same
+         * frame clock as the moving rim, without inventing a percentage. */
+        for (int i = -2; i <= 2; ++i) {
+            const int h = 10 + (glass_sin_q15(s_fade_prev_ms * 50u + i * 9300) >> 12);
+            const int x = cx + 8 * i;
+            surface_rrect_row(row, y, lo, hi, x - 2, cy - h, x + 2, cy + h,
+                              2, ink, 255, ink, 255, 0, 0, swap);
+        }
+    }
+}
+
+#include "expression_gfx.inc"
+
 static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                                   int x2, int y2, uint16_t *pixels)
 {
-    jr_display_surface_t surface;
-    bool active;
-    taskENTER_CRITICAL(&s_surface_mux);
-    active = s_surface_active;
-    surface = s_surface;
-    taskEXIT_CRITICAL(&s_surface_mux);
-    if (!active || pixels == NULL || x1 != 0 || x2 != HUD_W || y2 <= y1) {
-        return;
+    if (pixels == NULL || x1 != 0 || x2 != HUD_W || y2 <= y1) return;
+    /* Render-task only. A hold can advance several times in one scan. Take
+     * one copy so the leading edge, button and hint agree across all strips. */
+    static jr_display_surface_t surface;
+    static uint32_t frame;
+    static bool active;
+    static uint8_t held;
+    static uint32_t serial, started_ms, elapsed_ms;
+    const bool new_scan = y1 == 0 || frame != s_frame_no;
+    if (new_scan) {
+        frame = s_frame_no;
+        taskENTER_CRITICAL(&s_surface_mux);
+        active = s_surface_active;
+        surface = s_surface;
+        if (serial != s_surface_serial) {
+            serial = s_surface_serial;
+            started_ms = s_fade_prev_ms;
+        }
+        elapsed_ms = s_fade_prev_ms - started_ms;
+        held = atomic_load_explicit(&s_surface_hold_pct, memory_order_acquire);
+        taskEXIT_CRITICAL(&s_surface_mux);
     }
+    if (!active) return;
 
     const bool swap = ctx->board.swap_color_bytes;
-    const bool is_fail = (surface.kind == JR_DISPLAY_SURFACE_RESULT) &&
-        (surface_prefix_ci(surface.title, "FAIL") ||
-         surface_prefix_ci(surface.title, "ERR"));
-    const uint16_t accent = surface_accent(surface.kind, is_fail);
-    const uint16_t accent_hi = surface_lerp565(accent, 0xFFFFu, 150);
-    const uint16_t accent_dark = surface_lerp565(0x0864u, accent, 42);
-    const uint16_t card_border = surface_lerp565(0x2148u, accent, 105);
-
-    const char *eyebrow = surface_eyebrow_text(surface.kind);
-    const size_t eyebrow_len = strlen(eyebrow);
-    const glass_metrics_t ml = glass_font_metrics(GLASS_FONT_LABEL);
-    const int eyebrow_w = glass_text_width(GLASS_FONT_LABEL, eyebrow, eyebrow_len, 2);
-    const int eyebrow_hw = eyebrow_w / 2 + 16;
-    const int eyebrow_x0 = (HUD_W / 2) - eyebrow_hw;
-    const int eyebrow_x1 = (HUD_W / 2) + eyebrow_hw;
-    const int eyebrow_tx = (HUD_W - eyebrow_w) / 2 + 1;
-    const int eyebrow_ty = 75 - ml.cap_h / 2;
-
-    /* Title wrap (GLASS_FONT_TEXT 15px, max 2 lines inside card x=82..384) */
-    const size_t title_len = strnlen(surface.title, JR_DISPLAY_SURFACE_TITLE_CAP - 1U);
-    const char *t_ptr[3] = {NULL, NULL, NULL};
-    size_t t_len[3] = {0u, 0u, 0u};
-    int t_lines = 0;
-    glass_font_id_t title_font = GLASS_FONT_TEXT;
-    int title_track = 1;
-    if (!surface_wrap_text(GLASS_FONT_TEXT, 1, surface.title, title_len, 302, 2,
-                           t_ptr, t_len, &t_lines)) {
-        title_font = GLASS_FONT_LABEL;
-        title_track = 1;
-        (void)surface_wrap_text(GLASS_FONT_LABEL, 1, surface.title, title_len, 302, 2,
-                                t_ptr, t_len, &t_lines);
+    if (surface.kind == JR_DISPLAY_SURFACE_EXPRESSION) {
+        draw_expression(ctx, y1, y2, pixels, surface.title, surface.body, elapsed_ms);
+        return;
     }
-    const glass_metrics_t m_title = glass_font_metrics(title_font);
-    int t_x[2] = {0, 0}, t_y[2] = {0, 0};
-    if (t_lines == 1) {
-        const int w = glass_text_width(title_font, t_ptr[0], t_len[0], title_track);
-        t_x[0] = (HUD_W - w) / 2 + title_track / 2;
-        t_y[0] = 138 - m_title.cap_h / 2;
-    } else if (t_lines >= 2) {
-        const int step = m_title.cap_h + 9;
-        const int top = 138 - (m_title.cap_h + step) / 2;
-        for (int i = 0; i < 2; ++i) {
-            const int w = glass_text_width(title_font, t_ptr[i], t_len[i], title_track);
-            t_x[i] = (HUD_W - w) / 2 + title_track / 2;
-            t_y[i] = top + i * step;
+    const bool failed = surface.kind == JR_DISPLAY_SURFACE_RESULT &&
+        (surface_prefix_ci(surface.title, "FAIL") || surface_prefix_ci(surface.title, "ERR"));
+    const bool progress = surface.kind == JR_DISPLAY_SURFACE_PROGRESS;
+    const int count = surface.action_count;
+    const bool consent = surface.kind == JR_DISPLAY_SURFACE_CONSENT && count == 2;
+    const int hold = consent ? held : 0;
+    const int cx = HUD_W / 2, cy = HUD_H / 2;
+    const int mark_y = count ? 122 : 156;
+    const uint16_t accent = surface_accent(surface.kind, failed);
+    const uint16_t ink = surface_lerp565(accent, 0xFFFFu, 115);
+    const char *label = surface_eyebrow_text(surface.kind);
+    const char *hint = hold ? "KEEP HOLDING" :
+                       consent ? "TAP LEFT \xC2\xB7 HOLD RIGHT" :
+                       count ? "TAP TO SELECT" : progress ? "DOUBLE TAP TO EXIT" : "TAP TO DISMISS";
+    const int lw = glass_text_width(GLASS_FONT_LABEL, label, strlen(label), 3);
+    const int hw = glass_text_width(GLASS_FONT_LABEL, hint, strlen(hint), 1);
+
+    int pct = progress ? surface_parse_pct_one(surface.body) : -1;
+    if (progress && pct < 0) pct = surface_parse_pct_one(surface.title);
+    const bool waiting = progress && pct < 0;
+    const bool gauge = progress || hold;
+    const int start = waiting ? (int)((s_fade_prev_ms * 32u) & 65535u) : GLASS_Q16_12_OCLOCK;
+    const int sweep = waiting ? GLASS_TURN_Q16 / 5 : (progress ? pct : hold) * GLASS_TURN_Q16 / 100;
+    const int rim_inner = hold ? 201 : progress ? 196 : 202;
+    const int rim_outer = hold ? 209 : 206;
+    const int radius16 = (rim_inner + rim_outer) * 8;
+    const int tip_x = cx * 16 + (glass_cos_q15(start + sweep) * radius16 >> 15);
+    const int tip_y = cy * 16 + (glass_sin_q15(start + sweep) * radius16 >> 15);
+    /* A glint travels up the last eighth-turn of the filled stroke. Its head
+     * never passes the reading. At 0 and 100 the gauge is entirely still.
+     * An indeterminate arc already moves, so its tail rides the leading tip. */
+    const int glint_span = sweep < GLASS_TURN_Q16 / 8 ? sweep : GLASS_TURN_Q16 / 8;
+    const int glint_len = glint_span / 4;
+    int glint_start = start + sweep - glint_len;
+    int glint_top = 0, glint_bottom = -1;
+    uint8_t glint_alpha = 0;
+    if (progress && sweep > 0 && sweep < GLASS_TURN_Q16) {
+        const int phase = (int)((s_fade_prev_ms * 32u) & 65535u);
+        if (!waiting) glint_start -= ((glint_span - glint_len) * (65536 - phase)) >> 16;
+        glint_alpha = waiting ? 144u : (uint8_t)((32768 - glass_cos_q15(phase)) >> 9);
+        if (glint_alpha && !glass_arc_rows(cx * 16, cy * 16, radius16 - 28, radius16 + 28,
+                                          glint_start, glint_len, true, &glint_top, &glint_bottom)) {
+            glint_bottom = -1;
+        }
+    }
+    char digits[4];
+    int n = 0, digit_w = 0, digit_x = 0;
+    const char *body = surface.body;
+    if (pct >= 0) {
+        if (pct == 100) digits[n++] = '1';
+        if (pct >= 10) digits[n++] = '0' + pct / 10 % 10;
+        digits[n++] = '0' + pct % 10;
+        digits[n] = 0;
+        digit_w = glass_text_width(GLASS_FONT_HERO, digits, n, 0);
+        digit_x = cx - (digit_w + 6 + glass_text_width(GLASS_FONT_VALUE, "%", 1, 0)) / 2;
+        /* A standalone leading reading is already on the dial. Keep other
+         * percentages in context, e.g. "tests at 78% coverage". */
+        if (!strncmp(body, digits, n) && body[n] == '%' &&
+            (!body[n + 1] || body[n + 1] == ' ')) body += n + 1;
+    }
+
+    /* These point into the latched card. Measure the copy just once per scan. */
+    static surface_text_t title_text, body_text;
+    if (new_scan) {
+        surface_layout(&body_text, body, cx, count ? 248 : 297, 312, 3, GLASS_FONT_TEXT);
+        surface_layout(&title_text, surface.title, cx,
+                       (count ? 189 : 231) + (body_text.n ? 0 : 25), 320, 2, GLASS_FONT_VALUE);
+    }
+
+    /* Mirror jr_display_surface_hit_test exactly. Keep the actual label on
+     * screen throughout a hold, even when it was supplied by a remote caller. */
+    const int button_w = count ? (396 - 70 - 8 * (count - 1)) / count : 0;
+    surface_text_t buttons[JR_DISPLAY_SURFACE_ACTION_CAP];
+    if (count && y1 <= 354 && y2 > 300) {
+        for (int i = 0; i < count; ++i) {
+            const char *text = surface.action_labels[i];
+            if (consent && i == 1 && surface_eq_ci(text, "ALLOW")) text = "HOLD ALLOW";
+            const int bx = 70 + i * (button_w + 8);
+            surface_layout(&buttons[i], text, bx + button_w / 2, 327, button_w - 12, 2,
+                           count == 3 ? GLASS_FONT_LABEL : GLASS_FONT_TEXT);
         }
     }
 
-    /* Body wrap (100% lossless for 48-char CONSENT bodies):
-     * Prefer GLASS_FONT_TEXT (15px) when it fits; automatically use
-     * GLASS_FONT_LABEL (11px, >90 chars across 3 lines) otherwise. */
-    const size_t body_len = strnlen(surface.body, JR_DISPLAY_SURFACE_BODY_CAP - 1U);
-    const int body_max_lines = (surface.kind == JR_DISPLAY_SURFACE_PROGRESS) ? 2 : 3;
-    const char *b_ptr[3] = {NULL, NULL, NULL};
-    size_t b_len[3] = {0u, 0u, 0u};
-    int b_lines = 0;
-    glass_font_id_t body_font = GLASS_FONT_TEXT;
-    int body_track = 0;
-    if (body_len > 0u) {
-        if (!surface_wrap_text(GLASS_FONT_TEXT, 0, surface.body, body_len, 302,
-                               body_max_lines, b_ptr, b_len, &b_lines)) {
-            body_font = GLASS_FONT_LABEL;
-            body_track = 1;
-            (void)surface_wrap_text(GLASS_FONT_LABEL, 1, surface.body, body_len, 302,
-                                    3, b_ptr, b_len, &b_lines);
-        }
-    }
-    const glass_metrics_t m_body = glass_font_metrics(body_font);
-    const int body_zone_cy = (surface.kind == JR_DISPLAY_SURFACE_PROGRESS) ? 208 : 225;
-    const int body_step = m_body.cap_h + (body_font == GLASS_FONT_TEXT ? 9 : 8);
-    int b_x[3] = {0, 0, 0}, b_y[3] = {0, 0, 0};
-    if (b_lines > 0) {
-        const int total_h = m_body.cap_h + (b_lines - 1) * body_step;
-        const int top = body_zone_cy - total_h / 2;
-        for (int i = 0; i < b_lines; ++i) {
-            const int w = glass_text_width(body_font, b_ptr[i], b_len[i], body_track);
-            b_x[i] = (HUD_W - w) / 2 + body_track / 2;
-            b_y[i] = top + i * body_step;
-        }
-    }
-
-    /* Progress bar geometry (JR_DISPLAY_SURFACE_PROGRESS only) */
-    const bool has_prog = (surface.kind == JR_DISPLAY_SURFACE_PROGRESS);
-    int prog_pct = -1;
-    int scan_x0 = 90, scan_x1 = 174;
-    int shim_x = 90;
-    if (has_prog) {
-        prog_pct = surface_parse_pct_one(surface.body);
-        if (prog_pct < 0) {
-            prog_pct = surface_parse_pct_one(surface.title);
-        }
-        const uint32_t anim_ms = s_fade_prev_ms != 0u
-            ? s_fade_prev_ms
-            : (uint32_t)(esp_timer_get_time() / 1000);
-        const uint32_t ph = (anim_ms / 6u) % 512u;
-        const int tri = (int)(ph <= 255u ? ph : (511u - ph)); /* 0..255 */
-        if (prog_pct >= 0) {
-            const int fill_w = (286 * prog_pct) / 100;
-            scan_x0 = 90;
-            scan_x1 = 90 + fill_w;
-            shim_x = fill_w > 12 ? (90 + ((tri * fill_w) >> 8)) : scan_x1;
-        } else {
-            const int bar_w = 84;
-            scan_x0 = 90 + ((tri * (286 - bar_w)) >> 8);
-            scan_x1 = scan_x0 + bar_w;
-        }
-    }
-
-    /* Sculpted pill buttons matching jr_display_surface_hit_test() EXACTLY:
-     * x in [70, 396], y in [300, 354], gap = 8. */
-    uint8_t count = surface.action_count;
-    if (count > JR_DISPLAY_SURFACE_ACTION_CAP) {
-        count = JR_DISPLAY_SURFACE_ACTION_CAP;
-    }
-    const bool consent_pair = (surface.kind == JR_DISPLAY_SURFACE_CONSENT && count == 2u);
-    uint8_t hold_pct = consent_pair
-                       ? atomic_load_explicit(&s_surface_hold_pct, memory_order_acquire)
-                       : 0u;
-    if (hold_pct > 100u) {
-        hold_pct = 100u;
-    }
-    const int btn_left = 70, btn_right = 396, btn_gap = 8;
-    const int btn_w = count > 0U
-        ? (btn_right - btn_left - btn_gap * ((int)count - 1)) / (int)count
-        : 0;
-    int bx0[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    int bx1[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    int btx[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    int btr[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    const char *blabel[JR_DISPLAY_SURFACE_ACTION_CAP] = {NULL};
-    size_t blen[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    uint16_t bfill[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    uint16_t bborder[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    uint16_t bhi[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    uint16_t btxt[JR_DISPLAY_SURFACE_ACTION_CAP] = {0};
-    const int btn_ty = 327 - ml.cap_h / 2;
-    for (uint8_t i = 0u; i < count; ++i) {
-        bx0[i] = btn_left + (int)i * (btn_w + btn_gap);
-        bx1[i] = bx0[i] + btn_w;
-        blabel[i] = surface.action_labels[i];
-        blen[i] = strnlen(surface.action_labels[i], JR_DISPLAY_SURFACE_LABEL_CAP - 1U);
-        if (consent_pair && i == 1u) {
-            if (hold_pct > 0u) {
-                blabel[i] = "HOLDING...";
-                blen[i] = 10u;
-            } else if (surface_eq_ci(surface.action_labels[i], "ALLOW")) {
-                blabel[i] = "HOLD ALLOW";
-                blen[i] = 10u;
-            }
-        }
-        int tr = 1;
-        int lw = glass_text_width(GLASS_FONT_LABEL, blabel[i], blen[i], tr);
-        if (lw > btn_w - 14) {
-            tr = 0;
-            lw = glass_text_width(GLASS_FONT_LABEL, blabel[i], blen[i], tr);
-        }
-        btr[i] = tr;
-        btx[i] = bx0[i] + (btn_w - lw) / 2;
-        if (consent_pair) {
-            if (i == 0u) {
-                /* DENY: crimson frosted glass */
-                bfill[i] = 0x3045u;
-                bborder[i] = 0xF9CBu;
-                bhi[i] = 0xFC31u;
-                btxt[i] = 0xFFFFu;
-            } else {
-                /* ALLOW: emerald frosted glass (brightens while holding) */
-                bfill[i] = 0x09C5u;
-                bborder[i] = hold_pct > 0u ? 0x4F14u : 0x2731u;
-                bhi[i] = hold_pct > 0u ? 0xA7F9u : 0x6FF5u;
-                btxt[i] = 0xFFFFu;
-            }
-        } else if (surface.kind == JR_DISPLAY_SURFACE_CHOICE) {
-            if (i == 0u) {
-                bfill[i] = 0x098Cu;
-                bborder[i] = 0x07FFu;
-                bhi[i] = 0x8FFFu;
-                btxt[i] = 0xFFFFu;
-            } else {
-                bfill[i] = 0x10A6u;
-                bborder[i] = 0x655Fu;
-                bhi[i] = 0xBDF7u;
-                btxt[i] = 0xE73Fu;
-            }
-        } else {
-            bfill[i] = accent_dark;
-            bborder[i] = accent;
-            bhi[i] = accent_hi;
-            btxt[i] = 0xFFFFu;
-        }
-    }
-
-    const char *hint = consent_pair
-                       ? "TAP DENY \xC2\xB7 HOLD ALLOW"
-                       : (count > 0U ? "TAP TO SELECT" : "2X TAP TO EXIT");
-    const size_t hint_len = strlen(hint);
-    const int hint_w = glass_text_width(GLASS_FONT_LABEL, hint, hint_len, 2);
-    const int hint_x = (HUD_W - hint_w) / 2 + 1;
-    const int hint_y = 378;
-
-    const int32_t cx16 = (HUD_W / 2) * 16;
-    const int32_t cy16 = (HUD_H / 2) * 16;
-    const uint16_t disc_core = surface_lerp565(0x0021u, accent, 14);
-    const int32_t hold_sweep = hold_pct > 0u
-                               ? (int32_t)(((int64_t)hold_pct * GLASS_TURN_Q16) / 100)
-                               : 0;
-
+    const uint16_t panel_bg = swap ? glass_bswap(0x0021u) : 0x0021u;
+    const int hero_h = glass_font_metrics(GLASS_FONT_HERO).cap_h;
+    const int value_h = glass_font_metrics(GLASS_FONT_VALUE).cap_h;
     for (int y = y1; y < y2; ++y) {
         uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
-        int lo = 0, hi = HUD_W - 1;
-        if (surface_clip_x(y, &lo, &hi)) {
-            /* 1. Solid obsidian OLED disc strictly inside r <= 214 (zero caption bleed) */
-            const int dy = y - (int)(HUD_H / 2);
-            const int dy2 = dy * dy;
-            for (int x = lo; x <= hi; ++x) {
-                const int dx = x - (int)(HUD_W / 2);
-                const int r2 = dx * dx + dy2;
-                const uint16_t bg = r2 < 145 * 145 ? disc_core : 0x0000u;
-                row[x] = glass_blend565(row[x], bg, 255u, swap);
+        int lo, hi;
+        if (!surface_clip_x(y, &lo, &hi)) continue;
+        /* Opaque backing prevents even high-contrast captions leaking through.
+         * All strokes, including an active consent hold, stop inside r214. */
+        for (int x = lo; x <= hi; ++x) row[x] = panel_bg;
+
+        const uint16_t rim = hold ? 0x4F14u : progress
+            ? surface_lerp565(accent, 0x37FFu, (y - 30) * 255 / 402) : accent;
+        glass_ring_row(row, y, lo, hi, cx * 16, cy * 16, rim_inner * 16, rim_outer * 16,
+                       0, GLASS_TURN_Q16, gauge ? 0x2128u : rim, gauge ? 255 : 175, swap);
+        if (!gauge || sweep > 0) {
+            glass_glow_row(row, y, lo, hi, cx * 16, cy * 16, rim_inner * 16,
+                           rim_outer * 16, start, gauge ? sweep : GLASS_TURN_Q16, gauge,
+                           13 * 16, gauge ? 72 : 45, rim, 255, swap);
+        }
+        if (gauge && sweep > 0) {
+            glass_arc_row(row, y, lo, hi, cx * 16, cy * 16, rim_inner * 16, rim_outer * 16,
+                          start, sweep, rim, 255, swap);
+            if (y >= glint_top && y <= glint_bottom) {
+                glass_arc_row(row, y, lo, hi, cx * 16, cy * 16, radius16 - 28, radius16 + 28,
+                              glint_start, glint_len, 0xFFFFu, glint_alpha, swap);
             }
-
-            /* 2. Outer glowing semantic accent ring (r = 204..212, clipped to r <= 214) */
-            glass_glow_row(row, y, lo, hi, cx16, cy16, 206 * 16, 210 * 16,
-                           0, GLASS_TURN_Q16, false, 14 * 16, 72u, accent, 255u, swap);
-            glass_ring_row(row, y, lo, hi, cx16, cy16, 207 * 16, 211 * 16,
-                           0, GLASS_TURN_Q16, accent, 240u, swap);
-            glass_ring_row(row, y, lo, hi, cx16, cy16, 205 * 16, 206 * 16 + 8,
-                           0, GLASS_TURN_Q16, 0xFFFFu, 48u, swap);
-
-            /* 3. Top eyebrow kind pill (y = 63..87) */
-            if (y >= 63 && y <= 87) {
-                surface_rrect_row(row, y, lo, hi, eyebrow_x0, 63, eyebrow_x1, 87, 12,
-                                  accent_dark, 230u, accent, 215u, accent_hi, 75u, swap);
-                if (y >= eyebrow_ty + ml.ink_top && y <= eyebrow_ty + ml.ink_bottom) {
-                    glass_text_row(row, y, lo, hi, GLASS_FONT_LABEL, eyebrow, eyebrow_len,
-                                   eyebrow_tx, eyebrow_ty, 2, accent_hi, 255u, swap);
-                }
-            }
-
-            /* 4. Center frosted glass card (x = 64..402, y = 104..280, r = 18) */
-            if (y >= 104 && y <= 280) {
-                surface_rrect_row(row, y, lo, hi, 64, 104, 402, 280, 18,
-                                  0x0884u, 224u, card_border, 150u, 0xFFFFu, 76u, swap);
-                /* Title text */
-                for (int i = 0; i < t_lines; ++i) {
-                    if (y >= t_y[i] + m_title.ink_top && y <= t_y[i] + m_title.ink_bottom) {
-                        glass_text_row(row, y, lo, hi, title_font, t_ptr[i], t_len[i],
-                                       t_x[i], t_y[i], title_track, 0xFFFFu, 255u, swap);
-                    }
-                }
-                /* Subtle tapered hairline divider at y = 172 */
-                if (y == 172) {
-                    int dxa = 84 < lo ? lo : 84;
-                    int dxb = 382 > hi ? hi : 382;
-                    for (int x = dxa; x <= dxb; ++x) {
-                        int adx = x - (int)(HUD_W / 2);
-                        if (adx < 0) adx = -adx;
-                        const int fade = 149 - adx;
-                        if (fade > 0) {
-                            const unsigned a = (unsigned)((fade * 125) / 149);
-                            row[x] = glass_blend565(row[x], accent, a, swap);
-                        }
-                    }
-                }
-                /* Body text (lossless wrap) */
-                for (int i = 0; i < b_lines; ++i) {
-                    if (y >= b_y[i] + m_body.ink_top && y <= b_y[i] + m_body.ink_bottom) {
-                        glass_text_row(row, y, lo, hi, body_font, b_ptr[i], b_len[i],
-                                       b_x[i], b_y[i], body_track, 0xD6DFu, 240u, swap);
-                    }
-                }
-                /* Glowing progress / scanner bar (JR_DISPLAY_SURFACE_PROGRESS) */
-                if (has_prog && y >= 244 && y <= 256) {
-                    surface_rrect_row(row, y, lo, hi, 88, 244, 378, 256, 6,
-                                      0x10C5u, 225u, 0x5295u, 155u, 0x0000u, 0u, swap);
-                    if (y >= 246 && y <= 254 && scan_x1 > scan_x0) {
-                        int fx0 = scan_x0 < lo ? lo : scan_x0;
-                        int fx1 = scan_x1 > hi ? hi : scan_x1;
-                        /* Round inner ends smoothly on top/bottom rows */
-                        const int trim = (y == 246 || y == 254) ? 2 : ((y == 247 || y == 253) ? 1 : 0);
-                        if (fx0 < scan_x0 + trim) fx0 = scan_x0 + trim;
-                        if (fx1 > scan_x1 - trim) fx1 = scan_x1 - trim;
-                        for (int x = fx0; x <= fx1; ++x) {
-                            uint16_t col;
-                            if (prog_pct >= 0) {
-                                const int t = ((x - 90) * 255) / 286;
-                                col = surface_lerp565(0xA35Fu, 0x07FFu, t);
-                                int ds = x - shim_x;
-                                if (ds < 0) ds = -ds;
-                                if (ds < 18) {
-                                    col = surface_lerp565(col, 0xFFFFu, ((18 - ds) * 165) / 18);
-                                }
-                                if (scan_x1 - x <= 3) {
-                                    col = 0xFFFFu;
-                                }
-                            } else {
-                                const int mid = (scan_x0 + scan_x1) / 2;
-                                const int half = (scan_x1 - scan_x0) / 2;
-                                int dm = x - mid;
-                                if (dm < 0) dm = -dm;
-                                const int core = half > 0 ? ((half - dm) * 255) / half : 255;
-                                col = core > 180
-                                    ? surface_lerp565(0x07FFu, 0xFFFFu, (core - 180) * 3)
-                                    : surface_lerp565(0xA35Fu, 0x07FFu, (core * 255) / 180);
-                            }
-                            row[x] = glass_blend565(row[x], col, 245u, swap);
-                        }
-                    }
-                }
-            }
-
-            /* 5. Sculpted rounded pill buttons (x = 70..396, y = 300..354) */
-            if (count > 0U && y >= 300 && y <= 354) {
-                for (uint8_t i = 0u; i < count; ++i) {
-                    surface_rrect_row(row, y, lo, hi, bx0[i], 300, bx1[i], 354, 18,
-                                      bfill[i], 232u, bborder[i], 235u, bhi[i], 95u, swap);
-                    /* Glass 3.7: Left-to-right luminous emerald fill inside ALLOW pill while holding */
-                    if (consent_pair && i == 1u && hold_pct > 0u && y > 300 && y < 354) {
-                        const int rad = 18;
-                        const int r1 = rad - 1;
-                        int inner_inset = 1;
-                        if (y < 300 + rad) {
-                            const int dy_r = (300 + rad) - y;
-                            inner_inset = (dy_r <= r1)
-                                ? (rad - surface_isqrt(r1 * r1 - dy_r * dy_r)) : -1;
-                        } else if (y > 354 - rad) {
-                            const int dy_r = y - (354 - rad);
-                            inner_inset = (dy_r <= r1)
-                                ? (rad - surface_isqrt(r1 * r1 - dy_r * dy_r)) : -1;
-                        }
-                        if (inner_inset >= 0) {
-                            int fxa = bx0[1] + inner_inset;
-                            int fxb_max = bx1[1] - inner_inset;
-                            int fxb = bx0[1] + ((bx1[1] - bx0[1]) * (int)hold_pct) / 100;
-                            if (fxb > fxb_max) fxb = fxb_max;
-                            if (fxa < lo) fxa = lo;
-                            if (fxb > hi) fxb = hi;
-                            for (int x = fxa; x <= fxb; ++x) {
-                                row[x] = glass_blend565(row[x], 0x1F2Au, 235u, swap);
-                            }
-                            if (hold_pct < 100u && fxb >= fxa && fxb <= fxb_max) {
-                                row[fxb] = glass_blend565(row[fxb], 0x4F14u, 255u, swap);
-                            }
-                        }
-                    }
-                    if (y >= btn_ty + ml.ink_top && y <= btn_ty + ml.ink_bottom) {
-                        const int clo = bx0[i] + 4 > lo ? bx0[i] + 4 : lo;
-                        const int chi = bx1[i] - 4 < hi ? bx1[i] - 4 : hi;
-                        glass_text_row(row, y, clo, chi, GLASS_FONT_LABEL,
-                                       blabel[i], blen[i],
-                                       btx[i], btn_ty, btr[i], btxt[i], 255u, swap);
-                    }
-                }
-            }
-
-            /* 6. Subtle bottom hint (y = 374..394) */
-            if (y >= hint_y + ml.ink_top && y <= hint_y + ml.ink_bottom) {
-                glass_text_row(row, y, lo, hi, GLASS_FONT_LABEL, hint, hint_len,
-                               hint_x, hint_y, 2, 0x7BDFu, 165u, swap);
+            if (sweep < GLASS_TURN_Q16) {
+                glass_disc_row(row, y, lo, hi, tip_x, tip_y, (hold ? 6 : 8) * 16, rim, 255, swap);
+                glass_disc_row(row, y, lo, hi, tip_x, tip_y, (hold ? 4 : 5) * 16, 0xFFFFu, 255, swap);
             }
         }
 
-        /* 7. Glass 3.7: Outer Leaf-Green Commitment Rim (r = 216..224) ONLY
-         * while actively holding ALLOW on a CONSENT card (hold_pct > 0).
-         * At hold_pct == 0, r > 214 remains 100% untouched! */
-        if (hold_sweep > 0) {
-            const int d = y < DIAL_SPAN_N ? DIAL_SPAN_N - 1 - y : y - DIAL_SPAN_N;
-            const int glo = DIAL_SPAN_N - 1 - s_dial_span[d];
-            const int ghi = DIAL_SPAN_N + s_dial_span[d];
-            glass_glow_row(row, y, glo, ghi, cx16, cy16, 216 * 16, 224 * 16,
-                           GLASS_Q16_12_OCLOCK, hold_sweep, true, 4 * 16, 90u,
-                           0x4F14u, 225u, swap);
-            glass_arc_row(row, y, glo, ghi, cx16, cy16, 216 * 16, 224 * 16,
-                          GLASS_Q16_12_OCLOCK, hold_sweep, 0x4F14u, 250u, swap);
+        glass_text_row(row, y, lo, hi, GLASS_FONT_LABEL, label, strlen(label),
+                       cx - lw / 2, count ? 62 : 76, 3, ink, 255, swap);
+        if (pct >= 0) {
+            const int base = mark_y + hero_h / 2;
+            glass_text_row(row, y, lo, hi, GLASS_FONT_HERO, digits, n, digit_x,
+                           base - hero_h, 0, 0xFFFFu, 255, swap);
+            glass_text_row(row, y, lo, hi, GLASS_FONT_VALUE, "%", 1, digit_x + digit_w + 6,
+                           base - value_h, 0, ink, 255, swap);
+        } else {
+            surface_symbol_row(row, y, lo, hi, swap, mark_y, surface.kind, failed, accent, ink);
         }
+        surface_lines_row(row, y, lo, hi, swap, &title_text, 0xFFFFu);
+        surface_lines_row(row, y, lo, hi, swap, &body_text, 0xCF1Fu);
+
+        if (y >= 300 && y <= 354) {
+            for (int i = 0; i < count; ++i) {
+                const int bx = 70 + i * (button_w + 8);
+                const uint16_t edge = consent ? (i ? 0x4F14u : 0xFAF0u) : accent;
+                surface_rrect_row(row, y, lo, hi, bx, 300, bx + button_w, 354, 19,
+                                  edge, 42, edge, 210, 0xFFFFu, 75, swap);
+                if (hold && i == 1) {
+                    const int end = bx + button_w * hold / 100;
+                    surface_rrect_row(row, y, lo, end < hi ? end : hi, bx, 300, bx + button_w,
+                                      354, 19, edge, 91, edge, 255, 0xFFFFu, 60, swap);
+                    /* A fine leading edge tracks the actual hold under the
+                     * label. Reuse the cap mask so it stays inside the key. */
+                    if (end > lo && end <= hi) {
+                        surface_rrect_row(row, y, end - 1, end, bx, 300, bx + button_w,
+                                          354, 19, 0xCFFBu, 132, 0xFFFFu, 216, 0, 0, swap);
+                    }
+                }
+                surface_lines_row(row, y, bx + 3, bx + button_w - 3, swap, &buttons[i], 0xFFFFu);
+            }
+        }
+        glass_text_row(row, y, lo, hi, GLASS_FONT_LABEL, hint, strlen(hint),
+                       cx - hw / 2, 375, 1, hold ? 0x9FF9u : 0x9517u, 255, swap);
+    }
+    if (consent && y2 == HUD_H) {
+        const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+        taskENTER_CRITICAL(&s_surface_mux);
+        if (s_surface_active && serial == s_surface_serial && !s_consent_token) {
+            if (++s_visible_epoch == 0) ++s_visible_epoch;
+            s_visible_since = now;
+            s_consent_token = s_visible_epoch;
+        }
+        taskEXIT_CRITICAL(&s_surface_mux);
     }
 }
 
@@ -2147,6 +2103,7 @@ static int16_t          s_capd_y[2];
 static bool             s_capd_grey;
 static bool             s_capd_lease;
 static bool             s_capd_label;
+static bool             s_capd_ambient;
 static uint32_t         s_cap_rev_seen;
 static int              s_cap_p = 256;             /* the label's own phase, 0..256 */
 static bool             s_cap_dip;                 /* old name on glass: out, swap, in */
@@ -2356,7 +2313,7 @@ static jr_inbox_snap_t  s_inbox[2];
 static _Atomic uint32_t s_inbox_slot;
 
 /* Glass 3.6: Lock-free power telemetry (Nightstand & Cortex STATUS), live
- * Cortex DESK multi-step checklist, and monotonic data-screen revision. */
+ * Codex multi-step checklist, and monotonic data-screen revision. */
 static _Atomic uint32_t s_data_rev;
 
 static inline void data_rev_bump(void)
@@ -2420,6 +2377,10 @@ static _Atomic uint32_t  s_gist_total_ms;   /* clamped TTL ms                */
 
 /* Glass 3.7+: Nano Reef Virtual Aquarium (lock-free double-buffered snapshot). */
 static jr_display_aq_state_t s_aq_snap[2];
+/* Easing belongs to gfx_render. Publish one bit for the mirror instead of
+ * sampling the renderer's private animation state from the HTTP task. */
+static bool s_aq_composed;
+static _Atomic bool s_aq_visible;
 static _Atomic uint32_t      s_aq_slot;         /* bit 0: buf idx, bit 1: active */
 static _Atomic uint32_t      s_aq_tap_ring[4];  /* bit 31: set, 0..11: x, 12..23: y */
 static _Atomic uint32_t      s_aq_tap_wr;
@@ -2486,7 +2447,7 @@ static void overlay_fade_tick(void)
     }
     s_clock_ease = fade_smoothstep(s_clock_prog);
 
-    if (jr_display_canvas_active()) {
+    if (canvas_begin_scan()) {
         s_canvas_prog += step;
         if (s_canvas_prog > 256) {
             s_canvas_prog = 256;
@@ -2498,6 +2459,10 @@ static void overlay_fade_tick(void)
         }
     }
     s_canvas_ease = fade_smoothstep(s_canvas_prog);
+    if (s_canvas_prog == 0 && s_canvas) {
+        heap_caps_free(s_canvas);
+        s_canvas = NULL;
+    }
 
     int cstep = (int)((dt * 256u) / JR_DISPLAY_CAPTION_FADE_MS);
     if (cstep < 1) {
@@ -3164,6 +3129,8 @@ static void brightness_pump(void)
 #define NAV_SERIAL_SHIFT  9
 /* WATCH STYLE: four bits (17..20) above the 8-bit serial, preserved by every
  * nav step, changed only by NAV_OP_STYLE. Pinned by the shell suite. */
+#define NAV_APPS_SHIFT    21
+#define NAV_APPS_MASK     (3u << NAV_APPS_SHIFT)
 #define NAV_STYLE_SHIFT   17
 #define NAV_STYLE_MASK    (0xFu << NAV_STYLE_SHIFT)
 _Static_assert((uint32_t)JR_WATCH_STYLE_COUNT <= 16u,
@@ -3209,7 +3176,10 @@ void jr_display_date_set_ymd(uint16_t year, uint8_t month, uint8_t day)
 void jr_display_holo_set(bool enabled)
 {
     __atomic_store_n(&s_holo_explicit, 1u, __ATOMIC_RELAXED);
-    __atomic_store_n(&s_holo_on, enabled ? 1u : 0u, __ATOMIC_RELEASE);
+    const uint32_t next = enabled ? 1u : 0u;
+    if (__atomic_exchange_n(&s_holo_on, next, __ATOMIC_ACQ_REL) != next) {
+        nav_wake();
+    }
 }
 
 bool jr_display_holo_get(void)
@@ -3229,7 +3199,9 @@ void jr_display_glass3_set(jr_glass3_mode_t mode)
         mode = JR_GLASS3_AUTO;
     }
     __atomic_store_n(&s_glass3_explicit, 1u, __ATOMIC_RELAXED);
-    __atomic_store_n(&s_glass3_mode, (uint32_t)mode, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&s_glass3_mode, (uint32_t)mode, __ATOMIC_ACQ_REL) != (uint32_t)mode) {
+        nav_wake();
+    }
 }
 
 jr_glass3_mode_t jr_display_glass3_get(void)
@@ -3317,10 +3289,16 @@ _Static_assert((uint32_t)JR_DISPLAY_SPACE_COUNT <= NAV_SPACE_MASK + 1u,
 #define SP_VAL_MAX       16   /* value column: the IP row is 15 glyphs      */
 
 static volatile uint32_t s_nav_word;
+/* A row becomes tappable only once its page is on glass. */
+static _Atomic int s_apps_visible = -1;
+static _Atomic bool s_apps_button;
+#define APPS_BUTTON_Y 327
+#define APPS_BUTTON_HW 67
+#define APPS_BUTTON_HH 25
 
 static char s_space_head[JR_DISPLAY_SPACE_COUNT][SP_LABEL_CAP];
 static char s_space_note[JR_DISPLAY_SPACE_COUNT][SP_LABEL_CAP];
-static char s_desk_task[SP_LABEL_CAP];
+static char s_desk_task[20]; /* Full agent title. Smaller layouts fit it at draw time. */
 
 static volatile uint32_t s_jarvis_word;      /* turns | linked<<16          */
 static volatile uint32_t s_jarvis_secs;
@@ -3346,7 +3324,7 @@ static int shade_light(uint32_t status_word)
  * half-written one. Fetches arrive at most every ten minutes, so the two
  * slots never race in practice either. */
 static jr_display_weather_t s_weather[2];
-static volatile uint32_t    s_weather_slot;
+static volatile uint32_t    s_weather_slot;  /* publication revision, low bit selects the slot */
 
 /* ACTIVITY: the last three things Jarvis did, newest at index 0, plus WHEN
  * each happened (esp_timer ms at the push). The count is the gate: rows land
@@ -3410,6 +3388,15 @@ static volatile uint32_t s_panel_on_ack_valid;
 
 static volatile uint32_t s_ota_word = ((uint32_t)OTA_SLOT_NONE << 16) |
                                       ((uint32_t)OTA_SLOT_NONE << 20);
+
+/* Render task only. A scan uses a single stage, progress and owner. */
+static uint32_t s_ota_frame;
+static _Atomic bool s_update_visible;
+
+bool jr_display_update_visible(void)
+{
+    return atomic_load_explicit(&s_update_visible, memory_order_acquire);
+}
 
 /* N16.4 Timer overlay: lock-free packed word + fixed label buffer.
  *   bits 15:0   rem_s    (0..65535 seconds remaining)
@@ -3881,6 +3868,8 @@ static const char *sp_ota_name(jr_display_ota_state_t state)
     case JR_DISPLAY_OTA_PREFLIGHT:  return "CHECKING";
     case JR_DISPLAY_OTA_BLOCKED:    return "BLOCKED";
     case JR_DISPLAY_OTA_RECEIVING:  return "WRITING";
+    case JR_DISPLAY_OTA_VERIFYING:  return "VERIFY";
+    case JR_DISPLAY_OTA_REBOOTING:  return "RESTART";
     case JR_DISPLAY_OTA_PROBATION:  return "PROBATION";
     case JR_DISPLAY_OTA_VALID:      return "VALID";
     case JR_DISPLAY_OTA_FAILED:     return "FAILED";
@@ -3896,19 +3885,9 @@ static bool sp_ota_ringing(jr_display_ota_state_t state)
     return state != JR_DISPLAY_OTA_IDLE && state != JR_DISPLAY_OTA_VALID;
 }
 
-/* Arc fill 0..100. Only RECEIVING is a real measurement; PREFLIGHT is armed
- * but has written nothing, and the rest are conditions rather than progress,
- * so they fill the ring completely instead of implying movement. */
-static int sp_ota_fill(jr_display_ota_state_t state, int percent)
+static bool ota_screen_active(void)
 {
-    switch (state) {
-    case JR_DISPLAY_OTA_RECEIVING:
-        return percent < 0 ? 0 : (percent > 100 ? 100 : percent);
-    case JR_DISPLAY_OTA_PREFLIGHT:
-        return 0;
-    default:
-        return 100;
-    }
+    return sp_ota_ringing((jr_display_ota_state_t)(s_ota_frame & 0xFu));
 }
 
 /* Per-space detail: the answer to "what is actually going on in here", not a
@@ -4521,7 +4500,7 @@ static bool sp_space_is_black(uint8_t space)
  * (a style), and then the flag clears and the ordinary 250 ms fade takes it off.
  * Anything on the glass under a sheet is not drawn (apply_caption_overlay), so a
  * label up when a sheet opens is expired at once rather than left to reappear. */
-static void caption_copy_staged(void)
+static void caption_copy_staged(int on)
 {
     memcpy(s_capd_line[0], s_caption_line[0], sizeof s_capd_line[0] - 1U);
     memcpy(s_capd_line[1], s_caption_line[1], sizeof s_capd_line[1] - 1U);
@@ -4532,6 +4511,7 @@ static void caption_copy_staged(void)
     s_capd_grey = s_caption_grey;
     s_capd_lease = s_caption_lease;
     s_capd_label = s_caption_label != 0U;
+    s_capd_ambient = !s_capd_label && (on & JR_DISPLAY_CAPTION_AMBIENT) != 0;
 }
 
 static int caption_phase_factor(void)
@@ -4556,7 +4536,7 @@ static void caption_tick(uint32_t dt_ms)
         if (on != 0) {
             const bool label = s_caption_label != 0U;
             if (!label) {
-                caption_copy_staged();             /* speech: no dip, no lag */
+                caption_copy_staged(on);             /* speech: no dip, no lag */
                 s_cap_p = 256;
                 s_cap_dip = false;
                 s_cap_pend = false;
@@ -4580,7 +4560,7 @@ static void caption_tick(uint32_t dt_ms)
                     s_cap_pend = true;
                     s_cap_p = (TR_CUT_SLIDE * (256 - f_now)) / 256;
                 } else {
-                    caption_copy_staged();         /* nothing to ease out */
+                    caption_copy_staged(on);         /* nothing to ease out */
                     s_cap_dip = false;
                     s_cap_pend = false;
                     s_cap_p = 0;
@@ -4601,7 +4581,7 @@ static void caption_tick(uint32_t dt_ms)
         }
         s_cap_p += step;
         if (s_cap_pend && s_cap_p >= TR_CUT_SLIDE) {
-            caption_copy_staged();
+            caption_copy_staged(on);
             s_cap_pend = false;
         }
         if (s_cap_p >= 256) {
@@ -4787,7 +4767,9 @@ static bool cine_target_layer_ready(void)
 
 static inline bool transition_in_flight(void)
 {
-    return s_space_prog < 256 || s_style_prog < 256 ||
+    const int page = jr_display_apps_page();
+    return (page >= 0 && page != atomic_load(&s_apps_visible)) ||
+           s_space_prog < 256 || s_style_prog < 256 ||
            s_dip_phase != DIP_IDLE || s_cine_active;
 }
 
@@ -4849,6 +4831,8 @@ static void cine_frame_done(void)
  * the shell and the existing overlays stay visually in step. */
 static void sp_fade_tick(uint32_t now_ms, uint32_t dt_ms, int cstep)
 {
+    s_ota_frame = __atomic_load_n(&s_ota_word, __ATOMIC_ACQUIRE);
+    atomic_store_explicit(&s_update_visible, ota_screen_active(), memory_order_release);
     const uint32_t nav = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
     const uint8_t serial = (uint8_t)(nav >> NAV_SERIAL_SHIFT);
     const uint8_t space = (uint8_t)(nav & NAV_SPACE_MASK);
@@ -4859,7 +4843,7 @@ static void sp_fade_tick(uint32_t now_ms, uint32_t dt_ms, int cstep)
 
     /* Abort any in-flight cinema wipe immediately if an urgent modal/overlay claims the glass. */
     if (s_cine_active &&
-        (jr_display_boot_ignition_active() || jr_display_surface_is_active() ||
+        (ota_screen_active() || jr_display_boot_ignition_active() || jr_display_surface_is_active() ||
          __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) > 0 ||
          s_shade_ease > 0 || s_detail_ease > 0 || s_canvas_ease > 0 ||
          diag_load(&s_display.test_pattern) != (uint32_t)JR_DISPLAY_TEST_OFF)) {
@@ -5582,6 +5566,14 @@ static void apply_ask_overlay(jr_display_ctx_t *ctx, int y1, int y2,
 static void apply_caption_overlay(jr_display_ctx_t *ctx, int y1, int y2,
                                   uint16_t *pixels)
 {
+    /* An idle Home hint used to follow paired navigation onto the dial,
+     * Desk and inbox, doubling their own prompts. Use the displayed copy:
+     * the next caption may already be queued during the cut. Alerts, lease
+     * instructions, style names and the privacy rim keep their own paths. */
+    if (s_capd_ambient && (s_space_to != JR_DISPLAY_SPACE_JARVIS ||
+                           s_space_prog < 256) && !atomic_load(&s_caption_pinned)) {
+        return;
+    }
     const bool label = s_capd_label;
     const glass_metrics_t m = glass_font_metrics(GLASS_FONT_LABEL);
     /* A label has no plate, so its band is only as tall as its glyphs and their
@@ -5694,7 +5686,6 @@ static void apply_caption_overlay(jr_display_ctx_t *ctx, int y1, int y2,
 static int sp_isqrt(int v);
 static void sp_text_row(uint16_t *row, int y, const char *text, int len,
                         int x0, int y0, int scale, uint16_t px);
-static void sp_dot_row(uint16_t *row, int y, int cx, int cy, int n, uint16_t px);
 static uint16_t sp_tint(const jr_display_ctx_t *ctx, uint16_t native, int st);
 static bool sp_clip(int y, int *xlo, int *xhi);
 static int sp_wifi_bars(uint32_t lk);
@@ -5814,6 +5805,8 @@ typedef struct {
     char day[3];                 /* DIVER's window: the day of the month */
     char date[20];               /* FUTURE, above: "TUE 02 SEP"          */
     int  date_n, date_x0;
+    char hours[3], minutes[3];
+    int hours_x, minutes_x;
     char jdate[8];               /* JARVIS, under the centre: "TUE 10"   */
     int  jdate_n;
     bool wx_ok, wx_stale;
@@ -5823,10 +5816,10 @@ typedef struct {
     int  wx2_n, wx2_x0;
     int  pct;                    /* battery, or >100 for no answer        */
     char bat[6];
-    int  bat_n;
+    int  bat_n, bat_x;
     int  bars;                   /* Wi-Fi bars 0..4                       */
     const char *link;            /* "LIVE" / "IDLE" / "MUTED"             */
-    int  link_n;
+    int  link_n, link_x;
 } watch_words_t;
 
 static watch_words_t s_watch_words;
@@ -5846,8 +5839,8 @@ static void watch_compose(void)
     static const char *const MO[12] = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                                         "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
     watch_words_t *w = &s_watch_words;
-    if ((__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) & NAV_SPACE_MASK) !=
-        (uint32_t)JR_DISPLAY_SPACE_WATCH) {
+    const uint32_t nav = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
+    if ((nav & NAV_SPACE_MASK) != (uint32_t)JR_DISPLAY_SPACE_WATCH) {
         return;                      /* only the watch carries these words */
     }
     const uint32_t dw = __atomic_load_n(&s_clock_date_word, __ATOMIC_ACQUIRE);
@@ -5856,13 +5849,28 @@ static void watch_compose(void)
     w->day[0] = (char)('0' + mday / 10);
     w->day[1] = (char)('0' + mday % 10);
     w->day[2] = '\0';
+    w->jdate_n = w->have_date ? snprintf(w->jdate, sizeof w->jdate, "%s %02d", WD[wday], mday) : 0;
+    /* Only FUTURE needs the weather, radio, battery and large digital
+     * layout. Include the incoming style during the dip between dials. */
+    if (s_style_shown != JR_WATCH_FUTURE &&
+        ((nav & NAV_STYLE_MASK) >> NAV_STYLE_SHIFT) != JR_WATCH_FUTURE) {
+        return;
+    }
     if (w->have_date) {
         w->date_n = snprintf(w->date, sizeof w->date, "%s %02d %s", WD[wday], mday, MO[mon]);
     } else {
         w->date_n = snprintf(w->date, sizeof w->date, "NO DATE");
     }
-    w->date_x0 = HUD_WATCH_CELL_DATE_CX - (6 * 2 * w->date_n) / 2;
-    w->jdate_n = w->have_date ? snprintf(w->jdate, sizeof w->jdate, "%s %02d", WD[wday], mday) : 0;
+    w->date_x0 = HUD_WATCH_CELL_DATE_CX -
+        glass_text_width(GLASS_FONT_TEXT, w->date, w->date_n, 2) / 2;
+    const int hr = (int)((s_clock_shown_word >> 8) & 255u) % 24;
+    const int min = (int)(s_clock_shown_word & 255u) % 60;
+    w->hours[0] = '0' + hr / 10;
+    w->hours[1] = '0' + hr % 10;
+    w->minutes[0] = '0' + min / 10;
+    w->minutes[1] = '0' + min % 10;
+    w->hours_x = 233 - glass_text_width(GLASS_FONT_HERO, w->hours, 2, 0) / 2;
+    w->minutes_x = 233 - glass_text_width(GLASS_FONT_HERO, w->minutes, 2, 0) / 2;
 
     const jr_display_weather_t *wx =
         &s_weather[__atomic_load_n(&s_weather_slot, __ATOMIC_ACQUIRE) & 1u];
@@ -5876,8 +5884,17 @@ static void watch_compose(void)
         w->wx1_n = snprintf(w->wx1, sizeof w->wx1, "NO WEATHER");
         w->wx2_n = 0;
     }
-    w->wx1_x0 = HUD_WATCH_CELL_WX_CX - (6 * 2 * w->wx1_n) / 2;
-    w->wx2_x0 = HUD_WATCH_CELL_WX_CX - (6 * 2 * w->wx2_n) / 2;
+    char *degree = strchr(w->wx1, '*');
+    if (degree && w->wx1_n + 1 < (int)sizeof w->wx1) {
+        memmove(degree + 2, degree + 1, strlen(degree));
+        degree[0] = (char)0xC2;
+        degree[1] = (char)0xB0;
+        ++w->wx1_n;
+    }
+    w->wx1_x0 = HUD_WATCH_CELL_WX_CX -
+        glass_text_width(GLASS_FONT_TEXT, w->wx1, w->wx1_n, 1) / 2;
+    w->wx2_x0 = HUD_WATCH_CELL_WX_CX -
+        glass_text_width(GLASS_FONT_LABEL, w->wx2, w->wx2_n, 1) / 2;
 
     const uint32_t pw = __atomic_load_n(&s_power_word, __ATOMIC_ACQUIRE);
     const uint32_t lk = __atomic_load_n(&s_links_word, __ATOMIC_ACQUIRE);
@@ -5887,6 +5904,10 @@ static void watch_compose(void)
     w->bars = sp_wifi_bars(lk);
     w->link = sp_privacy_muted() ? "MUTED" : ((lk & 2u) != 0u ? "LIVE" : "IDLE");
     w->link_n = (int)strlen(w->link);
+    w->link_x = HUD_WATCH_CELL_LINK_CX -
+        glass_text_width(GLASS_FONT_LABEL, w->link, w->link_n, 0) / 2;
+    w->bat_x = HUD_WATCH_CELL_BAT_CX -
+        glass_text_width(GLASS_FONT_TEXT, w->bat, w->bat_n, 0) / 2;
 }
 
 static void watch_cells(const jr_display_ctx_t *ctx, int y1, int y2,
@@ -5929,47 +5950,57 @@ static void watch_cells(const jr_display_ctx_t *ctx, int y1, int y2,
     if (style != JR_WATCH_FUTURE || st < 128) {
         return;
     }
-    const uint16_t cyan = sp_tint(ctx, 0x073F, st);
-    const uint16_t dim  = sp_tint(ctx, 0x073F, st / 3);
-    const uint16_t white = sp_tint(ctx, 0xFFFF, st);
-    const uint16_t wxpx = (w->wx_ok && !w->wx_stale) ? cyan : dim;
-    const int pct = w->pct;
-
+    /* FUTURE uses the centre of the baked circuit board as a digital
+     * aperture. Time never crosses a reading, even at 06:30. */
+    const bool swap = ctx->board.swap_color_bytes;
+    const uint16_t cyan = 0x4FDFu, ice = 0xF7FFu;
+    const int wx = w->wx_ok && !w->wx_stale ? st : st / 2;
+    const int phase = ((int)((s_clock_shown_word >> 17) & 63U) * 1000 +
+                       s_clock_phase_ms) * 65536LL / 60000;
     for (int y = y1; y < y2; ++y) {
         uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
-        sp_text_row(row, y, w->date, w->date_n, w->date_x0, HUD_WATCH_CELL_DATE_CY - 7, 2,
-                    w->have_date ? cyan : dim);
-        sp_text_row(row, y, w->wx1, w->wx1_n, w->wx1_x0, HUD_WATCH_CELL_WX_CY - 16, 2, wxpx);
-        if (w->wx2_n > 0) {
-            sp_text_row(row, y, w->wx2, w->wx2_n, w->wx2_x0, HUD_WATCH_CELL_WX_CY + 2, 2, wxpx);
+        if (y >= 140 && y < 326) {
+            glass_disc_row(row, y, 140, 325, 233*16, 233*16, 83*16, 0x0002, st, swap);
+            glass_ring_row(row, y, 140, 325, 233*16, 233*16, 81*16, 83*16,
+                           0, GLASS_TURN_Q16, 0x0251, st, swap);
+            if (!s_watch_still && phase > 0) {
+                glass_arc_row(row, y, 140, 325, 233*16, 233*16, 81*16, 83*16,
+                              GLASS_Q16_12_OCLOCK, phase, 0xFDC8, st, swap);
+            }
+            if (y < 233) {
+                glass_text_row(row, y, 166, 300, GLASS_FONT_HERO, w->hours, 2,
+                               w->hours_x, 168, 0, ice, st, swap);
+            } else {
+                glass_text_row(row, y, 166, 300, GLASS_FONT_HERO, w->minutes, 2,
+                               w->minutes_x, 239, 0, cyan, st, swap);
+            }
+        } else if (y >= 92 && y < 132) {
+            glass_text_row(row, y, 139, 327, GLASS_FONT_TEXT, w->date, w->date_n,
+                           w->date_x0, HUD_WATCH_CELL_DATE_CY - 7, 2, ice, st, swap);
+        } else if (y >= 339 && y < 379) {
+            glass_text_row(row, y, 139, 327, GLASS_FONT_TEXT, w->wx1, w->wx1_n,
+                           w->wx1_x0, HUD_WATCH_CELL_WX_CY - (w->wx2_n ? 16 : 7),
+                           1, ice, wx, swap);
+            if (w->wx2_n) glass_text_row(row, y, 139, 327, GLASS_FONT_LABEL,
+                w->wx2, w->wx2_n, w->wx2_x0, HUD_WATCH_CELL_WX_CY + 5, 1, cyan, wx, swap);
         }
-        /* battery: ten dots in a shallow arc over the number */
-        if (y >= HUD_WATCH_CELL_BAT_CY - 16 && y <= HUD_WATCH_CELL_BAT_CY - 6) {
-            for (int i = 0; i < 10; ++i) {
-                const int cx = HUD_WATCH_CELL_BAT_CX - 22 + i * 5;
-                const int cy = HUD_WATCH_CELL_BAT_CY - 8 - ((i < 5 ? i : 9 - i) * 3) / 2;
-                const bool lit = pct <= 100 && pct >= (i + 1) * 10 - 5;
-                if (y >= cy && y < cy + 3) {
-                    sp_dot_row(row, y, cx, cy, 3, lit ? cyan : dim);
-                }
+        if (y < 212 || y > 249) continue;
+        if (y >= 218 && y < 222) {
+            for (int x = 50; x < 94; ++x) {
+                const bool lit = w->pct <= 100 && (x - 50) * 100 < 44 * w->pct;
+                row[x] = glass_blend565(row[x], lit ? cyan : 0x020B, st, swap);
             }
         }
-        sp_text_row(row, y, w->bat, w->bat_n, HUD_WATCH_CELL_BAT_CX - (6 * 2 * w->bat_n) / 2,
-                    HUD_WATCH_CELL_BAT_CY, 2, pct <= 100 ? white : dim);
-        /* link: four bars, then the word */
+        glass_text_row(row, y, 38, 106, GLASS_FONT_TEXT, w->bat, w->bat_n,
+                       w->bat_x, 229, 0, ice, st, swap);
         for (int i = 0; i < 4; ++i) {
-            const int h = 4 + i * 3, x0 = HUD_WATCH_CELL_LINK_CX - 13 + i * 6;
-            if (y >= HUD_WATCH_CELL_LINK_CY - h && y < HUD_WATCH_CELL_LINK_CY) {
-                int lo = x0, hi = x0 + 3;
-                if (sp_clip(y, &lo, &hi)) {
-                    for (int x = lo; x <= hi; ++x) {
-                        row[x] = i < w->bars ? cyan : dim;
-                    }
-                }
+            if (y < 228 && y >= 223 - i * 3) {
+                for (int x = 381 + 7*i; x < 385 + 7*i; ++x)
+                    row[x] = glass_blend565(row[x], i < w->bars ? cyan : 0x020B, st, swap);
             }
         }
-        sp_text_row(row, y, w->link, w->link_n, HUD_WATCH_CELL_LINK_CX - (6 * w->link_n) / 2,
-                    HUD_WATCH_CELL_LINK_CY + 6, 1, white);
+        glass_text_row(row, y, 359, 428, GLASS_FONT_LABEL, w->link, w->link_n,
+                       w->link_x, 235, 0, w->link[0] == 'M' ? 0xFDC8 : ice, st, swap);
     }
 }
 
@@ -6301,7 +6332,7 @@ static void apply_clock_overlay(jr_display_ctx_t *ctx, int y1, int y2,
                                   frame_ms, hw.hh, hw.mm, hw.ss, hw.ms,
                                   hw.still, hw.alive, hw.tilt_x, hw.tilt_y,
                                   spec, amp, strength);
-    } else {
+    } else if (style != JR_WATCH_FUTURE) {
         hud_overlay_watch(pixels, y1, y2 - y1, ctx->board.swap_color_bytes, &hw,
                           strength, style);
     }
@@ -6348,12 +6379,6 @@ static void apply_clock_overlay(jr_display_ctx_t *ctx, int y1, int y2,
 
 #define SP_FOCAL_IN    76
 #define SP_FOCAL_OUT   96
-/* The firmware-update ring, on every space. The inner edge clears every focal
- * object (r<=104) and the headline's worst-case glyph corner (12 glyphs at
- * scale 2, centred on SP_LABEL_Y, reach r131.5); the outer edge stays well
- * inside JR_DISPLAY_SAFE_R. */
-#define SP_OTA_IN      140
-#define SP_OTA_OUT     154
 #define SP_FOCAL_HIT   116
 #define SP_FOCAL_TEXT_Y 219
 #define SP_LABEL_Y     330
@@ -6373,20 +6398,11 @@ static void apply_clock_overlay(jr_display_ctx_t *ctx, int y1, int y2,
 #define SP_SHEET_LEFT  128
 #define SP_SHEET_RIGHT 338
 
-/* THE CONTROL SHADE. Volume is an arc on the left rim and brightness one on the
- * right, each +-40 degrees about 9 and 3 o'clock, with the speaker or the sun
- * and the percentage inside it; the centre is the mute button. Drawn by
- * sp_draw_shade with the glass primitives. Brightness stays display-only: it
- * has no touch action, as before.
- *
- * TOUCH. The mute button's target is its drawn disc (SP_BTN_R at SP_BTN_CY).
- * The volume target is the left rim, SP_VOL_HIT_IN out to the shell clip: the
- * upper half is volume UP and the lower half DOWN, the way the arc fills (from
- * the bottom end up). The old target was the top half of a ring at r124-160,
- * left half down, right half up, matching a -/+ pair that no longer exists;
- * the right rim is the brightness arc now and a tap there closes the shade like
- * any other tap outside a control. Both moved together with
- * test_shade_hits_resolve_to_controls. */
+/* THE CONTROL SHADE. The central privacy target is exactly the drawn disc.
+ * Both arcs fill from the bottom up. Tap the upper half to raise a level,
+ * lower to reduce it. Left controls volume, right controls brightness
+ * (readout only on the classic shade). Keep these limits and the +/- marks
+ * inside the same hit zones; see test_shade_hits_resolve_to_controls. */
 #define SP_BTN_CY      206
 #define SP_BTN_R       62
 #define SP_BTN_PRIV_CX SP_CX
@@ -6527,21 +6543,6 @@ static bool sp_clip(int y, int *xlo, int *xhi)
         *xhi = HUD_W - 1;
     }
     return *xlo <= *xhi;
-}
-
-static void sp_dot_row(uint16_t *row, int y, int cx, int cy, int n, uint16_t px)
-{
-    const int half = n / 2;
-    if (y < cy - half || y > cy - half + n - 1) {
-        return;
-    }
-    int lo = cx - half, hi = cx - half + n - 1;
-    if (!sp_clip(y, &lo, &hi)) {
-        return;
-    }
-    for (int x = lo; x <= hi; ++x) {
-        row[x] = px;
-    }
 }
 
 /* Reuses the surface layer's 5x7 glyph sampler: one font on the glass, and
@@ -8533,17 +8534,6 @@ static int sp_fit_width(glass_font_id_t font, const char *s, int len, int track,
     return len;
 }
 
-static uint8_t desk_step_led_color(uint8_t led)
-{
-    switch (led) {
-    case 1u: return JR_G3_LED_GREEN;   /* pass */
-    case 2u: return JR_G3_LED_VIOLET;  /* working */
-    case 3u: return JR_G3_LED_AMBER;   /* wait */
-    case 4u: return JR_G3_LED_RED;     /* fail */
-    default: return JR_G3_LED_OFF;     /* off */
-    }
-}
-
 static uint16_t desk_step_text_color(uint8_t led)
 {
     switch (led) {
@@ -8569,133 +8559,76 @@ static void sp_focal_desk(const jr_display_ctx_t *ctx, int y1, int y2,
                                 : (state == JR_DISPLAY_AGENT_NONE ? SP_C_VIOLET : agent_native_color(state));
     const bool swap = ctx->board.swap_color_bytes;
 
-    /* Glass 3.5 CORTEX COMMAND (Desk/Codex mode): 4 chamfered LED telemetry
-     * quadrants + quadrant micro-labels + crosshair reticle + frosted mission
-     * card via shared evictable PSRAM static plate + live bottom sparkline. */
     if (glass3_active()) {
-        const uint32_t pw_w = __atomic_load_n(&s_power_word, __ATOMIC_ACQUIRE);
-        const uint8_t bp = (uint8_t)((pw_w & 0xFFu) <= 100u ? (pw_w & 0xFFu) : 0u);
-        const bool chg = (pw_w & (1u << 25)) != 0u;
-        const uint32_t fp = diag_load(&ctx->free_psram_bytes);
-        uint8_t mem_p = (uint8_t)((fp * 100u) / (8u * 1024u * 1024u));
-        if (mem_p > 100u) mem_p = 100u;
-        const uint32_t fps = diag_load(&ctx->actual_fps);
-        uint8_t cpu_p = (uint8_t)((fps * 100u) / 24u);
-        if (cpu_p < 15u) cpu_p = 15u;
-        if (cpu_p > 100u) cpu_p = 100u;
+        /* A terminal prompt and a 25-cell progress strip. The tip moves
+         * within its cell so even a one percent advance is visible. */
         const jr_desk_steps_snap_t steps = desk_steps_load();
-        const bool has_steps = steps.count > 0u;
-        jr_g3_cortex_t cx = {
-            .mem_pct = mem_p,
-            .cpu_pct = cpu_p,
-            .batt_pct = bp,
-            .agent_pct = (uint8_t)prog,
-            .charging = chg,
-            .codex_active = true,
-            .row_led = {
-                has_steps
-                    ? desk_step_led_color(steps.leds[0])
-                    : (state == JR_DISPLAY_AGENT_FAILED ? JR_G3_LED_RED
-                        : (state == JR_DISPLAY_AGENT_SUCCEEDED ? JR_G3_LED_GREEN : JR_G3_LED_VIOLET)),
-                has_steps
-                    ? (steps.count >= 2u ? desk_step_led_color(steps.leds[1]) : JR_G3_LED_OFF)
-                    : JR_G3_LED_CYAN,
-                has_steps
-                    ? (steps.count >= 3u ? desk_step_led_color(steps.leds[2]) : JR_G3_LED_OFF)
-                    : (muted ? JR_G3_LED_AMBER : JR_G3_LED_GREEN),
-            },
-            .now_ms = s_fade_prev_ms != 0u
-                      ? s_fade_prev_ms
-                      : (uint32_t)(esp_timer_get_time() / 1000),
-            .strength = (uint8_t)(st > 255 ? 255 : (st < 0 ? 0 : st)),
-        };
-        spectrum_load(cx.bands);
-        const uint32_t pk = jr_g3_cortex_static_key(&cx);
-        uint16_t *plate = (oy == 0 && st >= 255 && pk != 0u)
-                          ? g3_plate_acquire(G3_PLATE_SLOT_DESK) : NULL;
-        if (plate != NULL) {
-            g3_plate_slot_t *slot = &s_g3_plates[G3_PLATE_SLOT_DESK];
-            if (slot->kind != 3u || slot->key != pk || slot->swap != swap) {
-                memset(plate, 0, G3_PLATE_BYTES);
-                jr_g3_cortex_static_rows(plate, 0, HUD_H, swap, &cx);
-                slot->kind = 3u;
-                slot->key = pk;
-                slot->swap = swap;
-            }
-            g3_plate_blit_strip(G3_PLATE_SLOT_DESK, pixels, y1, y2);
-            jr_g3_cortex_live_rows(pixels, y1, y2 - y1, swap, &cx);
-        } else {
-            jr_g3_cortex_rows(pixels, y1, y2 - y1, swap, &cx);
-        }
-
         const char *task = sp_headline(JR_DISPLAY_SPACE_DESK);
-        char task_buf[20];
-        int tlen = sp_str(task_buf, 0, (int)sizeof task_buf, task);
-        if (tlen == 0) {
-            tlen = sp_str(task_buf, 0, (int)sizeof task_buf, "CODEX DECK");
-        }
-        tlen = sp_fit_width(GLASS_FONT_TEXT, task_buf, tlen, 1, 210);
-        task = task_buf;
         const char *sname = sp_agent_name(state);
-        char r0[20], r1[20], r2[20];
-        int l0 = 0, l1 = 0, l2 = 0;
-        uint16_t c0 = SP_C_INK, c1 = fill, c2 = muted ? SP_C_GOLD : SP_C_MINT;
-        if (has_steps) {
-            const int row_max_px = JR_G3_CORTEX_TEXT_X1 - JR_G3_CORTEX_TEXT_X0;
-            l0 = sp_str(r0, 0, (int)sizeof r0, steps.rows[0]);
-            l0 = sp_fit_width(GLASS_FONT_TEXT, r0, l0, 0, row_max_px);
-            c0 = desk_step_text_color(steps.leds[0]);
-            if (steps.count >= 2u) {
-                l1 = sp_str(r1, 0, (int)sizeof r1, steps.rows[1]);
-                l1 = sp_fit_width(GLASS_FONT_TEXT, r1, l1, 0, row_max_px);
-                c1 = desk_step_text_color(steps.leds[1]);
-            } else {
-                r1[0] = '\0';
-            }
-            if (steps.count >= 3u) {
-                l2 = sp_str(r2, 0, (int)sizeof r2, steps.rows[2]);
-                l2 = sp_fit_width(GLASS_FONT_TEXT, r2, l2, 0, row_max_px);
-                c2 = desk_step_text_color(steps.leds[2]);
-            } else {
-                r2[0] = '\0';
-            }
-        } else {
-            l0 = sp_str(r0, 0, (int)sizeof r0, "STATE  ");
-            l0 = sp_str(r0, l0, (int)sizeof r0, sname);
-            l1 = sp_str(r1, 0, (int)sizeof r1, "DONE   ");
-            l1 = sp_pct(r1, l1, (int)sizeof r1, (uint32_t)prog);
-            l2 = sp_str(r2, 0, (int)sizeof r2, muted ? "MIC    MUTED" : "LINK   CODEX");
+        const int shown = (int)glass_count_up(prog, glass_ease_out_cubic_q16(ent, SP_ENTRY_RING_MS));
+        const uint16_t lilac = 0xC4FFu;
+        const int len = sp_len(task, sizeof s_desk_task - 1);
+        const glass_font_id_t font = glass_text_width(GLASS_FONT_VALUE, task, len, 1) <= 300
+                                   ? GLASS_FONT_VALUE : GLASS_FONT_TEXT;
+        char num[6];
+        const int n = sp_num(num, 0, sizeof num, (uint32_t)shown);
+        const int dw = glass_text_width(GLASS_FONT_HERO, num, n, 0);
+        const int uw = glass_text_width(GLASS_FONT_VALUE, "%", 1, 0);
+        sg_txt_t title, digits, unit, label, status, foot, items[3];
+        sg_txt_make(&title, GLASS_FONT_TEXT, "CODEX", 5, SP_CX + 19, 66 + oy, 4, lilac, st);
+        sg_txt_make(&digits, GLASS_FONT_HERO, num, n, SP_CX - (uw + 6) / 2, 106 + oy, 0, SP_C_INK, st);
+        sg_txt_make(&unit, GLASS_FONT_VALUE, "%", 1, SP_CX + (dw + 6) / 2, 141 + oy, 0, lilac, st);
+        sg_txt_make(&label, font, task, sp_fit_width(font, task, len, 1, 308), SP_CX,
+                    217 + oy, 1, SP_C_INK, st);
+        sg_txt_make(&status, GLASS_FONT_TEXT, sname, sp_len(sname, SP_COL_MAX - 1),
+                    SP_CX, 260 + oy, 2, state == JR_DISPLAY_AGENT_NONE ? SP_C_GREY :
+                    agent_native_color(state), st);
+        sg_txt_make(&foot, GLASS_FONT_LABEL, "MIC MUTED", muted ? 9 : 0,
+                    SP_CX, (steps.count ? 376 : 328) + oy, 2, SP_C_GOLD, st);
+        for (int i = 0; i < steps.count; i++) {
+            int l = sp_fit_width(GLASS_FONT_TEXT, steps.rows[i], sp_len(steps.rows[i], 19), 0, 218);
+            sg_txt_at(&items[i], GLASS_FONT_TEXT, steps.rows[i], l, 138, 291 + 27 * i + oy,
+                      desk_step_text_color(steps.leds[i]), sg_ent_alpha(st, ent, 90 + 40 * i));
         }
-
-        const int qa = (st * 215) / 255;
-        sg_txt_t t_hdr, t_r0, t_r1, t_r2;
-        sg_txt_t t_qmem, t_qcpu, t_qag, t_qpwr;
-        sg_txt_make(&t_hdr, GLASS_FONT_TEXT, task, tlen, SP_CX, 159 + oy, 1,
-                    muted ? SP_C_GOLD : 0xE3FFu, st);
-        sg_txt_at(&t_r0, GLASS_FONT_TEXT, r0, l0, JR_G3_CORTEX_TEXT_X0, 200 + oy, c0, st);
-        sg_txt_at(&t_r1, GLASS_FONT_TEXT, r1, l1, JR_G3_CORTEX_TEXT_X0, 234 + oy, c1, st);
-        sg_txt_at(&t_r2, GLASS_FONT_TEXT, r2, l2, JR_G3_CORTEX_TEXT_X0, 268 + oy, c2, st);
-        sg_txt_make(&t_qmem, GLASS_FONT_LABEL, "MEM", 3,
-                    JR_G3_CORTEX_LBL_MEM_X, JR_G3_CORTEX_LBL_MEM_Y + oy, 1, SP_C_MINT, qa);
-        sg_txt_make(&t_qcpu, GLASS_FONT_LABEL, "CPU", 3,
-                    JR_G3_CORTEX_LBL_CPU_X, JR_G3_CORTEX_LBL_CPU_Y + oy, 1, SP_C_CYAN, qa);
-        sg_txt_make(&t_qag, GLASS_FONT_LABEL, "AGENT", 5,
-                    JR_G3_CORTEX_LBL_AGENT_X, JR_G3_CORTEX_LBL_AGENT_Y + oy, 1, 0xC43Fu, qa);
-        sg_txt_make(&t_qpwr, GLASS_FONT_LABEL, "PWR", 3,
-                    JR_G3_CORTEX_LBL_PWR_X, JR_G3_CORTEX_LBL_PWR_Y + oy, 1, SP_C_AMBER, qa);
-
         for (int y = y1; y < y2; ++y) {
             int lo = 0, hi = HUD_W - 1;
             if (!sp_clip(y, &lo, &hi)) continue;
             uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
-            sg_txt_row(row, y, lo, hi, swap, &t_qmem);
-            sg_txt_row(row, y, lo, hi, swap, &t_qcpu);
-            sg_txt_row(row, y, lo, hi, swap, &t_qag);
-            sg_txt_row(row, y, lo, hi, swap, &t_qpwr);
-            sg_txt_row(row, y, lo, hi, swap, &t_hdr);
-            sg_txt_row(row, y, lo, hi, swap, &t_r0);
-            sg_txt_row(row, y, lo, hi, swap, &t_r1);
-            sg_txt_row(row, y, lo, hi, swap, &t_r2);
+            const int sy = y - oy;
+            if (sy >= 63 && sy <= 84) {
+                const int d = sy - 73;
+                glass_disc_row(row, y, lo, hi, (186 - (d < 0 ? -d : d)) * 16, y * 16,
+                               38, lilac, st, swap);
+                if (sy >= 80 && sy <= 83) {
+                    for (int x = 190; x <= 201; ++x) {
+                        if (x >= lo && x <= hi) row[x] = panel_order_color(ctx, sp_lerp565(0, lilac, st));
+                    }
+                }
+            }
+            if (sy >= 184 && sy < 197) {
+                for (int i = 0; i < 25; ++i) {
+                    const uint16_t ink = sp_lerp565(0x89BFu, 0x4FFFu, i * 256 / 24);
+                    const int cut = shown * 2 - i * 8;
+                    const int inset = (sy == 184 || sy == 196) ? 1 : 0;
+                    for (int k = inset; k < 8 - inset; ++k) {
+                        const int x = SP_CX - 148 + 12 * i + k;
+                        if (x < lo || x > hi) continue;
+                        const uint16_t col = k >= cut ? 0x2127u : k == cut - 1 ? SP_C_INK : ink;
+                        row[x] = panel_order_color(ctx, sp_lerp565(0, col, st));
+                    }
+                }
+            }
+            sg_txt_row(row, y, lo, hi, swap, &title);
+            sg_txt_row(row, y, lo, hi, swap, &digits);
+            sg_txt_row(row, y, lo, hi, swap, &unit);
+            sg_txt_row(row, y, lo, hi, swap, &label);
+            sg_txt_row(row, y, lo, hi, swap, &status);
+            sg_txt_row(row, y, lo, hi, swap, &foot);
+            for (int i = 0; i < steps.count; ++i) {
+                glass_disc_row(row, y, lo, hi, 118 * 16, (299 + 27 * i + oy) * 16, 4 * 16,
+                               desk_step_text_color(steps.leds[i]), items[i].alpha, swap);
+                sg_txt_row(row, y, lo, hi, swap, &items[i]);
+            }
         }
         return;
     }
@@ -8924,7 +8857,7 @@ static void sp_focal_status(const jr_display_ctx_t *ctx, int y1, int y2,
     const int label_len = quiet_head ? 7 : hlen;
 
     /* Glass 3.5 CORTEX COMMAND (Status mode): 4 chamfered LED telemetry
-     * quadrants (MEM, CPU, PWR, AGENT) + quadrant micro-labels + crosshair
+     * quadrants (MEM, FPS, PWR, AGENT) + quadrant micro-labels + crosshair
      * reticle + frosted cockpit card via shared evictable PSRAM static plate +
      * live bottom sparkline. */
     if (glass3_active()) {
@@ -8932,9 +8865,8 @@ static void sp_focal_status(const jr_display_ctx_t *ctx, int y1, int y2,
         uint8_t mem_p = (uint8_t)((fp * 100u) / (8u * 1024u * 1024u));
         if (mem_p > 100u) mem_p = 100u;
         const uint32_t fps = diag_load(&ctx->actual_fps);
-        uint8_t cpu_p = (uint8_t)((fps * 100u) / 24u);
-        if (cpu_p < 15u) cpu_p = 15u;
-        if (cpu_p > 100u) cpu_p = 100u;
+        const uint8_t fps_pct = fps >= JR_DISPLAY_RENDER_FPS ? 100u :
+            (uint8_t)(fps * 100u / JR_DISPLAY_RENDER_FPS);
         const bool desk_on = sp_desk_live();
         const uint8_t ag_p = desk_on
             ? (uint8_t)(__atomic_load_n(&s_desk_word, __ATOMIC_ACQUIRE) & 0xFFu)
@@ -8942,7 +8874,7 @@ static void sp_focal_status(const jr_display_ctx_t *ctx, int y1, int y2,
         const jr_power_info_snap_t pinfo = power_info_load();
         jr_g3_cortex_t cx = {
             .mem_pct = mem_p,
-            .cpu_pct = cpu_p,
+            .cpu_pct = fps_pct,
             .batt_pct = have_gauge ? (uint8_t)shown : 0u,
             .agent_pct = ag_p > 100u ? 100u : ag_p,
             .charging = charging || pinfo.care_holding,
@@ -9039,7 +8971,7 @@ static void sp_focal_status(const jr_display_ctx_t *ctx, int y1, int y2,
                   tools_on ? 0xD4FFu : SP_C_GREY, st);
         sg_txt_make(&t_qmem, GLASS_FONT_LABEL, "MEM", 3,
                     JR_G3_CORTEX_LBL_MEM_X, JR_G3_CORTEX_LBL_MEM_Y + oy, 1, SP_C_MINT, qa);
-        sg_txt_make(&t_qcpu, GLASS_FONT_LABEL, "CPU", 3,
+        sg_txt_make(&t_qcpu, GLASS_FONT_LABEL, "FPS", 3,
                     JR_G3_CORTEX_LBL_CPU_X, JR_G3_CORTEX_LBL_CPU_Y + oy, 1, SP_C_CYAN, qa);
         sg_txt_make(&t_qag, GLASS_FONT_LABEL, "AGENT", 5,
                     JR_G3_CORTEX_LBL_AGENT_X, JR_G3_CORTEX_LBL_AGENT_Y + oy, 1, 0xC43Fu, qa);
@@ -9322,74 +9254,152 @@ static void sp_focal_status(const jr_display_ctx_t *ctx, int y1, int y2,
     }
 }
 
-/* The update ring's colour IS its meaning, so the palette is the contract:
- * cyan is progress, emerald-mint is on-trial (N9.11: distinct from violet
- * companion rim), amber is "look at this", red is broken. Nothing here is
- * gold — gold is privacy's alone. */
-static uint16_t sp_ota_native(jr_display_ota_state_t state)
+/* Only the transfer has a measurable extent. Each other phase gets its
+ * own silhouette, readable even without colour or animation. */
+static void ota_mark_row(uint16_t *row, int y, int lo, int hi, bool swap,
+                         jr_display_ota_state_t state, uint16_t ink, uint8_t pulse)
 {
+    const int x = SP_CX, c = 192;
+    if (y < c - 69 || y > c + 69) return;
+    glass_disc_row(row, y, lo, hi, x * 16, c * 16, 53 * 16, ink, 32, swap);
+    glass_glow_row(row, y, lo, hi, x * 16, c * 16, 52 * 16, 54 * 16,
+                   0, GLASS_TURN_Q16, false, 14 * 16, pulse, ink, 255, swap);
+    glass_ring_row(row, y, lo, hi, x * 16, c * 16, 52 * 16, 54 * 16,
+                   0, GLASS_TURN_Q16, ink, 160, swap);
     switch (state) {
-    case JR_DISPLAY_OTA_PREFLIGHT:  return SP_C_CYAN_DIM;
-    case JR_DISPLAY_OTA_RECEIVING:  return SP_C_CYAN;
-    case JR_DISPLAY_OTA_PROBATION:  return SP_C_MINT;
-    case JR_DISPLAY_OTA_FAILED:     return 0xF800;   /* red */
+    case JR_DISPLAY_OTA_PREFLIGHT:
+        for (int i = -1; i <= 1; ++i) {
+            glass_disc_row(row, y, lo, hi, (x + 20 * i) * 16, c * 16,
+                           5 * 16, ink, (uint8_t)(185 + i * 70), swap);
+        }
+        break;
+    case JR_DISPLAY_OTA_VERIFYING: /* inspection lens */
+        glass_ring_row(row, y, lo, hi, (x - 6) * 16, (c - 6) * 16,
+                       16 * 16, 22 * 16, 0, GLASS_TURN_Q16, ink, 255, swap);
+        surface_stroke_row(row, y, lo, hi, swap, x + 8, c + 8, c + 26, 1, ink);
+        break;
+    case JR_DISPLAY_OTA_REBOOTING: /* power */
+        glass_arc_row(row, y, lo, hi, x * 16, (c + 3) * 16, 21 * 16, 27 * 16,
+                      9 * GLASS_TURN_Q16 / 11, 19 * GLASS_TURN_Q16 / 22, ink, 255, swap);
+        surface_rrect_row(row, y, lo, hi, x - 3, c - 29, x + 3, c + 1, 3,
+                          ink, 255, 0, 0, 0, 0, swap);
+        break;
+    case JR_DISPLAY_OTA_PROBATION: /* running the startup checks */
+        for (int i = -2; i <= 2; ++i) {
+            const int h = i == 0 ? 28 : (i == -1 || i == 1 ? 17 : 7);
+            const int bx = x + i * 12;
+            surface_rrect_row(row, y, lo, hi, bx - 3, c - h, bx + 3, c + h, 3,
+                              ink, 255, 0, 0, 0, 0, swap);
+        }
+        break;
     case JR_DISPLAY_OTA_BLOCKED:
-    case JR_DISPLAY_OTA_ROLLED_BACK:
-    default:                        return SP_C_AMBER;
+        sp_pill_row(row, y, lo, hi, x, c, 25, 4, ink, 255, ink, 255, swap);
+        break;
+    case JR_DISPLAY_OTA_FAILED:
+        surface_stroke_row(row, y, lo, hi, swap, x - 18, c - 18, c + 18, 1, ink);
+        surface_stroke_row(row, y, lo, hi, swap, x + 18, c - 18, c + 18, -1, ink);
+        break;
+    case JR_DISPLAY_OTA_ROLLED_BACK: /* return arrow */
+        glass_arc_row(row, y, lo, hi, (x + 6) * 16, (c + 4) * 16, 15 * 16, 21 * 16,
+                      GLASS_Q16_12_OCLOCK, GLASS_TURN_Q16 / 2, ink, 255, swap);
+        sp_pill_row(row, y, lo, hi, x - 8, c - 14, 17, 3, ink, 255, 0, 0, swap);
+        surface_stroke_row(row, y, lo, hi, swap, x - 10, c - 27, c - 14, -1, ink);
+        surface_stroke_row(row, y, lo, hi, swap, x - 23, c - 14, c - 1, 1, ink);
+        break;
+    default: break;
     }
 }
 
-/* THE FIRMWARE UPDATE RING, SHELL-WIDE. Concentric with every focal object
- * at r140-154: outside the focal band (r<=104) and the headline's worst-case
- * glyph corner (r131.5), well inside JR_DISPLAY_SAFE_R.
- *
- * Anti-aliased via glass_ring_row/glass_arc_row with half-pixel inset radii
- * (SP_OTA_IN + 0.5 .. SP_OTA_OUT - 0.5) so AA edge ramps stay strictly inside
- * [SP_OTA_IN - 1, SP_OTA_OUT + 1] while keeping crisp round caps. */
-static void apply_ota_ring(const jr_display_ctx_t *ctx, int y1, int y2,
-                           uint16_t *pixels)
+/* Exclusive OTA screen. Start from black even in the corners so the source
+ * face can never leak through. Both the packed word and clock are held for
+ * one frame, including the last short strip. */
+static void apply_ota_overlay(const jr_display_ctx_t *ctx, int y1, int y2,
+                              uint16_t *pixels, uint32_t ota)
 {
-    const uint32_t ota = __atomic_load_n(&s_ota_word, __ATOMIC_ACQUIRE);
     const jr_display_ota_state_t state = (jr_display_ota_state_t)(ota & 0xFu);
-    if (!sp_ota_ringing(state)) {
-        return;
+    /* Art is written in place, with neither firmware slot selected. */
+    const bool art = ((ota >> 16) & 0xFFu) == 0xFFu;
+    const char *label = art ? "ART UPDATE" : "FIRMWARE UPDATE";
+    const char *title;
+    const char *hint = "KEEP POWER ON";
+    uint16_t accent;
+    switch (state) {
+    case JR_DISPLAY_OTA_PREFLIGHT: title = "PREPARING"; accent = 0x6E7Fu; break;
+    case JR_DISPLAY_OTA_RECEIVING: title = "UPLOADING"; accent = SP_C_CYAN; break;
+    case JR_DISPLAY_OTA_VERIFYING: title = "VERIFYING"; accent = 0xB4FFu; break;
+    case JR_DISPLAY_OTA_REBOOTING: title = "RESTARTING"; accent = 0x55FFu; break;
+    case JR_DISPLAY_OTA_PROBATION: title = "STARTUP CHECK"; accent = SP_C_MINT; break;
+    case JR_DISPLAY_OTA_BLOCKED:
+        title = "BLOCKED"; hint = "UPDATE NOT STARTED"; accent = SP_C_AMBER; break;
+    case JR_DISPLAY_OTA_FAILED:
+        title = "FAILED"; hint = art ? "RETRY ART UPDATE" : "VERSION UNCHANGED";
+        accent = 0xFAAAu; break;
+    case JR_DISPLAY_OTA_ROLLED_BACK:
+        title = "ROLLED BACK"; hint = "VERSION RESTORED"; accent = SP_C_AMBER; break;
+    default: return;
     }
-    if (y1 > SP_CY + SP_OTA_OUT + 2 || y2 <= SP_CY - SP_OTA_OUT - 2) {
-        return;
-    }
-    const int under = 255 - (s_shade_ease * 255) / 256;
-    const int st = (under * (256 - s_detail_ease)) / 256;
-    if (st <= 0) {
-        return;
-    }
+    if (y2 <= y1) return;
+    memset(pixels, 0, (size_t)(y2 - y1) * HUD_W * sizeof *pixels);
     const bool swap = ctx->board.swap_color_bytes;
-    const uint16_t ink = sp_ota_native(state);
-    const int fill = sp_ota_fill(state, (int)((ota >> 8) & 0xFFu));
-    const int32_t cx16 = SP_CX * 16;
-    const int32_t cy16 = SP_CY * 16;
-    const int32_t r_in16 = SP_OTA_IN * 16 + 8;
-    const int32_t r_out16 = SP_OTA_OUT * 16 - 8;
-    const int32_t sweep = (int32_t)(((int64_t)fill * GLASS_TURN_Q16) / 100);
-
+    const bool transfer = state == JR_DISPLAY_OTA_RECEIVING;
+    const bool stopped = state == JR_DISPLAY_OTA_BLOCKED || state == JR_DISPLAY_OTA_FAILED ||
+                         state == JR_DISPLAY_OTA_ROLLED_BACK;
+    const uint8_t pulse = stopped ? 40u :
+        (uint8_t)(32 + ((32768 - glass_cos_q15(s_fade_prev_ms * 28u)) >> 10));
+    const int cx = SP_CX * 16, cy = SP_CY * 16;
+    const int start = 3 * GLASS_TURN_Q16 / 8, span = 3 * GLASS_TURN_Q16 / 4;
+    int sweep = 0, tip_x = 0, tip_y = 0;
+    sg_txt_t header, stage, footer, digits = {0}, unit = {0};
+    sg_txt_make(&header, GLASS_FONT_TEXT, label, (int)strlen(label), SP_CX, 92, 2, accent, 255);
+    sg_txt_make(&stage, GLASS_FONT_VALUE, title, (int)strlen(title), SP_CX, 276, 1, SP_C_INK, 255);
+    sg_txt_make(&footer, GLASS_FONT_TEXT, hint, (int)strlen(hint), SP_CX, 358, 0, 0xC658u, 255);
+    char num[4];
+    if (transfer) {
+        unsigned pct = (ota >> 8) & 0xFFu;
+        if (pct > 100u) pct = 100u;
+        sweep = span * (int)pct / 100;
+        tip_x = cx + ((glass_cos_q15(start + sweep) * (189 * 16)) >> 15);
+        tip_y = cy + ((glass_sin_q15(start + sweep) * (189 * 16)) >> 15);
+        const int n = sp_num(num, 0, sizeof num, pct);
+        const int dw = glass_text_width(GLASS_FONT_HERO, num, n, 0);
+        const int uw = glass_text_width(GLASS_FONT_VALUE, "%", 1, 0);
+        sg_txt_make(&digits, GLASS_FONT_HERO, num, n, SP_CX - (uw + 6) / 2, 182, 0, 0xFFFFu, 255);
+        sg_txt_make(&unit, GLASS_FONT_VALUE, "%", 1, SP_CX + (dw + 6) / 2, 217, 0, accent, 255);
+    }
     for (int y = y1; y < y2; ++y) {
         int lo = 0, hi = HUD_W - 1;
-        if (!sp_clip(y, &lo, &hi)) {
-            continue;
-        }
+        if (!sp_clip(y, &lo, &hi)) continue;
         uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
-        if (fill <= 0) {
-            glass_ring_row(row, y, lo, hi, cx16, cy16, r_in16, r_out16,
-                           0, GLASS_TURN_Q16, SP_C_TRACK, (uint8_t)st, swap);
-        } else if (fill >= 100) {
-            glass_ring_row(row, y, lo, hi, cx16, cy16, r_in16, r_out16,
-                           0, GLASS_TURN_Q16, ink, (uint8_t)st, swap);
+        if (transfer) {
+            /* 270 degrees, leaving a window below for the power instruction. */
+            glass_arc_row(row, y, lo, hi, cx, cy, 183 * 16, 195 * 16,
+                          start, span, 0x1967u, 255, swap);
+            if (sweep > 0) {
+                const uint16_t ink = sp_lerp565(accent, 0x249Fu, (y - 40) * 256 / 330);
+                glass_glow_row(row, y, lo, hi, cx, cy, 183 * 16, 195 * 16,
+                               start, sweep, true, 13 * 16, 50, ink, 255, swap);
+                glass_arc_row(row, y, lo, hi, cx, cy, 183 * 16, 195 * 16,
+                              start, sweep, ink, 255, swap);
+                sp_orb_row(row, y, lo, hi, tip_x, tip_y, 6 * 16, 15 * 16,
+                           ink, 0xFFFFu, 255, swap);
+            }
+            for (int i = 0; i < 2; ++i) {
+                const int top = 127 + 13 * i;
+                const uint16_t ink = i ? accent : sp_lerp565(0, accent, pulse + 52);
+                surface_stroke_row(row, y, lo, hi, swap, SP_CX - 11, top, top + 11, 1, ink);
+                surface_stroke_row(row, y, lo, hi, swap, SP_CX + 11, top, top + 11, -1, ink);
+            }
+            sg_txt_row(row, y, lo, hi, swap, &digits);
+            sg_txt_row(row, y, lo, hi, swap, &unit);
         } else {
-            glass_ring_row(row, y, lo, hi, cx16, cy16, r_in16, r_out16,
-                           (GLASS_Q16_12_OCLOCK + sweep) & 0xFFFF,
-                           GLASS_TURN_Q16 - sweep, SP_C_TRACK, (uint8_t)st, swap);
-            glass_arc_row(row, y, lo, hi, cx16, cy16, r_in16, r_out16,
-                          GLASS_Q16_12_OCLOCK, sweep, ink, (uint8_t)st, swap);
+            glass_arc_row(row, y, lo, hi, cx, cy, 188 * 16, 190 * 16,
+                          start, span, accent, 100, swap);
+            ota_mark_row(row, y, lo, hi, swap, state, accent, pulse);
         }
+        sg_txt_row(row, y, lo, hi, swap, &header);
+        sg_txt_row(row, y, lo, hi, swap, &stage);
+        sp_pill_row(row, y, lo, hi, SP_CX, 330, 17, 2, accent, 220, accent, 220, swap);
+        sg_txt_row(row, y, lo, hi, swap, &footer);
     }
 }
 
@@ -9419,8 +9429,8 @@ static int sp_timer_fmt(char *dst, int cap, uint32_t rem_s)
 
 /* N16.4 Timer Overlay: sits at r202-206 (inside JR_DISPLAY_SHELL_R_MAX=214,
  * clear of battery/privacy rims r215-222 and watch hands r<=190) with a sleek
- * haloed bottom MM:SS readout inside JR_DISPLAY_SAFE_R. Drawn right after
- * apply_ota_ring() so WATCH disc-clear never wipes it. Pure function of
+ * haloed bottom MM:SS readout inside JR_DISPLAY_SAFE_R. Drawn after the
+ * clock so WATCH disc-clear never wipes it. Pure function of
  * (s_timer_word, s_timer_label, now_ms, y) -> 12-row strip invariant. */
 #define SP_TIMER_R_IN16   (202 * 16)
 #define SP_TIMER_R_OUT16  (206 * 16)
@@ -9707,19 +9717,33 @@ static void apply_stopwatch_overlay(const jr_display_ctx_t *ctx, int y1, int y2,
 #define RIM_LEVEL_R_OUT16  (230 * 16 - 8)
 #define RIM_LEVEL_Y_HALF   160
 
-static void apply_rim_level_overlay(const jr_display_ctx_t *ctx, int y1, int y2,
-                                    uint16_t *pixels, uint32_t now_ms)
+/* A finger may move between DMA strips. Sample the value, fade and pulse once
+ * so the jewel, number and decision to hide the home bezel agree throughout. */
+typedef struct {
+    uint32_t now_ms, word, age;
+} rim_level_frame_t;
+
+static rim_level_frame_t rim_level_frame(uint32_t now_ms)
 {
-    if (s_choice_n > 0 || s_ask_ease > 0 ||
-        __atomic_load_n(&s_commit_pct, __ATOMIC_ACQUIRE) > 0U ||
-        s_shade_ease > 0) {
+    rim_level_frame_t level = { .now_ms = now_ms };
+    if (s_choice_n == 0 && s_ask_ease == 0 && s_shade_ease == 0 &&
+        __atomic_load_n(&s_commit_pct, __ATOMIC_ACQUIRE) == 0U) {
+        rim_level_sample(now_ms, &level.word, &level.age);
+    }
+    return level;
+}
+
+static void apply_rim_level_overlay(const jr_display_ctx_t *ctx, int y1, int y2,
+                                    uint16_t *pixels, rim_level_frame_t level)
+{
+    const uint32_t w = level.word, age = level.age;
+    if (w == 0u) {
         return;
     }
-    uint32_t w = 0u, age = 0u;
-    if (!rim_level_sample(now_ms, &w, &age)) {
-        return;
-    }
-    if (y1 > SP_CY + RIM_LEVEL_Y_HALF || y2 <= SP_CY - RIM_LEVEL_Y_HALF) {
+    /* Only the Classic side arcs stay near the equator. Glass 3 runs over
+     * twelve o'clock, with its 50% jewel in the very first strips. */
+    const bool g3 = glass3_active();
+    if (!g3 && (y1 > SP_CY + RIM_LEVEL_Y_HALF || y2 <= SP_CY - RIM_LEVEL_Y_HALF)) {
         return;
     }
     int alpha = 255;
@@ -9739,14 +9763,15 @@ static void apply_rim_level_overlay(const jr_display_ctx_t *ctx, int y1, int y2,
     /* Glass 3.0 Rotary Bezel Scrub Overlay: luminous 270-deg precision dial
      * arc + 41-tick inner scale + faceted jewel indicator (r=204..231) plus
      * a crisp upper readout pill strictly inside r < 180. */
-    if (glass3_active()) {
-        jr_g3_bezel_scrub_rows(pixels, y1, y2 - y1, swap, now_ms, (uint8_t)pct,
+    if (g3) {
+        jr_g3_bezel_scrub_rows(pixels, y1, y2 - y1, swap, level.now_ms, (uint8_t)pct,
                                is_brt ? JR_G3_SCRUB_BRIGHTNESS : JR_G3_SCRUB_VOLUME,
                                alpha);
+        const int pill_cy = 102;
+        if (y1 > pill_cy + 13 || y2 <= pill_cy - 13) return;
         char lbl[12];
         int l = sp_str(lbl, 0, (int)sizeof lbl, is_brt ? "BRT " : "VOL ");
         l = sp_pct(lbl, l, (int)sizeof lbl, (uint32_t)pct);
-        const int pill_cy = 102;
         const int tw = glass_text_width(GLASS_FONT_LABEL, lbl, (size_t)l, 2);
         const int hw = tw / 2 + 12;
         const uint16_t col = is_brt ? SP_C_CYAN : SP_C_AMBER;
@@ -9754,17 +9779,15 @@ static void apply_rim_level_overlay(const jr_display_ctx_t *ctx, int y1, int y2,
         sg_txt_t t_sc;
         sg_txt_make(&t_sc, GLASS_FONT_LABEL, lbl, l, SP_CX,
                     pill_cy - ml.cap_h / 2, 2, SP_C_INK, alpha);
-        if (y1 <= pill_cy + 14 && y2 > pill_cy - 14) {
-            for (int y = y1; y < y2; ++y) {
-                if (y < pill_cy - 13 || y > pill_cy + 13) continue;
-                int lo = 0, hi = HUD_W - 1;
-                if (!sp_clip(y, &lo, &hi)) continue;
-                uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
-                sp_pill_row(row, y, lo, hi, SP_CX, pill_cy, hw, 12,
-                            0x0862u, (uint8_t)((215 * alpha) / 255),
-                            col, (uint8_t)((220 * alpha) / 255), swap);
-                sg_txt_row(row, y, lo, hi, swap, &t_sc);
-            }
+        for (int y = y1; y < y2; ++y) {
+            if (y < pill_cy - 13 || y > pill_cy + 13) continue;
+            int lo = 0, hi = HUD_W - 1;
+            if (!sp_clip(y, &lo, &hi)) continue;
+            uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
+            sp_pill_row(row, y, lo, hi, SP_CX, pill_cy, hw, 12,
+                        0x0862u, (uint8_t)((215 * alpha) / 255),
+                        col, (uint8_t)((220 * alpha) / 255), swap);
+            sg_txt_row(row, y, lo, hi, swap, &t_sc);
         }
         return;
     }
@@ -10008,6 +10031,51 @@ static void sp_draw_detail(const jr_display_ctx_t *ctx, int y1, int y2,
 #define SG_SH_REEF_CY  88
 #define SG_SH_REEF_HW  74
 #define SG_SH_REEF_HH  17
+#define SG_SH_PRESET_CY 365
+#define SG_SH_PRESET_DX 67
+#define SG_SH_PRESET_HW 61
+#define SG_SH_PRESET_HH 20
+#define SG_SH_MARK_DX   145
+#define SG_SH_MARK_DY   87
+
+/* At r=169, just inside the tracks. Draw one 13x3 bar for minus, add a
+ * vertical stem for plus. The same two short spans serve both controls. */
+static void shade_level_marks_row(uint16_t *row, int y, int lo, int hi,
+                                  uint8_t alpha, bool swap)
+{
+    const int d = abs(abs(y - SP_CY) - SG_SH_MARK_DY);
+    if (d > 6 || (y >= SP_CY && d > 1)) return;
+    const int half = d <= 1 ? 6 : 1;
+    for (int side = -1; side <= 1; side += 2) {
+        const int cx = SP_CX + side * SG_SH_MARK_DX;
+        const uint16_t color = side < 0 ? SP_C_CYAN : SP_C_AMBER;
+        for (int x = cx - half; x <= cx + half; ++x) {
+            if (x >= lo && x <= hi) row[x] = glass_blend565(row[x], color, alpha, swap);
+        }
+    }
+}
+
+static _Atomic uint32_t s_pairing_code;
+
+void jr_display_pairing_code_set(uint32_t code)
+{
+    if (code < 100000U || code > 999999U) code = 0;
+    if (atomic_load(&s_pairing_code) != code) {
+        atomic_store(&s_pairing_code, code);
+        data_rev_bump();
+        nav_wake();
+    }
+}
+
+/* Paint and hit-test the same shortcuts. Never replace an active desk session
+ * or put a shortcut behind an application-owned message. */
+static bool shade_shortcuts(void)
+{
+    return glass3_active() && atomic_load(&s_pairing_code) == 0 &&
+           !jr_display_desk_mode_active() && !jr_display_canvas_active() &&
+           !jr_display_gist_active() &&
+           !atomic_load_explicit(&s_caption_pinned, memory_order_relaxed);
+}
 
 /* The breathing ring's two numbers at phase `ms`: how far out it has grown
  * (0..4 px, in 1/16 px) and its alpha. A raised cosine, so it rests at the
@@ -10112,6 +10180,30 @@ static void sp_draw_shade(const jr_display_ctx_t *ctx, int y1, int y2,
     const int32_t r_start = (SG_SH_HALF_Q16 - lsweep) & 0xFFFF;                  /* lower right, up */
     const uint8_t a_track = (uint8_t)((st * 44) / 255);
 
+    /* Only Glass 3 has interactive level controls. Its illuminated thumbs
+     * ride the opening sweep, then return on the adjusted side only. Borrow
+     * the rim feedback clock and follow the actual displayed reading. */
+    const bool show_marks = glass3_active();
+    uint32_t level = 0, age = 0;
+    const bool adjusting = show_marks && rim_level_sample(s_fade_prev_ms, &level, &age) && age < 450u;
+    const bool show_thumbs = show_marks && (ent < SP_SHADE_ENTRY_MS || adjusting);
+    struct { int x16, y16, alpha; } thumb[2] = {0};
+    for (int i = 0; show_thumbs && i < 2; ++i) {
+        const int32_t fill = i ? lsweep : vsweep;
+        const uint32_t delay = i ? 90u : 0u;
+        int alpha = fill > 0 ? st - sg_ent_alpha(st, ent, 300u + delay) : 0;
+        if (adjusting && ((level & RIM_LEVEL_BRT_BIT) != 0) == (i == 1)) {
+            const int flash = st * (450 - (int)age) / 450;
+            if (flash > alpha) alpha = flash;
+        }
+        if (!alpha) continue;
+        const int angle = i ? r_start : l_start + fill;
+        const int radius = (SG_SH_R_IN16 + SG_SH_R_OUT16) / 2;
+        thumb[i].x16 = cx16 + (glass_cos_q15(angle) * radius >> 15);
+        thumb[i].y16 = SP_CY * 16 + (glass_sin_q15(angle) * radius >> 15);
+        thumb[i].alpha = alpha;
+    }
+
     /* the numbers count up with their arcs */
     char vbuf[SP_COL_MAX], lbuf[SP_COL_MAX];
     const int vlen = sp_pct(vbuf, 0, (int)sizeof vbuf, (uint32_t)glass_count_up(vol, f_vol));
@@ -10125,9 +10217,16 @@ static void sp_draw_shade(const jr_display_ctx_t *ctx, int y1, int y2,
     sg_ico_make(&i_sun, GLASS_ICON_SUN, GLASS_ICON_SM, SP_CX + SG_SH_CLUSTER_DX,
                 SG_SH_ICON_Y + sg_ent_rise(ent, t_ic), SP_C_AMBER, a_ic);
     sg_txt_t t_vol, t_lgt, t_state_t, t_hint_t, t_keys_t, t_reef_t = {0};
-    const bool show_reef = glass3_active();
+    const bool shortcuts = shade_shortcuts();
+    const int preset_cy = SG_SH_PRESET_CY + sg_ent_rise(ent, t_keys);
+    const int a_preset = sg_ent_alpha(st, ent, t_keys);
+    sg_txt_t focus, breathe;
     const int reef_cy = SG_SH_REEF_CY + sg_ent_rise(ent, t_ic);
-    if (show_reef) {
+    if (shortcuts) {
+        sg_txt_make(&focus, GLASS_FONT_LABEL, "FOCUS 25M", 9, SP_CX - SG_SH_PRESET_DX,
+                    preset_cy - 5, 1, 0xE5FFu, a_preset);
+        sg_txt_make(&breathe, GLASS_FONT_LABEL, "BREATHE", 7, SP_CX + SG_SH_PRESET_DX,
+                    preset_cy - 5, 2, 0xBFF7u, a_preset);
         sg_txt_make(&t_reef_t, GLASS_FONT_LABEL, "NANO REEF", 9, SP_CX,
                     reef_cy - 5, 3, 0xDFFFu, a_ic);
     }
@@ -10140,9 +10239,11 @@ static void sp_draw_shade(const jr_display_ctx_t *ctx, int y1, int y2,
     sg_txt_make(&t_hint_t, GLASS_FONT_LABEL, muted ? "TAP TO LISTEN" : "TAP TO MUTE",
                 muted ? 13 : 11, SP_CX, SG_SH_HINT_Y + sg_ent_rise(ent, t_hint), 3, SP_C_GREY,
                 sg_ent_alpha(st, ent, t_hint));
-    sg_txt_make(&t_keys_t, GLASS_FONT_LABEL, "PWR LISTEN   BOOT CLOSE", 23, SP_CX,
-                SG_SH_KEYS_Y + sg_ent_rise(ent, t_keys), 2, SP_C_GREY,
-                (sg_ent_alpha(st, ent, t_keys) * 150) / 255);
+    if (!shortcuts) {
+        sg_txt_make(&t_keys_t, GLASS_FONT_LABEL, "PWR LISTEN   BOOT CLOSE", 23, SP_CX,
+                    SG_SH_KEYS_Y + sg_ent_rise(ent, t_keys), 2, SP_C_GREY,
+                    (a_preset * 150) / 255);
+    }
 
     /* the button: grows from 71% as it fades in */
     const uint32_t f_btn = glass_stagger_q16(ent, 0, 420);
@@ -10181,6 +10282,16 @@ static void sp_draw_shade(const jr_display_ctx_t *ctx, int y1, int y2,
             if (lsweep > 0) {
                 shade_arc_row(row, y, lo, hi, swap, rec_lf, r_start, lsweep, SP_C_AMBER, (uint8_t)st);
             }
+            for (int i = 0; show_thumbs && i < 2; ++i) {
+                if (!thumb[i].alpha || abs(thumb[i].y16 - (y * 16 + 8)) > 9 * 16) continue;
+                glass_disc_row(row, y, lo, hi, thumb[i].x16, thumb[i].y16, 8 * 16,
+                               i ? SP_C_AMBER : SP_C_CYAN, (uint8_t)(thumb[i].alpha / 2), swap);
+                glass_disc_row(row, y, lo, hi, thumb[i].x16, thumb[i].y16, 4 * 16,
+                               0xFFFFu, (uint8_t)thumb[i].alpha, swap);
+            }
+        }
+        if (show_marks && a_ic > 0) {
+            shade_level_marks_row(row, y, lo, hi, (uint8_t)a_ic, swap);
         }
         if (y >= btn_y0 && y <= btn_y1) {
             if (breath_a > 0) {
@@ -10196,7 +10307,7 @@ static void sp_draw_shade(const jr_display_ctx_t *ctx, int y1, int y2,
             glass_ring_row(row, y, lo, hi, cx16, bcy16, br16 - 48, br16, 0, GLASS_TURN_Q16, priv,
                            (uint8_t)a_btn, swap);
         }
-        if (show_reef && a_ic > 0 &&
+        if (shortcuts && a_ic > 0 &&
             y >= reef_cy - SG_SH_REEF_HH && y <= reef_cy + SG_SH_REEF_HH) {
             sp_pill_row(row, y, lo, hi, SP_CX, reef_cy, SG_SH_REEF_HW, SG_SH_REEF_HH,
                         0x0229u, (uint8_t)((a_ic * 205) / 255),
@@ -10210,7 +10321,20 @@ static void sp_draw_shade(const jr_display_ctx_t *ctx, int y1, int y2,
         sg_txt_row(row, y, lo, hi, swap, &t_lgt);
         sg_txt_row(row, y, lo, hi, swap, &t_state_t);
         sg_txt_row(row, y, lo, hi, swap, &t_hint_t);
-        sg_txt_row(row, y, lo, hi, swap, &t_keys_t);
+        if (!shortcuts) {
+            sg_txt_row(row, y, lo, hi, swap, &t_keys_t);
+        } else if (a_preset > 0 && y >= preset_cy - SG_SH_PRESET_HH &&
+                   y <= preset_cy + SG_SH_PRESET_HH) {
+            const uint8_t outline = (uint8_t)(a_preset * 200 / 255);
+            sp_pill_row(row, y, lo, hi, SP_CX - SG_SH_PRESET_DX, preset_cy,
+                        SG_SH_PRESET_HW, SG_SH_PRESET_HH, 0x18CAu, (uint8_t)a_preset,
+                        0xA4FFu, outline, swap);
+            sp_pill_row(row, y, lo, hi, SP_CX + SG_SH_PRESET_DX, preset_cy,
+                        SG_SH_PRESET_HW, SG_SH_PRESET_HH, 0x0186u, (uint8_t)a_preset,
+                        0x56F5u, outline, swap);
+            sg_txt_row(row, y, lo, hi, swap, &focus);
+            sg_txt_row(row, y, lo, hi, swap, &breathe);
+        }
     }
 }
 
@@ -10893,6 +11017,19 @@ static void apply_dream_overlay(jr_display_ctx_t *ctx, int y1, int y2,
     (void)rest_face_rows(ctx, y1, y2, pixels, text, "", REST_ALPHA_NIGHT);
 }
 
+/* Share the charger line's decision with the presenter. Only a visible ETA
+ * (>0) or CARE HOLD (-1) can change the text beyond the companion view. */
+static int32_t rest_charger_key(const jr_companion_view_t *view)
+{
+    if (view->mode != JR_COMPANION_NIGHTSTAND || view->battery_percent > 100U ||
+        view->lines[1].text[0] != '\0') {
+        return 0;
+    }
+    const jr_power_info_snap_t info = power_info_load();
+    if (info.care_holding) { return -1; }
+    return view->charging && info.eta_min > 0 ? info.eta_min : 0;
+}
+
 static bool apply_companion_overlay(jr_display_ctx_t *ctx, int y1, int y2,
                                     uint16_t *pixels, jr_display_rest_mode_t mode)
 {
@@ -10907,12 +11044,12 @@ static bool apply_companion_overlay(jr_display_ctx_t *ctx, int y1, int y2,
     if (view.lines[1].text[0] != '\0') {
         snprintf(line, sizeof line, "%s", view.lines[1].text);
     } else if (view.battery_percent <= 100U) {
-        const jr_power_info_snap_t pinfo = power_info_load();
-        if (mode == JR_DISPLAY_REST_NIGHTSTAND && pinfo.care_holding) {
+        const int32_t charger = rest_charger_key(&view);
+        if (charger < 0) {
             snprintf(line, sizeof line, "%u%%  CARE HOLD", (unsigned)view.battery_percent);
-        } else if (mode == JR_DISPLAY_REST_NIGHTSTAND && view.charging && pinfo.eta_min > 0) {
+        } else if (charger > 0) {
             char etabuf[12];
-            const int el = sp_eta_fmt(etabuf, 0, (int)sizeof etabuf, pinfo.eta_min);
+            const int el = sp_eta_fmt(etabuf, 0, (int)sizeof etabuf, charger);
             etabuf[el] = '\0';
             snprintf(line, sizeof line, "%u%%  %s", (unsigned)view.battery_percent, etabuf);
         } else {
@@ -10958,7 +11095,7 @@ static bool watch_clear_follows(const jr_display_ctx_t *ctx)
  * cleanly above Holo and below bezel + subtle bottom status label at y=340 that
  * strictly auto-yields whenever captions, timer, or stopwatch are visible). */
 static void apply_g3_home_typography(const jr_display_ctx_t *ctx, int y1, int y2,
-                                     uint16_t *pixels, uint32_t now_ms,
+                                     uint16_t *pixels, bool scrubbing,
                                      bool muted, int ring_s)
 {
     if (ring_s <= 0) {
@@ -10973,7 +11110,7 @@ static void apply_g3_home_typography(const jr_display_ctx_t *ctx, int y1, int y2
         cw = s_home_wall_hhmm;
     }
 #endif
-    const bool show_time = (cw & (1u << 16)) != 0u && !rim_level_active(now_ms) &&
+    const bool show_time = (cw & (1u << 16)) != 0u && !scrubbing &&
                            y1 <= 133 && y2 > 103;
     char tbuf[6];
     int hw = 0;
@@ -10989,7 +11126,7 @@ static void apply_g3_home_typography(const jr_display_ctx_t *ctx, int y1, int y2
     }
 
     /* Subtle bottom status label at y=340 (strictly yields to captions/timer/sw). */
-    const bool show_status = s_cap_alpha == 0 && !jr_display_timer_active() &&
+    const bool show_status = !atomic_load(&s_apps_button) && s_cap_alpha == 0 && !jr_display_timer_active() &&
                              !sp_stopwatch_active() && y1 <= 356 && y2 > 336;
     char sbuf[20];
     sg_txt_t t_stat = {0};
@@ -11298,6 +11435,20 @@ static void apply_g3_boot_ignition_overlay(const jr_display_ctx_t *ctx, int y1, 
     }
 }
 
+/* Share the tap's 400 ms lifetime. A short turn towards the contact,
+ * then a longer return to the measured tilt. No animation timer or wake. */
+static int holo_look(int tilt, int offset, uint32_t age_ms)
+{
+    if (age_ms >= HUD_RIPPLE_MS) return tilt;
+    const int phase = age_ms < 90u ? (int)age_ms * 256 / 90
+        : (int)(HUD_RIPPLE_MS - age_ms) * 256 / ((int)HUD_RIPPLE_MS - 90);
+    const int combined = tilt + (offset * fade_smoothstep(phase)) / 320;
+    return combined > JR_TILT_FULL ? JR_TILT_FULL :
+           combined < -JR_TILT_FULL ? -JR_TILT_FULL : combined;
+}
+
+#include "home_gfx.inc"
+
 static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                               int x2, int y2, uint16_t *pixels)
 {
@@ -11323,9 +11474,48 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         return;
     }
     const uint32_t w = __atomic_load_n(&s_hud_env_word, __ATOMIC_RELAXED);
+    /* One voice sample and one contact for the entire top-to-bottom scan.
+     * A privacy transition can still silence the very next strip. */
+    static jr_face_t af;
+    static uint8_t frame_amp, frame_spec[16];
+    static const uint8_t quiet[16] = {0};
+    static int rx, ry;
+    static hud_ripple_kind_t rk;
+    static uint32_t rip_age = HUD_RIPPLE_MS;
+    /* Once playback starts, keep the label steady through syllable gaps. */
+    static bool playback_started;
+    static uint32_t last_audio_ms;
+    static bool audible;
+    if (y1 == 0) {
+        const uint32_t sample_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        af = (jr_face_t)diag_load(&ctx->applied_face);
+        frame_amp = (uint8_t)diag_load(&ctx->requested_amplitude);
+        spectrum_load(frame_spec);
+        if ((jr_face_t)diag_load(&ctx->requested_face) != af) {
+            frame_amp = 0;
+            memset(frame_spec, 0, sizeof frame_spec);
+        }
+        if (af != JR_FACE_SPEAKING || (w & (1u << 9))) {
+            audible = playback_started = false;
+        } else if (frame_amp) {
+            last_audio_ms = sample_ms;
+            audible = playback_started = true;
+        } else if (sample_ms - last_audio_ms >= 160u) {
+            audible = false;
+        }
+        const uint32_t start = __atomic_load_n(&s_ripple_start_ms, __ATOMIC_ACQUIRE);
+        rip_age = start ? sample_ms - start : HUD_RIPPLE_MS;
+        if (rip_age < HUD_RIPPLE_MS) {
+            rx = s_ripple_x;
+            ry = s_ripple_y;
+            rk = (hud_ripple_kind_t)s_ripple_kind;
+        }
+    }
+    const bool silent = (w & (1u << 9)) != 0u || af == JR_FACE_MUTED;
+    const uint8_t *spec = silent ? quiet : frame_spec;
     hud_env_t env = {
-        .face     = hud_face_of((jr_face_t)diag_load(&ctx->applied_face)),
-        .amp      = (uint8_t)diag_load(&ctx->requested_amplitude),
+        .face     = hud_face_of(af),
+        .amp      = silent ? 0 : frame_amp,
         .batt_pct = (uint8_t)(w & 0xFFu),
         .charging = (w & (1u << 8)) != 0u,
         .privacy_muted = (w & (1u << 9)) != 0u,
@@ -11342,6 +11532,8 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     }
     int64_t sm = esp_timer_get_time();
     const uint32_t now_ms = (uint32_t)(sm / 1000);
+    static rim_level_frame_t level;
+    if (y1 == 0) level = rim_level_frame(now_ms);
     const bool g3 = glass3_active();
     const jr_glass3_mode_t g3_mode =
         (jr_glass3_mode_t)__atomic_load_n(&s_glass3_mode, __ATOMIC_ACQUIRE);
@@ -11355,7 +11547,8 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                          !dmode_show && !canvas_on && !under_sheet_now &&
                          cn_now == 0 && s_ask_ease == 0 &&
                          !jr_display_surface_is_active() &&
-                         !jr_display_gist_active();
+                         !jr_display_gist_active() &&
+                         jr_aquarium_ready(y1 == 0, now_ms);
     const jr_display_space_t nav_space =
         (jr_display_space_t)(__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) & NAV_SPACE_MASK);
     const bool cut_hold_old = tr_is_cut_swap() && !tr_cut_swapped();
@@ -11368,6 +11561,21 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     const bool voice_live =
         env.face == HUD_FACE_LISTEN || env.face == HUD_FACE_THINK ||
         env.face == HUD_FACE_SPEAK;
+    const bool home = !dmode_show && !aq_show && !canvas_on && !under_sheet_now &&
+        cn_now == 0 && s_ask_ease == 0 && active_sp == JR_DISPLAY_SPACE_JARVIS &&
+        (cut_hold_old || nav_space == JR_DISPLAY_SPACE_JARVIS) && s_watch_s == 0 &&
+        s_space_black < 256;
+    const bool wave = home && jr_display_holo_get();
+    const bool full_wave = wave && g3_mode == JR_GLASS3_AUTO;
+    /* Gemini may stay in LISTENING indefinitely between turns. Keep the
+     * launcher available while waiting and tuck it away during actual speech. */
+    static bool apps;
+    if (y1 == 0) {
+        const bool waiting = env.face == HUD_FACE_LISTEN && !(w & JR_DISPLAY_ENV_VOICE_BUSY);
+        apps = home && (!voice_live || waiting) && !jr_display_timer_active() &&
+               !sp_stopwatch_active();
+        atomic_store(&s_apps_button, apps && s_space_black == 0);
+    }
     const bool g3_use_aeth =
         g3_home_eligible &&
         (g3_mode == JR_GLASS3_AETHERIUM ||
@@ -11377,6 +11585,9 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         const uint32_t frame_ms = s_fade_prev_ms != 0u ? s_fade_prev_ms : now_ms;
         apply_g3_desk_mode_overlay(ctx, y1, y2, pixels, frame_ms);
     } else if (aq_show) {
+        if (y1 == 0) {
+            s_aq_composed = !s_cine_active && s_boot_ign_ease == 0;
+        }
         const uint32_t frame_ms = s_fade_prev_ms != 0u ? s_fade_prev_ms : now_ms;
         if (env.privacy_muted || env.rim == HUD_RIM_RING) {
             hud_env_t aq_rim = env;
@@ -11391,11 +11602,14 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     } else if (canvas_on) {
         /* Remote canvas owns the entire 466x466 glass cleanly: suppress voice
          * halos and battery rim so pushed artwork is 100% unobstructed. */
+    } else if (full_wave) {
+        /* No old baked face, corner ticks or duplicate lower trace. */
+        memset(pixels, 0, (size_t)nrows * HUD_W * sizeof *pixels);
     } else if (g3_home_eligible) {
         const uint32_t frame_ms = s_fade_prev_ms != 0u ? s_fade_prev_ms : now_ms;
         int ring_s = 256 - s_space_black;
         if (ring_s > 255) ring_s = 255;
-        if (ring_s > 0) {
+        if (ring_s > 0 && level.word == 0u) {
             if (g3_use_aeth) {
                 jr_g3_aeth_mode_t am = JR_G3_AETH_LISTEN;
                 if (env.face == HUD_FACE_SPEAK) {
@@ -11403,8 +11617,6 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                 } else if (env.face == HUD_FACE_THINK) {
                     am = JR_G3_AETH_THINK;
                 }
-                uint8_t spec[16];
-                spectrum_load(spec);
                 jr_g3_aetherium_rows(pixels, y1, nrows, ctx->board.swap_color_bytes,
                                      frame_ms, am, spec, env.amp, ring_s);
             } else {
@@ -11437,53 +11649,43 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                           ctx->board.swap_color_bytes, &env);
     }
 
-    /* Wave 4 / Glass 3.0: Real-Time 3D Geodesic Hologram Core on JARVIS Home.
-     * Strictly gated on s_canvas_ease == 0 (never bleeds over remote canvas)
-     * and clamped to r <= 56 in Aetherium mode (strictly clear of the lower
-     * vocal ribbon y=286..334) and r <= 86 in Chrono-Arc (inside r<106). */
-    if (__atomic_load_n(&s_holo_on, __ATOMIC_ACQUIRE) != 0u &&
-        !dmode_show && !aq_show && !canvas_on &&
-        active_sp == (uint8_t)JR_DISPLAY_SPACE_JARVIS &&
-        s_watch_s == 0 && s_detail_ease == 0 && s_shade_ease == 0 &&
-        cn_now == 0 && s_ask_ease == 0) {
-        if (cut_hold_old || nav_space == JR_DISPLAY_SPACE_JARVIS) {
-            const jr_face_t af = (jr_face_t)diag_load(&ctx->applied_face);
-            jr_holo_mode_t hmode = JR_HOLO_IDLE;
-            if (env.privacy_muted || af == JR_FACE_MUTED) {
-                hmode = JR_HOLO_MUTED;
-            } else if (af == JR_FACE_SPEAKING) {
-                hmode = JR_HOLO_SPEAK;
-            } else if (af == JR_FACE_LISTENING) {
-                hmode = JR_HOLO_LISTEN;
-            } else if (af == JR_FACE_THINKING || af == JR_FACE_LINKING) {
-                hmode = JR_HOLO_THINK;
-            }
-            const int holo_s = 256 - s_space_black;
-            if (holo_s > 0) {
-                const bool holo_rest = (hmode == JR_HOLO_MUTED) ||
-                                       (hmode == JR_HOLO_IDLE && jr_display_render_fps() <= 6U);
-                const uint32_t frame_ms = holo_rest ? 0u
-                    : (s_fade_prev_ms != 0u ? s_fade_prev_ms : now_ms);
-                uint8_t spec[16];
-                spectrum_load(spec);
-                const int holo_r = g3_use_aeth ? 56 : (g3_home_eligible ? 86 : 92);
-                jr_showpiece_holo_rows(pixels, y1, nrows, ctx->board.swap_color_bytes,
-                                       frame_ms, holo_r, hmode,
-                                       holo_rest ? 0 : s_tilt.x, holo_rest ? 0 : s_tilt.y,
-                                       spec, env.amp, holo_s > 255 ? 255 : holo_s);
-            }
+    if (wave) {
+        const jr_wave_mode_t mode = silent ? JR_WAVE_MUTED :
+            af == JR_FACE_SPEAKING ? JR_WAVE_SPEAK :
+            af == JR_FACE_LISTENING ? JR_WAVE_LISTEN :
+            (af == JR_FACE_THINKING || af == JR_FACE_LINKING) ? JR_WAVE_THINK : JR_WAVE_IDLE;
+        const int strength = (255 * (256-s_space_black)) >> 8;
+        const bool rest = (mode == JR_WAVE_MUTED || mode == JR_WAVE_IDLE) &&
+                          jr_display_render_fps() <= 6U;
+        const uint32_t frame_ms = rest ? 0u : (s_fade_prev_ms ? s_fade_prev_ms : now_ms);
+        int tx = s_tilt.x, ty = s_tilt.y;
+        if (!rest && rip_age < HUD_RIPPLE_MS && rk == HUD_RIPPLE_ACCEPT) {
+            const int dx = rx - SP_CX, dy = ry - SP_CY;
+            tx = holo_look(tx, dx, rip_age);
+            ty = holo_look(ty, dx*dx + dy*dy < 40*40 ? 100 : dy, rip_age);
         }
+        if (full_wave) {
+            if (!level.word) home_ring_rows(pixels, y1, y2, ctx->board.swap_color_bytes,
+                                            frame_ms, mode, env.amp, strength, tx, ty);
+            home_title_rows(pixels, y1, y2, ctx->board.swap_color_bytes, af, &env, playback_started, strength);
+        }
+        jr_showpiece_wave_rows(pixels, y1 + (full_wave ? 15 : 0), nrows, ctx->board.swap_color_bytes,
+                               frame_ms, full_wave ? 192 : (g3_use_aeth ? 112 : 148), mode,
+                               tx, ty, spec, env.amp, strength);
     }
-    if (g3_home_eligible && !g3_use_aeth && !dmode_show) {
+    if (apps) {
+        home_apps_rows(pixels, y1, y2, ctx->board.swap_color_bytes, (255 * (256-s_space_black)) >> 8);
+    }
+    if (!full_wave && g3_home_eligible && !g3_use_aeth && !dmode_show) {
         int ring_s = 256 - s_space_black;
         if (ring_s > 255) ring_s = 255;
-        apply_g3_home_typography(ctx, y1, y2, pixels, now_ms, env.privacy_muted, ring_s);
+        apply_g3_home_typography(ctx, y1, y2, pixels, level.word != 0u, env.privacy_muted, ring_s);
     }
 
     /* Glass 3.7: Subtle barge-in hint while speaking on Glass 3 Home. Sits at
      * y = 356 (between Aetherium vocal ribbon y <= 334 and captions y >= 374)
      * and yields cleanly to modals, gist, timer, and stopwatch. */
-    if (g3 && env.face == HUD_FACE_SPEAK && g3_home_eligible &&
+    if (g3 && audible && !silent && env.face == HUD_FACE_SPEAK && g3_home_eligible &&
         !jr_display_surface_is_active() && !jr_display_gist_active() &&
         !jr_display_timer_active() && !sp_stopwatch_active() &&
         s_ask_ease == 0 && y1 <= 370 && y2 > 352) {
@@ -11506,12 +11708,9 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     /* TRANS-05 tap ripple: the EARLIEST overlay — it is feedback, not
      * chrome, so the ask presentation and the caption both draw over it.
      * Expiry is the age gate alone; only the app task writes the slot. */
-    const uint32_t rip_start =
-        __atomic_load_n(&s_ripple_start_ms, __ATOMIC_ACQUIRE);
-    if (rip_start != 0u && now_ms - rip_start < HUD_RIPPLE_MS) {
+    if (rip_age < HUD_RIPPLE_MS) {
         hud_overlay_ripple(pixels, y1, nrows, ctx->board.swap_color_bytes,
-                           s_ripple_x, s_ripple_y, now_ms - rip_start,
-                           (hud_ripple_kind_t)s_ripple_kind);
+                           rx, ry, rip_age, rk);
     }
     split_mark(JR_DISPLAY_SPLIT_HUD_FRAME, &sm);
 
@@ -11569,15 +11768,8 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                 apply_clock_overlay(ctx, y1, y2, pixels);  /* gates itself */
             }
             split_mark(JR_DISPLAY_SPLIT_HUD_CLOCK, &sm);
-            /* The firmware update ring sits ABOVE the watch: the clock keeps its
-             * dial clean by clearing the disc, and the one job that can brick the
-             * device must not be the thing that clear erases. Gated on the OTA
-             * word alone, so it shows on JARVIS at rest without waking the shell. */
-            apply_ota_ring(ctx, y1, y2, pixels);
             apply_timer_overlay(ctx, y1, y2, pixels, now_ms, watch_on_glass);
             apply_stopwatch_overlay(ctx, y1, y2, pixels, watch_on_glass);
-        } else {
-            apply_ota_ring(ctx, y1, y2, pixels);
         }
         {
             /* The commit ring shares the choice band and is drawn only on the
@@ -11588,7 +11780,7 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                                    ctx->board.swap_color_bytes, cpct, 255);
             }
         }
-        apply_rim_level_overlay(ctx, y1, y2, pixels, now_ms);
+        apply_rim_level_overlay(ctx, y1, y2, pixels, level);
         split_mark(JR_DISPLAY_SPLIT_HUD_OTA, &sm);
         apply_caption_overlay(ctx, y1, y2, pixels);    /* gates on its ease */
         split_mark(JR_DISPLAY_SPLIT_HUD_CAPTION, &sm);
@@ -11801,31 +11993,19 @@ static void apply_gist_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     if (pixels == NULL || x1 != 0 || x2 != HUD_W || y2 <= y1) {
         return;
     }
-    if (jr_display_surface_is_active() ||
-        __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) > 0 ||
-        s_ask_ease > 0 || s_shade_ease > 0 || s_detail_ease > 0 ||
-        s_canvas_ease > 0 || jr_display_desk_mode_active()) {
-        return;
+    static jr_display_gist_t gist;
+    static uint32_t denom, rem_ms;
+    if (y1 == 0) {
+        const uint32_t sw = atomic_load_explicit(&s_gist_slot, memory_order_acquire);
+        const uint32_t exp = atomic_load_explicit(&s_gist_expires_ms, memory_order_acquire);
+        const uint32_t now = s_fade_prev_ms ? s_fade_prev_ms : (uint32_t)(esp_timer_get_time() / 1000);
+        const uint32_t ttl = atomic_load_explicit(&s_gist_total_ms, memory_order_acquire);
+        denom = ttl ? ttl : GIST_TTL_DEFAULT_MS;
+        rem_ms = (sw & 2u) && (int32_t)(exp - now) > 0 ? exp - now : 0;
+        if (rem_ms > denom) rem_ms = denom;
+        gist = s_gist[sw & 1u];
     }
-    const uint32_t sw = atomic_load_explicit(&s_gist_slot, memory_order_acquire);
-    if ((sw & 2u) == 0u) {
-        return;
-    }
-    const uint32_t now_ms = s_fade_prev_ms != 0u
-                            ? s_fade_prev_ms
-                            : (uint32_t)(esp_timer_get_time() / 1000);
-    const uint32_t exp_ms = atomic_load_explicit(&s_gist_expires_ms, memory_order_acquire);
-    const int32_t rem_signed = (int32_t)(exp_ms - now_ms);
-    if (rem_signed <= 0) {
-        return;
-    }
-    const uint32_t tot_ms = atomic_load_explicit(&s_gist_total_ms, memory_order_acquire);
-    const uint32_t denom = tot_ms > 0u ? tot_ms : GIST_TTL_DEFAULT_MS;
-    uint32_t rem_ms = (uint32_t)rem_signed;
-    if (rem_ms > denom) {
-        rem_ms = denom;
-    }
-    const jr_display_gist_t gist = s_gist[sw & 1u];
+    if (!rem_ms) return;
 
     const bool swap = ctx->board.swap_color_bytes;
     const uint16_t accent = gist_accent(gist.kind);
@@ -12276,31 +12456,60 @@ static void apply_cine_composite(const jr_display_ctx_t *ctx, int y1, int y2,
  * make the mirror say so. A pixel is inside when its centre is within the
  * radius (doubled coordinates, so every term is an integer). Only the mirror
  * copy runs this, never the render path. */
-static void snapshot_mask_corners(uint16_t *dst, int x1, int width, int y,
-                                  int panel_w, int panel_h)
+static void snapshot_copy_row(uint16_t *dst, const uint16_t *src, int y,
+                              int panel_w, int panel_h)
 {
     const int dy = 2 * y + 1 - panel_h;
-    const int a = sp_isqrt(panel_w * panel_w - dy * dy);   /* |2x+1-w| <= a */
-    int lo = (panel_w - 1 - a + 1) / 2;                    /* ceil((w-1-a)/2) */
-    int hi = (panel_w - 1 + a) / 2;
+    const int a = sp_isqrt(panel_w * panel_w - dy * dy);
     if (a <= 0) {
-        lo = panel_w;
-        hi = -1;
+        memset(dst, 0, (size_t)panel_w * sizeof *dst);
+        return;
     }
-    for (int x = x1; x < x1 + width; ++x) {
-        if (x < lo || x > hi) {
-            dst[x - x1] = 0;
-        }
+    const size_t edge = (size_t)(panel_w - a) / 2U;
+    const size_t end = (size_t)panel_w - edge;
+    if (edge) {
+        memset(dst, 0, edge * sizeof *dst);
+        memset(dst + end, 0, edge * sizeof *dst);
     }
+    memcpy(dst + edge, src + edge, (end - edge) * sizeof *dst);
+}
+
+/* Pairing is a physical proof. Paint after every transition/capture pass
+ * and flag the exact strip for redaction, even if a claim arrives mid-DMA. */
+#define PAIR_TOP 337
+#define PAIR_BOTTOM 397
+static bool pairing_panel_strip(bool swap, int y1, int y2, uint16_t *pixels)
+{
+    const uint32_t code = atomic_load(&s_pairing_code);
+    if (code == 0 || y2 <= PAIR_TOP || y1 >= PAIR_BOTTOM ||
+        !sp_shade_open() || s_shade_ease < 192 || jr_display_choices_active() ||
+        jr_display_caption_pinned()) {
+        return false;
+    }
+    char digits[7];
+    snprintf(digits, sizeof digits, "%06lu", (unsigned long)(code % 1000000U));
+    sg_txt_t label, value;
+    sg_txt_make(&label, GLASS_FONT_LABEL, "PAIR DEVICE", 11, SP_CX, 342, 2, SP_C_CYAN, 255);
+    sg_txt_make(&value, GLASS_FONT_VALUE, digits, 6, SP_CX, 361, 4, SP_C_INK, 255);
+    for (int y = y1; y < y2; ++y) {
+        if (y < PAIR_TOP || y >= PAIR_BOTTOM) continue;
+        uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
+        sp_pill_row(row, y, 0, HUD_W - 1, SP_CX, 367, 123, 29,
+                    0x0022u, 255, SP_C_CYAN, 150, swap);
+        sg_txt_row(row, y, 0, HUD_W - 1, swap, &label);
+        sg_txt_row(row, y, 0, HUD_W - 1, swap, &value);
+    }
+    return true;
 }
 
 static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
-                                  int x2, int y2, const uint16_t *pixels)
+                                  int x2, int y2, const uint16_t *pixels,
+                                  bool private_strip)
 {
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     uint32_t consumer_ms = diag_load(&ctx->snapshot_consumer_ms);
     if (__atomic_load_n(&ctx->snapshot_initialized, __ATOMIC_ACQUIRE) == 0U ||
-        pixels == NULL ||
+        diag_load(&ctx->snapshot_armed) == 0U || pixels == NULL ||
         (uint32_t)(now_ms - consumer_ms) > JR_DISPLAY_SNAPSHOT_ACTIVE_MS ||
         x1 < 0 || y1 < 0 || x2 > (int)ctx->board.width ||
         y2 > (int)ctx->board.height || x2 <= x1 || y2 <= y1) {
@@ -12325,21 +12534,23 @@ static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
         y1 == (int)ctx->snapshot_next_y;
     if (!coherent) {
         diag_store(&ctx->snapshot_frame_dropped, 1U);
+        xSemaphoreGive(ctx->snapshot_lock);
+        return;
     }
     for (int row = 0; row < height; ++row) {
         uint16_t *dst = mirror +
             (size_t)(y1 + row) * (size_t)ctx->board.width + (size_t)x1;
         const uint16_t *src = pixels + (size_t)row * (size_t)width;
-        memcpy(dst, src, (size_t)width * sizeof(uint16_t));
-        snapshot_mask_corners(dst, x1, width, y1 + row, (int)ctx->board.width,
-                              (int)ctx->board.height);
+        if (private_strip && y1 + row >= PAIR_TOP && y1 + row < PAIR_BOTTOM) {
+            memset(dst, 0, (size_t)width * sizeof(uint16_t));
+            continue;
+        }
+        snapshot_copy_row(dst, src, y1 + row, width, (int)ctx->board.height);
     }
-    ctx->snapshot_last_flush_ms = now_ms;
-    if (coherent) {
-        ctx->snapshot_next_y = (uint16_t)y2;
-    }
-    if (coherent && y2 == (int)ctx->board.height &&
-        ctx->snapshot_next_y == ctx->board.height) {
+    ctx->snapshot_next_y = (uint16_t)y2;
+    if (y2 == (int)ctx->board.height) {
+        diag_store(&ctx->snapshot_armed, 0U);
+        ctx->snapshot_last_flush_ms = now_ms;
         /* Publish by pointer swap. HTTP can now copy this generation while
          * the renderer builds the next one in the other buffer. The mutex
          * prevents a later swap during that copy. */
@@ -12608,6 +12819,97 @@ static inline void layer_mark(jr_display_ctx_t *ctx, int layer, int64_t *mark)
     *mark = now;
 }
 
+static void foreground_without_card(bool photo)
+{
+    atomic_store(&s_canvas_visible, photo);
+    taskENTER_CRITICAL(&s_surface_mux);
+    s_consent_token = 0;
+    taskEXIT_CRITICAL(&s_surface_mux);
+}
+
+/* Opaque screens own the entire scan. Pick one owner before touching
+ * dials, face art, cinema, captions or animation caches. Mirroring and
+ * panel submission still use the normal DMA path. */
+#include "launcher_gfx.inc"
+
+/* Retarget a flick from the exact interpolated position. A rapid reversal
+ * never queues up a second animation or selects an item from the next page. */
+static int apps_scroll(int page, uint32_t now)
+{
+    static uint32_t began;
+    static int from, pos, target = -1;
+    if (page < 0) {
+        target = -1;
+        atomic_store(&s_apps_visible, -1);
+        return 0;
+    }
+    if (target != page * 256) {
+        from = target < 0 ? page * 256 : pos;
+        target = page * 256;
+        began = now;
+    }
+    uint32_t elapsed = now - began;
+    int t = elapsed >= 200 ? 256 : (int)elapsed * 256 / 200;
+    t = (t * t * (768 - 2*t) + 32768) >> 16;
+    pos = from + (target - from) * t / 256;
+    atomic_store(&s_apps_visible, pos == target ? page : -1);
+    return pos;
+}
+
+static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
+{
+    if (ota_screen_active()) {
+        if (y1 == 0) foreground_without_card(false);
+        apply_ota_overlay(ctx, y1, y2, pixels, s_ota_frame);
+        return true;
+    }
+    enum { BASE, CARD, GIST, PHOTO, APPS };
+    static int scroll;
+    static int owner;
+    static bool muted;
+    if (y1 == 0) {
+        const int apps_page = jr_display_apps_page();
+        owner = BASE;
+        if (!jr_display_boot_ignition_active() &&
+            diag_load(&ctx->test_pattern) == JR_DISPLAY_TEST_OFF &&
+            __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) == 0 &&
+            s_ask_ease == 0 && s_shade_ease == 0 && s_detail_ease == 0) {
+            if (jr_display_surface_is_active()) owner = CARD;
+            else if (s_canvas_ease > 0 && s_canvas) owner = PHOTO;
+            else if (s_canvas_ease == 0 && !jr_display_desk_mode_active() &&
+                     jr_display_gist_active()) owner = GIST;
+            else if (s_canvas_ease == 0 && !jr_display_desk_mode_active() &&
+                     !jr_display_aquarium_active() && apps_page >= 0) owner = APPS;
+        }
+        scroll = apps_scroll(owner == APPS ? apps_page : -1, s_fade_prev_ms);
+        if (owner != BASE) atomic_store(&s_apps_button, false);
+        if (owner == CARD) atomic_store(&s_canvas_visible, false);
+        else foreground_without_card(owner == PHOTO);
+        muted = sp_privacy_muted();
+    }
+    if (owner == BASE) return false;
+    if (owner == APPS) {
+        launcher_rows(pixels, y1, y2, ctx->board.swap_color_bytes, scroll, muted);
+        return true;
+    }
+    if (owner != PHOTO || s_canvas_ease < 256) {
+        memset(pixels, 0, (size_t)(y2 - y1) * HUD_W * sizeof *pixels);
+    }
+    if (owner == PHOTO) apply_canvas(ctx, 0, y1, HUD_W, y2, pixels);
+    else if (owner == CARD) apply_surface_overlay(ctx, 0, y1, HUD_W, y2, pixels);
+    else apply_gist_overlay(ctx, 0, y1, HUD_W, y2, pixels);
+    /* A small privacy witness outside the modal, independent of its colour. */
+    if (muted && y1 < 20) {
+        for (int y = y1; y < y2 && y < 20; ++y) {
+            glass_arc_row(pixels + (size_t)(y - y1) * HUD_W, y, 0, HUD_W - 1,
+                          SP_CX * 16, SP_CY * 16, 221 * 16, 225 * 16,
+                          GLASS_Q16_12_OCLOCK - 1200, 2400, SP_C_GOLD, 255,
+                          ctx->board.swap_color_bytes);
+        }
+    }
+    return true;
+}
+
 static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
                         const void *pixels)
 {
@@ -12645,6 +12947,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
      * strips composite at one level (no banding across strip seams). */
     const bool frame_start = x1 == 0 && y1 == 0;
     if (frame_start) {
+        s_aq_composed = false;
         s_watch_still = watch_should_rest_still(ctx);
         overlay_fade_tick();
     }
@@ -12654,11 +12957,17 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
      * that will be handed to the CO5300—not the pre-render intent. */
     uint16_t *outbound = (uint16_t *)pixels;
     const int64_t t0 = esp_timer_get_time();
-    const jr_display_rest_mode_t rest = rest_eligible(ctx);
+    const bool foreground = x1 == 0 && x2 == HUD_W && y2 > y1 &&
+        apply_foreground_screen(ctx, y1, y2, outbound);
+    const jr_display_rest_mode_t rest = foreground ? JR_DISPLAY_REST_NONE : rest_eligible(ctx);
     const bool rest_strip = rest != JR_DISPLAY_REST_NONE &&
                             x1 == 0 && x2 == HUD_W && y2 > y1;
     bool glance_time = false;
-    if (rest_strip) {
+    if (foreground) {
+        int64_t mark = t0;
+        layer_mark(ctx, 4, &mark);
+    } else if (rest_strip) {
+        if (y1 == 0) atomic_store(&s_apps_button, false);
         if (rest == JR_DISPLAY_REST_DREAM) {
             apply_dream_overlay(ctx, y1, y2, outbound);
         } else {
@@ -12698,15 +13007,6 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
                 if (!jr_display_boot_ignition_active()) {
                     apply_shell_overlay(ctx, x1, y1, x2, y2, outbound);
                     layer_mark(ctx, 3, &mark);
-                    if (__atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) == 0 &&
-                        s_ask_ease == 0 && s_shade_ease == 0 && s_detail_ease == 0) {
-                        if (!jr_display_surface_is_active() && s_canvas_ease == 0 &&
-                            !jr_display_desk_mode_active() && jr_display_gist_active()) {
-                            apply_gist_overlay(ctx, x1, y1, x2, y2, outbound);
-                        }
-                        apply_surface_overlay(ctx, x1, y1, x2, y2, outbound);
-                    }
-                    layer_mark(ctx, 4, &mark);
                 }
             }
             if (cine_strip_ok && s_cine_active) {
@@ -12721,6 +13021,11 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
             }
         }
     }
+    if (frame_start) {
+        atomic_store_explicit(&s_aq_visible, s_aq_composed, memory_order_release);
+    }
+    const bool private_strip = !foreground && x1 == 0 && x2 == HUD_W &&
+        pairing_panel_strip(ctx->board.swap_color_bytes, y1, y2, outbound);
     render_account(ctx, frame_start, (uint32_t)(esp_timer_get_time() - t0),
                    (uint32_t)(t0 / 1000));
     /* Wave 2 / Glass 3.7: 60 Hz V-blank TE sync right before strip 0 submission
@@ -12771,7 +13076,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     }
     __atomic_fetch_or(&tag->flags, TRANSFER_OK, __ATOMIC_ACQ_REL);
     transfer_publish(ctx, tag);
-    snapshot_record_flush(ctx, x1, y1, x2, y2, outbound);
+    snapshot_record_flush(ctx, x1, y1, x2, y2, outbound, private_strip);
     if (x2 == HUD_W && y2 >= HUD_H) {
         dip_frame_done();      /* the last strip of a frame is submitted: the panel dip may end its dark */
         cine_frame_done();     /* advance IRIS/GLIDE capture -> animate at exact frame boundary */
@@ -12838,6 +13143,14 @@ static uint32_t home_wall_min_key(void)
 #endif
 }
 
+/* A refresh only queues the frame. A subsequent strip failure must dirty
+ * even a stopped display. Keep the ten rim bits and the error generation. */
+static uint32_t rest_rim_key(const jr_display_ctx_t *ctx)
+{
+    return (__atomic_load_n(&s_hud_env_word, __ATOMIC_ACQUIRE) & JR_DISPLAY_ENV_RIM_MASK) |
+           (diag_load(&ctx->flush_errors) << 10);
+}
+
 static bool presenter_ticks_the_glass(void)
 {
     if (sp_stopwatch_running() || jr_display_boot_ignition_active() ||
@@ -12857,9 +13170,10 @@ static bool presenter_ticks_the_glass(void)
     const uint32_t timer_w = atomic_load_explicit(&s_timer_word, memory_order_acquire);
     const uint32_t sw_w = atomic_load_explicit(&s_sw_word, memory_order_acquire);
     const uint32_t sw_ms = atomic_load_explicit(&s_sw_elapsed_ms, memory_order_acquire);
+    const uint32_t rim = rest_rim_key(&s_display);
     uint32_t key =
         (__atomic_load_n(&s_clock_word, __ATOMIC_ACQUIRE) & JR_DISPLAY_CLOCK_MINUTE_MASK) ^
-        (__atomic_load_n(&s_hud_env_word, __ATOMIC_ACQUIRE) & JR_DISPLAY_ENV_RIM_MASK) * 2654435761u ^
+        (rim * 2654435761u) ^
         (timer_w * 1140071481u) ^
         ((sw_w ^ sw_ms) * 2246822519u);
     if (s_parked_still) {
@@ -12867,6 +13181,14 @@ static bool presenter_ticks_the_glass(void)
                (atomic_load_explicit(&s_data_rev, memory_order_acquire) * 668265263u) ^
                (__atomic_load_n(&s_caption_revision, __ATOMIC_ACQUIRE) * 374761393u) ^
                (home_wall_min_key() * 2862933555u);
+    } else if (jr_display_watch_style() == JR_WATCH_FUTURE) {
+        /* Match watch_compose: MUTED hides LIVE/IDLE. Ignore raw RSSI
+         * jitter and unrelated telemetry that also bumps s_data_rev. */
+        const uint32_t lk = __atomic_load_n(&s_links_word, __ATOMIC_ACQUIRE);
+        const uint32_t bars = (uint32_t)sp_wifi_bars(lk);
+        const uint32_t live = (rim & (1u << 9)) ? 0u : (lk & 2u) << 2;
+        const uint32_t wx = __atomic_load_n(&s_weather_slot, __ATOMIC_ACQUIRE);
+        key ^= ((wx << 4) | live | bars) * 668265263u;
     }
     if (key == s_still_key && !brightness_pending()) {
         return false;
@@ -12899,6 +13221,13 @@ static bool presenter_refresh(jr_display_ctx_t *ctx)
     gfx_disp_refresh_all(ctx->disp);
     (void)gfx_emote_unlock(ctx->gfx);
     return true;
+}
+
+static void presenter_glass_tick(jr_display_ctx_t *ctx)
+{
+    if (presenter_ticks_the_glass() && !presenter_refresh(ctx)) {
+        s_still_key = UINT32_MAX;  /* failed lock: retry even if the facts stay still */
+    }
 }
 
 static bool presenter_refresh_pending(jr_display_ctx_t *ctx, bool pattern_changed)
@@ -12941,11 +13270,10 @@ static bool presenter_dream_tick(jr_display_ctx_t *ctx, uint32_t *last_word)
     }
     const uint32_t clock = __atomic_load_n(&s_clock_word, __ATOMIC_ACQUIRE) &
                            JR_DISPLAY_CLOCK_MINUTE_MASK;
-    const uint32_t rim = __atomic_load_n(&s_hud_env_word, __ATOMIC_ACQUIRE) &
-                         JR_DISPLAY_ENV_RIM_MASK;
-    const uint32_t pinfo_key = atomic_load_explicit(&s_power_info_slot, memory_order_acquire);
+    const uint32_t rim = rest_rim_key(ctx);
     jr_companion_view_t view = {0};
     if (mode != JR_DISPLAY_REST_DREAM) { companion_view(mode, &view); }
+    const int32_t charger = rest_charger_key(&view);
     if (!ctx->dream_active) {
         if (apply_blank(ctx) != ESP_OK) {
             return false;
@@ -12954,19 +13282,19 @@ static bool presenter_dream_tick(jr_display_ctx_t *ctx, uint32_t *last_word)
         dial_cache_release();       /* the glass shows no dial now: give the PSRAM back */
         ctx->dream_clock_key = clock;
         ctx->dream_rim_key = rim;
-        ctx->dream_power_info_key = pinfo_key;
+        ctx->rest_charger_key = charger;
         ctx->rest_mode = mode;
         ctx->rest_view = view;
         diag_inc(&ctx->state_changes);
     } else if (ctx->rest_mode != mode || ctx->dream_clock_key != clock ||
                ctx->dream_rim_key != rim ||
-               ctx->dream_power_info_key != pinfo_key ||
+               ctx->rest_charger_key != charger ||
                !jr_companion_view_equal(&ctx->rest_view, &view) ||
                brightness_pending()) {
         if (presenter_refresh(ctx)) {
             ctx->dream_clock_key = clock;
             ctx->dream_rim_key = rim;
-            ctx->dream_power_info_key = pinfo_key;
+            ctx->rest_charger_key = charger;
             ctx->rest_mode = mode;
             ctx->rest_view = view;
         }
@@ -13072,6 +13400,29 @@ static esp_err_t program_segment(jr_display_ctx_t *ctx, jr_face_t face,
     return err;
 }
 
+/* Settled Home draws Wi-Fi bars and a task count, never raw RSSI, CPU speed,
+ * millivolts, PMIC temperature or session uptime. The data screens publish
+ * those every second. Compare Home's values, not their snapshot slot numbers.
+ * Keep the full data feed during a watch peek for its complications. */
+static uint32_t quiet_home_facts(uint32_t clock)
+{
+    const uint32_t slot = atomic_load_explicit(&s_inbox_slot, memory_order_acquire);
+    const uint32_t links = __atomic_load_n(&s_links_word, __ATOMIC_ACQUIRE);
+    const uint32_t sw = atomic_load_explicit(&s_sw_word, memory_order_acquire);
+    uint32_t facts = (uint32_t)sp_wifi_bars(links) |
+                     ((uint32_t)s_inbox[slot & 1u].open_count << 3) |
+                     ((uint32_t)jr_display_holo_get() << 11) |
+                     ((uint32_t)jr_display_glass3_get() << 12) |
+                     (sw << 14);
+    if (sw & SW_ACTIVE_BIT) {
+        facts ^= atomic_load_explicit(&s_sw_elapsed_ms, memory_order_acquire) * 2246822519u;
+    }
+    if (clock & (1u << 16)) {
+        facts ^= atomic_load_explicit(&s_data_rev, memory_order_acquire) * 668265263u;
+    }
+    return facts ^ (home_wall_min_key() * 2862933555u);
+}
+
 static bool presenter_quiet_tick(jr_display_ctx_t *ctx, uint32_t *last_word)
 {
     const uint32_t request = __atomic_load_n(&ctx->requested_word, __ATOMIC_ACQUIRE);
@@ -13094,12 +13445,7 @@ static bool presenter_quiet_tick(jr_display_ctx_t *ctx, uint32_t *last_word)
                          (atomic_load_explicit(&s_timer_word, memory_order_acquire) * 1140071481u);
     const uint32_t caption = __atomic_load_n(&s_caption_revision, __ATOMIC_ACQUIRE);
     const uint32_t flush_errors = diag_load(&ctx->flush_errors);
-    const uint32_t facts =
-        (atomic_load_explicit(&s_inbox_slot, memory_order_acquire) * 2654435761u) ^
-        (atomic_load_explicit(&s_power_info_slot, memory_order_acquire) * 2246822519u) ^
-        (atomic_load_explicit(&s_dmode_slot, memory_order_acquire) * 3266489917u) ^
-        (atomic_load_explicit(&s_data_rev, memory_order_acquire) * 668265263u) ^
-        (home_wall_min_key() * 2862933555u);
+    const uint32_t facts = quiet_home_facts(clock);
     if (!ctx->quiet_active) {
         if (gfx_emote_lock(ctx->gfx) != ESP_OK) { return false; }
         if (!quiet_eligible(ctx) || request !=
@@ -13315,7 +13661,6 @@ static void dial_cache_release(void)
         static const uint8_t k_slot_sp[G3_PLATE_SLOTS] = {
             (uint8_t)JR_DISPLAY_SPACE_WEATHER,
             (uint8_t)JR_DISPLAY_SPACE_STATUS,
-            (uint8_t)JR_DISPLAY_SPACE_DESK,
         };
         bool any_g3_evict = false;
         for (uint8_t i = 0u; i < G3_PLATE_SLOTS; ++i) {
@@ -13691,7 +14036,8 @@ static bool dial_warm_allowed(const jr_display_ctx_t *ctx, uint64_t now_ms,
     }
     const uint32_t ota = __atomic_load_n(&s_ota_word, __ATOMIC_ACQUIRE) & 0xFu;
     if (ota == (uint32_t)JR_DISPLAY_OTA_PREFLIGHT || ota == (uint32_t)JR_DISPLAY_OTA_RECEIVING ||
-        ota == (uint32_t)JR_DISPLAY_OTA_PROBATION) {
+        ota == (uint32_t)JR_DISPLAY_OTA_PROBATION || ota == (uint32_t)JR_DISPLAY_OTA_VERIFYING ||
+        ota == (uint32_t)JR_DISPLAY_OTA_REBOOTING) {
         return false;
     }
     return __atomic_load_n(&s_style_prog, __ATOMIC_RELAXED) >= 256 &&
@@ -14121,10 +14467,7 @@ static void display_task(void *arg)
              * A parked backdrop is the same case: the anim is hidden too. So is
              * a watch with no baked dial (JARVIS, MINIMAL): its hands followed
              * the face clip's own tick, about 8 fps (s_watch_tick). */
-            if (presenter_ticks_the_glass() && gfx_emote_lock(ctx->gfx) == ESP_OK) {
-                gfx_disp_refresh_all(ctx->disp);
-                (void)gfx_emote_unlock(ctx->gfx);
-            }
+            presenter_glass_tick(ctx);
         }
 
         if (now_ms - last_diag_ms >= 1000U) {
@@ -14285,6 +14628,13 @@ static void snapshot_fill_info_locked(const jr_display_ctx_t *ctx,
         (jr_display_test_pattern_t)diag_load(&ctx->test_pattern);
 }
 
+size_t jr_display_snapshot_size(void)
+{
+    return jr_display_is_ready()
+        ? (size_t)s_display.board.width * s_display.board.height * sizeof(uint16_t)
+        : 0U;
+}
+
 esp_err_t jr_display_snapshot_get_info(jr_display_snapshot_info_t *out_info)
 {
     if (out_info == NULL) {
@@ -14300,13 +14650,17 @@ esp_err_t jr_display_snapshot_get_info(jr_display_snapshot_info_t *out_info)
         return ESP_ERR_TIMEOUT;
     }
     uint64_t baseline_frame = s_display.snapshot_frame_id;
+    /* Discard any in-flight tail. A request buys exactly one complete frame
+     * beginning at row zero, even when the presenter is already animating. */
+    diag_store(&s_display.snapshot_frame_dropped, 1U);
+    diag_store(&s_display.snapshot_consumer_ms, requested_ms);
+    diag_store(&s_display.snapshot_armed, 1U);
     xSemaphoreGive(s_display.snapshot_lock);
 
     /* Arm the exact-submission mirror and ask the display owner to force a
      * full refresh. Returning an older merely-valid frame is actively harmful
      * to diagnostics: a test-pattern request would otherwise appear to pass
      * while the downloaded evidence still contained the previous face. */
-    diag_store(&s_display.snapshot_consumer_ms, requested_ms);
     diag_store(&s_display.snapshot_refresh_requested, 1U);
     if (s_display.task != NULL) {
         xTaskNotifyGive(s_display.task);
@@ -14315,8 +14669,10 @@ esp_err_t jr_display_snapshot_get_info(jr_display_snapshot_info_t *out_info)
     TickType_t started = xTaskGetTickCount();
     TickType_t timeout = pdMS_TO_TICKS(JR_DISPLAY_SNAPSHOT_WAIT_MS);
     do {
-        if (xSemaphoreTake(s_display.snapshot_lock,
-                           pdMS_TO_TICKS(25)) == pdTRUE) {
+        /* The display task never waits on this lock. Polling it mid-scan
+         * can discard the only full refresh of an otherwise static face. */
+        if (diag_load(&s_display.snapshot_armed) == 0U &&
+            xSemaphoreTake(s_display.snapshot_lock, pdMS_TO_TICKS(25)) == pdTRUE) {
             snapshot_fill_info_locked(&s_display, out_info);
             bool new_frame = out_info->valid &&
                 out_info->frame_id > baseline_frame;
@@ -14396,6 +14752,8 @@ typedef enum {
     NAV_OP_PREV,
     NAV_OP_UP,
     NAV_OP_DOWN,
+    NAV_OP_SHADE,
+    NAV_OP_APPS,
     NAV_OP_HOME,
     NAV_OP_STYLE,     /* arg = jr_watch_style_t; space and overlay untouched */
     NAV_OP_SET,
@@ -14441,13 +14799,18 @@ esp_err_t jr_display_surface_present(const jr_display_surface_t *surface)
 {
     if (surface == NULL ||
         surface->kind < JR_DISPLAY_SURFACE_NOTICE ||
-        surface->kind > JR_DISPLAY_SURFACE_CONSENT ||
+        surface->kind > JR_DISPLAY_SURFACE_EXPRESSION ||
         surface->action_count > JR_DISPLAY_SURFACE_ACTION_CAP ||
         strnlen(surface->title, JR_DISPLAY_SURFACE_TITLE_CAP) == 0U ||
         strnlen(surface->title, JR_DISPLAY_SURFACE_TITLE_CAP) >=
             JR_DISPLAY_SURFACE_TITLE_CAP ||
         strnlen(surface->body, JR_DISPLAY_SURFACE_BODY_CAP) >=
             JR_DISPLAY_SURFACE_BODY_CAP) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (surface->kind == JR_DISPLAY_SURFACE_EXPRESSION &&
+        (surface->action_count || !jr_display_expression_valid(surface->title) ||
+         strlen(surface->body) >= JR_DISPLAY_EXPRESSION_CAP)) {
         return ESP_ERR_INVALID_ARG;
     }
     for (uint8_t i = 0; i < surface->action_count; ++i) {
@@ -14459,9 +14822,11 @@ esp_err_t jr_display_surface_present(const jr_display_surface_t *surface)
     }
     taskENTER_CRITICAL(&s_surface_mux);
     s_surface = *surface;
+    ++s_surface_serial;
+    s_consent_token = 0;
     s_surface_active = true;
-    taskEXIT_CRITICAL(&s_surface_mux);
     atomic_store_explicit(&s_surface_hold_pct, 0u, memory_order_release);
+    taskEXIT_CRITICAL(&s_surface_mux);
     if (s_display.task != NULL) {
         xTaskNotifyGive(s_display.task);
     }
@@ -14473,8 +14838,9 @@ void jr_display_surface_dismiss(void)
     taskENTER_CRITICAL(&s_surface_mux);
     memset(&s_surface, 0, sizeof s_surface);
     s_surface_active = false;
-    taskEXIT_CRITICAL(&s_surface_mux);
+    s_consent_token = 0;
     atomic_store_explicit(&s_surface_hold_pct, 0u, memory_order_release);
+    taskEXIT_CRITICAL(&s_surface_mux);
     if (s_display.task != NULL) {
         xTaskNotifyGive(s_display.task);
     }
@@ -14497,6 +14863,27 @@ bool jr_display_surface_is_active(void)
     bool active;
     taskENTER_CRITICAL(&s_surface_mux);
     active = s_surface_active;
+    taskEXIT_CRITICAL(&s_surface_mux);
+    return active;
+}
+
+uint32_t jr_display_consent_token(uint32_t emitted_ms)
+{
+    taskENTER_CRITICAL(&s_surface_mux);
+    const uint32_t token = (int32_t)(emitted_ms - s_visible_since) >= 0 ? s_consent_token : 0;
+    taskEXIT_CRITICAL(&s_surface_mux);
+    return token;
+}
+
+bool jr_display_canvas_visible(void)
+{
+    return atomic_load(&s_canvas_visible);
+}
+
+bool jr_display_expression_active(void)
+{
+    taskENTER_CRITICAL(&s_surface_mux);
+    const bool active = s_surface_active && s_surface.kind == JR_DISPLAY_SURFACE_EXPRESSION;
     taskEXIT_CRITICAL(&s_surface_mux);
     return active;
 }
@@ -14552,6 +14939,7 @@ static void nav_step(nav_op_t op, uint32_t arg)
         uint32_t novl = ovl;
         uint32_t fwd = cur & NAV_FORWARD_BIT;
         uint32_t style = cur & NAV_STYLE_MASK;
+        uint32_t page = cur & NAV_APPS_MASK;
 
         switch (op) {
         case NAV_OP_NEXT:
@@ -14598,6 +14986,21 @@ static void nav_step(nav_op_t op, uint32_t arg)
                        ? (uint32_t)JR_DISPLAY_OVERLAY_NONE
                        : (uint32_t)JR_DISPLAY_OVERLAY_SHADE;
             break;
+        case NAV_OP_SHADE:
+            if (arg) {
+                novl = (uint32_t)JR_DISPLAY_OVERLAY_SHADE;
+            } else if (ovl == (uint32_t)JR_DISPLAY_OVERLAY_SHADE) {
+                novl = (uint32_t)JR_DISPLAY_OVERLAY_NONE;
+            }
+            break;
+        case NAV_OP_APPS:
+            if (arg < 3u) {
+                novl = JR_DISPLAY_OVERLAY_APPS;
+                page = arg << NAV_APPS_SHIFT;
+            } else if (ovl == JR_DISPLAY_OVERLAY_APPS) {
+                novl = JR_DISPLAY_OVERLAY_NONE;
+            }
+            break;
         case NAV_OP_HOME:
             nspace = (uint32_t)JR_DISPLAY_SPACE_JARVIS;
             novl = (uint32_t)JR_DISPLAY_OVERLAY_NONE;
@@ -14621,7 +15024,8 @@ static void nav_step(nav_op_t op, uint32_t arg)
             prev = space;
             serial = (serial + 1u) & 0xFFu;
         }
-        const uint32_t next = nspace | (prev << NAV_PREV_SHIFT) |
+        if (novl != JR_DISPLAY_OVERLAY_APPS) page = 0u;
+        const uint32_t next = nspace | page | (prev << NAV_PREV_SHIFT) |
                               (novl << NAV_OVL_SHIFT) | fwd | style |
                               (serial << NAV_SERIAL_SHIFT);
         if (next == cur) {
@@ -14640,7 +15044,46 @@ void jr_display_nav_next(void) { nav_step(NAV_OP_NEXT, 0u); }
 void jr_display_nav_prev(void) { nav_step(NAV_OP_PREV, 0u); }
 void jr_display_nav_up(void)   { nav_step(NAV_OP_UP, 0u); }
 void jr_display_nav_down(void) { nav_step(NAV_OP_DOWN, 0u); }
+void jr_display_nav_shade(bool open) { nav_step(NAV_OP_SHADE, open ? 1u : 0u); }
 void jr_display_nav_home(void) { nav_step(NAV_OP_HOME, 0u); }
+
+void jr_display_nav_apps(int page)
+{
+    nav_step(NAV_OP_APPS, page < 0 ? 3u : (page > 2 ? 2u : (uint32_t)page));
+}
+
+int jr_display_apps_page(void)
+{
+    const uint32_t nav = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
+    return ((nav & NAV_OVL_MASK) >> NAV_OVL_SHIFT) == JR_DISPLAY_OVERLAY_APPS
+        ? (int)((nav & NAV_APPS_MASK) >> NAV_APPS_SHIFT) : -1;
+}
+
+static bool apps_obscured(void)
+{
+    return jr_display_choices_active() || jr_display_surface_is_active() ||
+           jr_display_canvas_active() || jr_display_desk_mode_active() ||
+           jr_display_aquarium_active() || jr_display_gist_active() ||
+           ota_screen_active() || jr_display_boot_ignition_active() ||
+           diag_load(&s_display.test_pattern) != JR_DISPLAY_TEST_OFF;
+}
+
+bool jr_display_apps_button_hit(int x, int y)
+{
+    return x >= SP_CX - APPS_BUTTON_HW - 10 && x <= SP_CX + APPS_BUTTON_HW + 10 &&
+           y >= APPS_BUTTON_Y - APPS_BUTTON_HH - 8 && y <= APPS_BUTTON_Y + APPS_BUTTON_HH + 8 &&
+           atomic_load(&s_apps_button) && jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE &&
+           jr_display_nav_space() == JR_DISPLAY_SPACE_JARVIS && !apps_obscured();
+}
+
+int jr_display_apps_hit(int x, int y)
+{
+    const int page = jr_display_apps_page();
+    if (page < 0 || apps_obscured()) return -1;
+    if (y >= 384 && y <= 440 && x >= 140 && x <= 326) return -2;
+    if (x < 50 || x > 416 || y < 99 || y > 353 || page != atomic_load(&s_apps_visible)) return -1;
+    return page * 3 + (y - 99) / 85;
+}
 
 void jr_display_nav_set(jr_display_space_t space)
 {
@@ -14713,11 +15156,17 @@ jr_display_action_t jr_display_hit(int x, int y)
     }
 
     if (sp_shade_open()) {
-        /* Glass 3.7: Top-center NANO REEF quick-launch pill. */
-        if (glass3_active() &&
+        const bool shortcuts = shade_shortcuts();
+        if (shortcuts &&
             x >= SP_CX - SG_SH_REEF_HW - 10 && x <= SP_CX + SG_SH_REEF_HW + 10 &&
             y >= SG_SH_REEF_CY - SG_SH_REEF_HH - 8 && y <= SG_SH_REEF_CY + SG_SH_REEF_HH + 8) {
             return JR_DISPLAY_ACT_AQUARIUM;
+        }
+        if (shortcuts && y >= SG_SH_PRESET_CY - SG_SH_PRESET_HH - 4 &&
+            y <= SG_SH_PRESET_CY + SG_SH_PRESET_HH + 4 &&
+            abs(dx) >= SG_SH_PRESET_DX - SG_SH_PRESET_HW &&
+            abs(dx) <= SG_SH_PRESET_DX + SG_SH_PRESET_HW) {
+            return dx < 0 ? JR_DISPLAY_ACT_START_FOCUS : JR_DISPLAY_ACT_START_BREATHE;
         }
         /* The mute button: its drawn disc, nothing larger. */
         const int bdx = x - SP_BTN_PRIV_CX;
@@ -14727,9 +15176,14 @@ jr_display_action_t jr_display_hit(int x, int y)
         }
         /* The volume arc is the left rim: above the middle is louder, below it
          * is quieter, as the arc fills upward. */
-        if (dx < 0 && dy >= -SP_VOL_HIT_DY && dy <= SP_VOL_HIT_DY &&
+        if (dy >= -SP_VOL_HIT_DY && dy <= SP_VOL_HIT_DY &&
             r2 >= SP_VOL_HIT_IN * SP_VOL_HIT_IN) {
-            return dy < 0 ? JR_DISPLAY_ACT_VOLUME_UP : JR_DISPLAY_ACT_VOLUME_DOWN;
+            if (dx < 0) {
+                return dy < 0 ? JR_DISPLAY_ACT_VOLUME_UP : JR_DISPLAY_ACT_VOLUME_DOWN;
+            }
+            if (glass3_active()) {
+                return dy < 0 ? JR_DISPLAY_ACT_BRIGHTNESS_UP : JR_DISPLAY_ACT_BRIGHTNESS_DOWN;
+            }
         }
         return JR_DISPLAY_ACT_DISMISS;
     }
@@ -14771,7 +15225,9 @@ void jr_display_jarvis_set_session(bool linked, uint16_t turns,
                                    uint32_t elapsed_s)
 {
     const uint32_t word = (uint32_t)turns | (linked ? (1u << 16) : 0u);
-    const bool changed = diag_load(&s_jarvis_secs) != elapsed_s ||
+    /* Parked STATUS shows uptime in whole minutes. The session detail sheet
+     * still reads exact seconds and owns an active presenter while open. */
+    const bool changed = diag_load(&s_jarvis_secs) / 60u != elapsed_s / 60u ||
                          __atomic_load_n(&s_jarvis_word, __ATOMIC_ACQUIRE) != word;
     diag_store(&s_jarvis_secs, elapsed_s);
     __atomic_store_n(&s_jarvis_word, word, __ATOMIC_RELEASE);
@@ -14789,9 +15245,9 @@ void jr_display_desk_set_task(const char *task, uint8_t progress,
     if (state < JR_DISPLAY_AGENT_NONE || state > JR_DISPLAY_AGENT_FAILED) {
         state = JR_DISPLAY_AGENT_NONE;
     }
-    char prev_t[SP_LABEL_CAP];
+    char prev_t[sizeof s_desk_task];
     memcpy(prev_t, s_desk_task, sizeof prev_t);
-    sp_copy(s_desk_task, task);
+    sp_str(s_desk_task, 0, sizeof s_desk_task, task);
     const uint32_t word = (uint32_t)progress | ((uint32_t)state << 8);
     const uint32_t prev_w = __atomic_exchange_n(&s_desk_word, word, __ATOMIC_ACQ_REL);
     /* Release AFTER the text: a racing frame can read a stale word, never a
@@ -14837,8 +15293,8 @@ void jr_display_desk_set_steps(const char rows[3][20], const uint8_t leds[3], ui
 
 void jr_display_weather_set(const jr_display_weather_t *weather)
 {
-    const uint32_t cur = __atomic_load_n(&s_weather_slot, __ATOMIC_ACQUIRE) & 1u;
-    jr_display_weather_t *dst = &s_weather[cur ^ 1u];
+    const uint32_t next = __atomic_load_n(&s_weather_slot, __ATOMIC_ACQUIRE) + 1u;
+    jr_display_weather_t *dst = &s_weather[next & 1u];
     if (weather == NULL) {
         memset(dst, 0, sizeof *dst);            /* valid=false: NO WEATHER */
     } else {
@@ -14853,7 +15309,7 @@ void jr_display_weather_set(const jr_display_weather_t *weather)
     }
     /* The slot flips AFTER the copy: a racing frame reads the old weather
      * whole, never the new one half-written. */
-    __atomic_store_n(&s_weather_slot, cur ^ 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_weather_slot, next, __ATOMIC_RELEASE);
     data_rev_bump();
     nav_wake();
 }
@@ -15024,7 +15480,7 @@ void jr_display_ota_set(jr_display_ota_state_t state, uint8_t percent,
                         uint8_t active_slot, uint8_t target_slot,
                         bool preflight_ok)
 {
-    if (state < JR_DISPLAY_OTA_IDLE || state > JR_DISPLAY_OTA_ROLLED_BACK) {
+    if (state < JR_DISPLAY_OTA_IDLE || state > JR_DISPLAY_OTA_REBOOTING) {
         state = JR_DISPLAY_OTA_IDLE;
     }
     if (percent > 100U) {
@@ -15045,8 +15501,8 @@ void jr_display_ota_set(jr_display_ota_state_t state, uint8_t percent,
         (preflight_ok ? (1u << 24) : 0u);
     if (__atomic_exchange_n(&s_ota_word, word, __ATOMIC_ACQ_REL) != word) {
         data_rev_bump();
+        nav_wake();
     }
-    nav_wake();
 }
 
 void jr_display_panel_off_request(void)
@@ -15271,12 +15727,10 @@ void jr_display_desk_mode_set(uint8_t mode, uint32_t rem_s, uint8_t pct,
         }
         dst->label[n] = '\0';
     }
-    const bool changed = memcmp(&s_dmode[cur], dst, sizeof *dst) != 0;
+    if (memcmp(&s_dmode[cur], dst, sizeof *dst) == 0) { return; }
     const uint32_t next_word = (cur ^ 1u) | (mode != 0u ? 2u : 0u);
     atomic_store_explicit(&s_dmode_slot, next_word, memory_order_release);
-    if (changed) {
-        data_rev_bump();
-    }
+    data_rev_bump();
     nav_wake();
 }
 
@@ -15308,11 +15762,9 @@ void jr_display_inbox_set(const jr_display_inbox_item_t *items, size_t count, si
         dst->count = (uint8_t)count;
     }
     dst->open_count = (uint8_t)(open_count > 99u ? 99u : open_count);
-    const bool changed = memcmp(&s_inbox[cur], dst, sizeof *dst) != 0;
+    if (memcmp(&s_inbox[cur], dst, sizeof *dst) == 0) { return; }
     atomic_store_explicit(&s_inbox_slot, cur ^ 1u, memory_order_release);
-    if (changed) {
-        data_rev_bump();
-    }
+    data_rev_bump();
     nav_wake();
 }
 
@@ -15439,6 +15891,7 @@ bool jr_display_gist_active(void)
 void jr_display_aquarium_set(const jr_display_aq_state_t *st)
 {
     if (st == NULL) {
+        atomic_store(&s_aq_visible, false);
         const uint32_t prev = atomic_fetch_and_explicit(&s_aq_slot, ~2u, memory_order_acq_rel);
         if ((prev & 2u) != 0u) {
             data_rev_bump();
@@ -15467,6 +15920,16 @@ void jr_display_aquarium_set(const jr_display_aq_state_t *st)
     atomic_store_explicit(&s_aq_slot, next_word, memory_order_release);
     data_rev_bump();
     nav_wake();
+}
+
+bool jr_display_aquarium_visible(void)
+{
+    return jr_display_aquarium_active() && atomic_load(&s_aq_visible) &&
+           jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE && !sp_shade_open() &&
+           !jr_display_choices_active() && !jr_display_surface_is_active() &&
+           !jr_display_desk_mode_active() && !jr_display_canvas_active() &&
+           !jr_display_gist_active() && !jr_display_boot_ignition_active() &&
+           diag_load(&s_display.test_pattern) == (uint32_t)JR_DISPLAY_TEST_OFF;
 }
 
 bool jr_display_aquarium_active(void)

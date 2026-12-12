@@ -72,6 +72,9 @@ def validate_runtime_config(text: str) -> None:
         "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y",
         "CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y",
         "CONFIG_ESP_WS_CLIENT_TX_LOCK_TIMEOUT_MS=20",
+        "CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8",
+        "CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8",
+        "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024",
     )
     missing = [line for line in required if line not in text]
     if missing:

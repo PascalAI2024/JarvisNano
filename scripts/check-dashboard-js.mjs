@@ -10,9 +10,11 @@ if (requested.length === 0) {
   process.exit(2);
 }
 const liveCockpit = "main/diagnostics.html";
+const preview = "scripts/preview/offline.html";
 const files = [...new Set([
   ...requested,
   ...(existsSync(liveCockpit) ? [liveCockpit] : []),
+  ...(existsSync(preview) ? [preview] : []),
 ])];
 
 const scriptTag = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
@@ -48,6 +50,10 @@ try {
     if (index === 0) {
       console.warn(`No inline scripts found in ${file}`);
     }
+  }
+  if (!failures && existsSync(liveCockpit)) {
+    const { checkDeck } = await import("./test-command-deck.mjs");
+    await checkDeck(readFileSync(liveCockpit, "utf8"), readFileSync(preview, "utf8"));
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });

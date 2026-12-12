@@ -1,0 +1,17 @@
+# On-device compositor demo: Glass 3 shortcuts, food pursuit, three habitats.
+scene home
+set glass auto
+set mute on
+wait 750
+open shade
+wait 2000
+tap 233 88
+wait 1000
+tap 233 180
+wait 2600
+set reef shake
+wait 900
+set reef 1
+wait 1550
+set reef 2
+wait 1550

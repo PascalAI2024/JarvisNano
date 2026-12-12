@@ -20,6 +20,8 @@ MUTANTS = {
 def run(root, out, mutation):
     handler=function((root/'main/http_routes.c').read_text(encoding='utf-8'),
                      'static esp_err_t display_diag_handler(')
+    handler += '\n' + function((root/'main/http_routes.c').read_text(encoding='utf-8'),
+                                 'static esp_err_t display_send_rle1(')
     if mutation:
         before,after=MUTANTS[mutation];assert handler.count(before)==1
         handler=handler.replace(before,after)
