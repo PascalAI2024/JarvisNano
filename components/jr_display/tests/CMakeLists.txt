@@ -106,6 +106,7 @@ add_test(NAME jr_display_companion_tests COMMAND jr_display_companion_tests)
 add_executable(jr_display_upright_tests test_upright.c)
 target_include_directories(jr_display_upright_tests PRIVATE ../src)
 target_compile_options(jr_display_upright_tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(jr_display_upright_tests PRIVATE m)
 add_test(NAME jr_display_upright_tests COMMAND jr_display_upright_tests)
 add_executable(jr_display_aquarium_tests test_aquarium_gfx.c)
 target_include_directories(jr_display_aquarium_tests PRIVATE

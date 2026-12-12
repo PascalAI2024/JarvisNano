@@ -1,4 +1,7 @@
 #include <stdbool.h>
+#include <math.h>
+#define CONFIG_ESP_BOARD_ESP32S3_TOUCH_AMOLED_1_75C 1
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +19,7 @@ __PRODUCTION_CONSTANTS__
 
 static int64_t now_us, completion_us, clear_delay_us, ack_us;
 static bool acknowledged, never_done, stuck_done, s_ready;
+static _Atomic bool s_run;
 static void *s_dev, *s_task;
 static int read_error_phase, fail_write_reg, fail_write_value, enables;
 static int delay_calls, zero_delays, checks, failures;
@@ -59,7 +63,45 @@ static void reset(void) {
     writes = enables = delay_calls = zero_delays = 0;
     memset(writes_reg, 0, sizeof(writes_reg)); memset(writes_val, 0, sizeof(writes_val));
 }
+
+static void test_rotation(void) {
+    reset();
+    int x = 11, y = 22;
+    s_run = true;
+    CHECK(!jr_imu_rotation_read(&x, &y) && x == 11 && y == 22);
+    now_us = UINT32_MAX - 20000;
+    rotation_sample(900 * 16, -300 * 16, false, false);
+    CHECK(jr_imu_rotation_read(&x, &y) && x == 900 && y == -300);
+    now_us += 10000;
+    rotation_sample(0, 900 * 16, false, false);
+    CHECK(jr_imu_rotation_read(&x, &y) && x == 600 && y == 100);
+    now_us += 179999;  /* includes a wrap of the 32-bit microsecond clock */
+    CHECK(jr_imu_rotation_read(&x, &y) && x == 600 && y == 100);
+    now_us++;
+    CHECK(!jr_imu_rotation_read(&x, &y) && x == 600 && y == 100);
+    rotation_sample(-700 * 16, 700 * 16, false, false);
+    CHECK(jr_imu_rotation_read(&x, &y) && x == -700 && y == 700);
+    now_us += 50000;
+    rotation_sample(0, -1000 * 16, true, false);
+    CHECK(jr_imu_rotation_read(&x, &y) && x == 0 && y == -1000);
+    rotation_sample(5000 * 16, 0, false, true);
+    CHECK(!jr_imu_rotation_read(&x, &y) && x == 0 && y == -1000);
+    rotation_sample(-1000 * 16, 0, false, false);
+    CHECK(jr_imu_rotation_read(&x, &y) && x == -1000 && y == 0);
+    CHECK(!jr_imu_rotation_read(NULL, &y) && !jr_imu_rotation_read(&x, NULL));
+    s_run = false;
+    CHECK(!jr_imu_rotation_read(&x, &y));
+    CHECK(writes == 0 && delay_calls == 0);
+}
+
 int main(void) {
+    test_rotation();
+    CHECK(!strcmp(orientation_from_g(.94f, -.02f, -.45f), "portrait_up"));
+    CHECK(!strcmp(orientation_from_g(-1, 0, 0), "portrait_down"));
+    CHECK(!strcmp(orientation_from_g(0, -1, 0), "landscape_right"));
+    CHECK(!strcmp(orientation_from_g(0, 1, 0), "landscape_left"));
+    CHECK(!strcmp(orientation_from_g(0, 0, -1), "face_up"));
+    CHECK(!strcmp(orientation_from_g(0, 0, 1), "face_down"));
     reset();
     CHECK(imu_ctrl9(QMI8658_CMD_WRITE_WOM) == ESP_OK);
     CHECK(ack_us >= completion_us);

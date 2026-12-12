@@ -26,7 +26,7 @@ CASES = [
 def run(out):
     here = Path(__file__).resolve()
     routes = (here.parents[1] / "http_routes.c").read_text(encoding="utf-8")
-    start = routes.index("#define CRASH_JSON_CAP")
+    start = routes.index("/* RTC slow memory is best effort.")
     production = routes[start:routes.index("/* GET /api/diag/voiceperf", start)]
     template = here.with_suffix(".c.in").read_text(encoding="utf-8")
     source, binary = out / "crash.c", out / "jr_crash_http_tests"
@@ -41,6 +41,12 @@ def run(out):
         assert doc["dump_present"] is (mode != "absent"), doc
         assert doc["dump_valid"] is (mode not in ("absent", "invalid")), doc
         assert doc["dump_bytes"] == (0 if mode in ("absent", "zero") else SIZE), doc
+        assert doc["rom_reset"] == 9
+        assert doc["previous"] == {
+            "uptime_ms": 700, "phase": "Speaking", "imu_seq": 48, "rx_frames": 0,
+            "audio_chunks": 123, "rotation_deg": 90, "cpu_mhz": 160, "target_mhz": 240,
+            "muted": 0, "capturing": 1, "playing": 1, "reef": 1,
+        }, doc
         summary = doc["summary"]
         if mode not in ("ok", "empty"):
             assert summary is None, doc

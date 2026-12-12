@@ -99,7 +99,7 @@ static i2c_master_dev_handle_t s_dev;
 static uint8_t s_addr;
 static bool    s_ready;
 static TaskHandle_t s_task;
-static volatile bool s_run;
+static _Atomic bool s_run;
 static volatile bool s_rest_req;
 static _Atomic uint32_t s_imu_i2c_errors;
 /* True when the task stack came from PSRAM via xTaskCreateWithCaps — such a
@@ -123,6 +123,50 @@ static StaticSemaphore_t s_snap_lock_buf;
 #define TILT_LP_DIV  8
 static volatile uint32_t s_tilt_word;
 static volatile bool     s_tilt_valid;
+
+/* The screen follows a turn faster than parallax. Reuse the same 10 ms
+ * conversion, with 1/3 gain (20 ms mean lag). At 50 ms intervals use it
+ * directly. INT16_MIN milli-g is outside the sensor's +/-8 g range. */
+#define ROTATION_INVALID  UINT32_C(0x80008000)
+#define ROTATION_AGE_US   180000U
+static _Atomic uint32_t s_rotation_word = ROTATION_INVALID;
+static _Atomic uint32_t s_rotation_us;
+
+static void rotation_sample(int32_t x_q4, int32_t y_q4, bool rest, bool shake)
+{
+    static int32_t fx, fy;   /* sampler only, milli-g * 16 */
+    if (shake) {
+        atomic_store(&s_rotation_word, ROTATION_INVALID);
+        return;
+    }
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    if (rest || atomic_load(&s_rotation_word) == ROTATION_INVALID ||
+        now - atomic_load(&s_rotation_us) >= ROTATION_AGE_US) {
+        fx = x_q4;
+        fy = y_q4;
+    } else {
+        fx += (x_q4 - fx) / 3;
+        fy += (y_q4 - fy) / 3;
+    }
+    const uint32_t word = (uint16_t)(fx / 16) | ((uint32_t)(uint16_t)(fy / 16) << 16);
+    atomic_store(&s_rotation_word, word);
+    atomic_store(&s_rotation_us, now);
+}
+
+bool jr_imu_rotation_read(int *gx_mg, int *gy_mg)
+{
+    /* Load in reverse order. A concurrent publish can give newer axes for
+     * an older timestamp, never a fresh timestamp for stale axes. */
+    const uint32_t stamp = atomic_load(&s_rotation_us);
+    const uint32_t word = atomic_load(&s_rotation_word);
+    if (word == ROTATION_INVALID || !s_run || !gx_mg || !gy_mg ||
+        (uint32_t)esp_timer_get_time() - stamp >= ROTATION_AGE_US) {
+        return false;
+    }
+    *gx_mg = (int16_t)(uint16_t)word;
+    *gy_mg = (int16_t)(word >> 16);
+    return true;
+}
 
 /* Created from a C constructor: ESP-IDF runs these single-threaded during
  * startup, before app_main() and before any task that could call in exists, so
@@ -360,10 +404,15 @@ static const char *orientation_from_g(float gx, float gy, float gz)
         if (az < 0.6f) return "tilted";
         return gz < 0 ? "face_up" : "face_down";
     }
-    if (ay >= ax) {
-        return gy > 0 ? "portrait_up" : "portrait_down";
-    }
+#if defined(CONFIG_ESP_BOARD_ESP32S3_TOUCH_AMOLED_1_75C)
+    /* U3, sheet 2 of the 1.75C schematic. Label the upward edge of the
+     * glass, keeping the measured g values in the sensor frame. */
+    if (ax >= ay) return gx > 0 ? "portrait_up" : "portrait_down";
+    return gy < 0 ? "landscape_right" : "landscape_left";
+#else
+    if (ay >= ax) return gy > 0 ? "portrait_up" : "portrait_down";
     return gx > 0 ? "landscape_right" : "landscape_left";
+#endif
 }
 
 static void imu_task(void *arg)
@@ -402,19 +451,11 @@ static void imu_task(void *arg)
         }
 
         int16_t ax = 0, ay = 0, az = 0;
-        if (imu_read_axes(&ax, &ay, &az) != ESP_OK) {
-            if (in_rest) {
-                (void)ulTaskNotifyTake(pdTRUE, IMU_REST_GAP_TICKS);
-                last_wake = xTaskGetTickCount();
-            } else {
-                vTaskDelayUntil(&last_wake, IMU_SAMPLE_GAP_TICKS);
-            }
-            continue;
-        }
-
         /* The QMI8658 emits 0x8000 on every axis until the first conversion
          * after enable is ready. Skip the sentinel rather than publish it. */
-        if (ax == INT16_MIN && ay == INT16_MIN && az == INT16_MIN) {
+        if (imu_read_axes(&ax, &ay, &az) != ESP_OK ||
+            (ax == INT16_MIN && ay == INT16_MIN && az == INT16_MIN)) {
+            atomic_store(&s_rotation_word, ROTATION_INVALID);
             if (in_rest) {
                 (void)ulTaskNotifyTake(pdTRUE, IMU_REST_GAP_TICKS);
                 last_wake = xTaskGetTickCount();
@@ -462,6 +503,7 @@ static void imu_task(void *arg)
         {
             const int32_t rx_q4 = ((int32_t)ax * 125 / 512) * 16;   /* LSB -> mg -> q4 */
             const int32_t ry_q4 = ((int32_t)ay * 125 / 512) * 16;
+            rotation_sample(rx_q4, ry_q4, in_rest, s.shake);
             if (!lp_seeded) {
                 lp_x_q4 = rx_q4;
                 lp_y_q4 = ry_q4;
@@ -490,6 +532,7 @@ static void imu_task(void *arg)
         }
     }
 
+    atomic_store(&s_rotation_word, ROTATION_INVALID);
     /* Restore normal 125 Hz CTRL2 if we stopped while resting, unless the
      * caller immediately arms WoM (which writes CTRL2 itself). */
     if (ctrl2_applied != QMI8658_CTRL2_CFG) {

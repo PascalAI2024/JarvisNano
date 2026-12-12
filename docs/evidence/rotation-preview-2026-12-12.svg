@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 316" role="img" aria-labelledby="title desc">
+  <title id="title">Rotation preview on the Waveshare 1.75C</title>
+  <desc id="desc">Samples from two six-second previews. Both scenes turn through intermediate angles to plus and minus sixty degrees and return to zero. The preview uses a programmed sweep, bypassing the motion sensor.</desc>
+  <rect width="780" height="316" rx="17" fill="#0a1d28"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#ecf9fa">
+    <text x="26" y="38" font-size="23" font-weight="bold">Rotation preview</text>
+    <text x="237" y="37" font-size="15" fill="#a8c8d1">6 seconds   &#183;   USB power</text>
+    <text x="752" y="37" font-size="14" text-anchor="end" fill="#a8c8d1">12 Dec 2026</text>
+    <path d="M26 57H754 M550 77V243 M26 263H754" stroke="#2c4753"/>
+    <g fill="#a8c8d1" font-size="13" text-anchor="end" stroke-width="1">
+      <path d="M74 82H516" stroke="#294755"/><text x="59" y="86">60&#176;</text>
+      <path d="M74 116.5H516" stroke="#294755"/><text x="59" y="120.5">30&#176;</text>
+      <path d="M74 151H516" stroke="#527181"/><text x="59" y="155">0&#176;</text>
+      <path d="M74 185.5H516" stroke="#294755"/><text x="59" y="189.5">-30&#176;</text>
+      <path d="M74 220H516" stroke="#294755"/><text x="59" y="224">-60&#176;</text>
+    </g>
+    <g fill="#a8c8d1" font-size="13" text-anchor="middle">
+      <path d="M74 82V220" stroke="#294755"/><text x="74" y="244">0 s</text>
+      <path d="M141 82V220" stroke="#294755"/><text x="141" y="244">1 s</text>
+      <path d="M208 82V220" stroke="#294755"/><text x="208" y="244">2 s</text>
+      <path d="M275 82V220" stroke="#294755"/><text x="275" y="244">3 s</text>
+      <path d="M342 82V220" stroke="#294755"/><text x="342" y="244">4 s</text>
+      <path d="M409 82V220" stroke="#294755"/><text x="409" y="244">5 s</text>
+      <path d="M476 82V220" stroke="#294755"/><text x="476" y="244">6 s</text>
+    </g>
+    <g fill="#50e4d8">
+      <text x="600" y="95" font-size="16" font-weight="bold">Home</text>
+      <text x="576" y="132" font-size="30" fill="#ecf9fa" font-weight="bold">14.2 <tspan font-size="16" font-weight="normal" fill="#a8c8d1">fps</tspan></text>
+      <circle cx="582.0" cy="90.0" r="6" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="92.8" cy="151.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="106.2" cy="133.8" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="120.9" cy="121.1" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="135.0" cy="110.8" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="150.4" cy="97.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="165.1" cy="88.9" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="179.9" cy="84.3" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="191.9" cy="82.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="206.7" cy="84.3" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="221.4" cy="88.9" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="235.5" cy="97.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="246.9" cy="105.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="260.3" cy="116.5" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="273.0" cy="130.3" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="284.4" cy="140.7" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="301.1" cy="154.4" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="316.5" cy="174.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="328.6" cy="187.8" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="342.7" cy="199.3" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="357.4" cy="208.5" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="371.5" cy="215.4" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="384.9" cy="220.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="401.6" cy="220.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="416.4" cy="216.6" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="431.8" cy="209.7" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="443.2" cy="200.4" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="459.9" cy="184.3" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="479.3" cy="167.1" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="492.8" cy="151.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+      <circle cx="504.1" cy="151.0" r="4" fill="#0a1d28" stroke="#50e4d8" stroke-width="1.7"/>
+    </g>
+    <g fill="#ffc26c">
+      <text x="600" y="181" font-size="16" font-weight="bold">Reef</text>
+      <text x="576" y="218" font-size="30" fill="#ecf9fa" font-weight="bold">10.9 <tspan font-size="16" font-weight="normal" fill="#a8c8d1">fps</tspan></text>
+      <path d="M582.0 170.0l6 6 -6 6 -6 -6Z"/>
+      <path d="M86.7 148.1l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M98.1 148.1l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M110.8 133.2l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M120.2 126.2l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M128.3 109.0l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M141.0 109.0l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M154.4 94.0l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M166.5 86.0l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M177.9 83.7l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M189.2 79.1l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M200.6 79.1l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M212.0 81.4l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M223.4 86.0l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M235.5 88.3l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M247.5 99.8l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M262.3 112.4l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M277.0 119.3l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M290.4 137.8l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M303.1 158.4l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M315.9 161.9l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M328.6 180.3l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M340.7 191.8l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M353.4 197.5l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M368.1 209.0l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M379.5 214.8l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M393.6 215.9l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M410.3 215.9l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M423.7 211.3l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M435.1 209.0l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M448.5 196.4l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M465.3 182.6l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M486.7 160.8l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+      <path d="M507.5 148.1l2.9 2.9 -2.9 2.9 -2.9 -2.9Z"/>
+    </g>
+    <text x="26" y="294" font-size="15" fill="#a8c8d1">Each mark is a sampled display angle. The preview bypasses the motion sensor.</text>
+  </g>
+</svg>

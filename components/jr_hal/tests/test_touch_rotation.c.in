@@ -34,7 +34,8 @@ static void log_stub(const char *tag, ...) { (void)tag; }
 #define ESP_LOGD log_stub
 #define ESP_LOGI log_stub
 
-typedef struct { int x, y; uint8_t rotation; } sample_t;
+typedef struct { int x, y; uint16_t rotation; } sample_t;
+enum { RIGHT = 16384, DOWN = 32768, LEFT = 49152 };
 #define OFF {-1, -1, 0}
 static const sample_t *samples;
 static unsigned sample_count, cursor, reads, count, checks;
@@ -42,7 +43,13 @@ static jr_input_event_t events[12];
 static jmp_buf done;
 #define xTaskGetTickCount() (cursor * 40u)
 #define esp_timer_get_time() (xTaskGetTickCount() * 1000u)
-static uint8_t rotation(void) { ++reads; return samples[cursor - 1].rotation; }
+bool jr_hal_touch_active(void);
+static uint16_t rotation(void)
+{
+    if (!jr_hal_touch_active()) abort();
+    ++reads;
+    return samples[cursor - 1].rotation;
+}
 static bool touch_read_point(esp_lcd_touch_handle_t t, uint16_t *x, uint16_t *y)
 {
     (void)t;
@@ -74,6 +81,7 @@ static void run(const sample_t *trace, unsigned n)
     sample_count = n;
     count = cursor = reads = 0;
     if (setjmp(done) == 0) touch_worker(&s_input);
+    CHECK(!jr_hal_touch_active());
 }
 
 int main(void)
@@ -81,14 +89,18 @@ int main(void)
     (void)s_input_lock;
     s_input.queue = events;
     jr_hal_touch_set_rotation_probe(rotation);
-    /* Identical pull-down from the logical top for all four mountings. */
+    /* Same pull-down at each cardinal angle, 22.5 degrees, an arbitrary
+     * angle in the last quadrant and just before the Q16 turn wraps. */
     const sample_t shade[][4] = {
-        {{232,30,0},  {232,130,0}, OFF, OFF},
-        {{435,232,1}, {335,232,1}, OFF, OFF},
-        {{233,435,2}, {233,335,2}, OFF, OFF},
-        {{30,233,3},  {130,233,3}, OFF, OFF},
+        {{232,30,0},      {232,130,0},     OFF, OFF},
+        {{435,232,RIGHT}, {335,232,RIGHT}, OFF, OFF},
+        {{233,435,DOWN},  {233,335,DOWN},  OFF, OFF},
+        {{30,233,LEFT},   {130,233,LEFT},  OFF, OFF},
+        {{310,45,4096},   {271,138,4096},  OFF, OFF},
+        {{67,116,55555},  {148,174,55555}, OFF, OFF},
+        {{232,30,65535},  {232,130,65535}, OFF, OFF},
     };
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < sizeof shade / sizeof shade[0]; ++i) {
         RUN(shade[i]);
         CHECK(count == 3 && reads == 1);
         CHECK(events[0].kind == JR_INPUT_PRESS_DOWN && events[0].start_y == 30);
@@ -98,23 +110,45 @@ int main(void)
         CHECK(events[2].kind == JR_INPUT_PRESS_UP && events[2].x == 232 && events[2].y == 130);
     }
 
-    /* Rotate before press confirmation, miss a sample, then start a fresh
-     * gesture. Only the second contact should pick up the new rotation. */
+    /* A diagonal physical stroke at 225 degrees goes right on screen.
+     * Turn before contact confirmation, then miss a sample mid-swipe. */
+    const sample_t diagonal[] = {
+        {282,328,40960}, {240,286,RIGHT}, OFF, {141,187,RIGHT}, OFF, OFF,
+        {141,187,RIGHT}, {141,187,RIGHT}, OFF, OFF,
+    };
+    RUN(diagonal);
+    CHECK(count == 6 && reads == 2);
+    CHECK(events[1].kind == JR_INPUT_SWIPE && events[1].direction == JR_INPUT_DIRECTION_RIGHT);
+    CHECK(events[1].start_x == 130 && events[1].start_y == 200);
+    CHECK(events[1].delta_x == 199 && events[1].delta_y == 0);
+    CHECK(events[4].kind == JR_INPUT_TAP && events[4].x == 187 && events[4].y == 324);
+
+    /* Clamping applies both before inversion (driver returning 466) and
+     * after it (out-of-circle positions rotated beyond the square). */
+    const sample_t corners[] = {
+        {0,0,8192}, {0,0,8192}, OFF, OFF,
+        {466,466,8192}, {466,466,8192}, OFF, OFF,
+    };
+    RUN(corners);
+    CHECK(count == 6 && reads == 2);
+    CHECK(events[1].x == 0 && events[1].y == 233);
+    CHECK(events[4].x == 465 && events[4].y == 233);
+
     const sample_t turns[] = {
-        {310,180,1}, {310,180,3}, OFF, {310,180,3}, OFF, OFF,
-        {310,180,3}, {310,180,3}, OFF, OFF,
+        {310,180,RIGHT}, {310,180,LEFT}, OFF, {310,180,LEFT}, OFF, OFF,
+        {310,180,LEFT}, {310,180,LEFT}, OFF, OFF,
     };
     RUN(turns);
     CHECK(count == 6 && reads == 2);
     CHECK(events[1].kind == JR_INPUT_TAP && events[1].x == 180 && events[1].y == 155);
     CHECK(events[4].kind == JR_INPUT_TAP && events[4].x == 285 && events[4].y == 310);
 
-    const sample_t rim[] = {{435,232,1}, {425,292,1}, OFF, OFF};
+    const sample_t rim[] = {{435,232,RIGHT}, {425,292,RIGHT}, OFF, OFF};
     RUN(rim);
     CHECK(count == 3 && events[1].kind == JR_INPUT_BEZEL_SCRUB);
     CHECK(events[1].direction == JR_INPUT_DIRECTION_RIGHT && events[1].x == 292 && events[1].y == 40);
 
-    const sample_t edge[] = {{466,232,1}, {466,232,1}, OFF, OFF};
+    const sample_t edge[] = {{466,232,RIGHT}, {466,232,RIGHT}, OFF, OFF};
     RUN(edge);
     CHECK(count == 3 && events[1].x == 232 && events[1].y == 0);
     jr_input_event_t tap = {.kind = JR_INPUT_TAP, .x = 96, .y = 278};

@@ -1758,6 +1758,25 @@ class CodexAndWorkbenchTests(unittest.TestCase):
             self.assertIn("SHA MATCH", out.getvalue())
             self.assertIn("draw_strip at hud.c:42", out.getvalue())
 
+    def test_crash_separates_previous_activity_from_flash(self) -> None:
+        report = {"reset": "int_wdt", "rom_reset": 9,
+                  "previous": {"phase": "Speaking", "audio_chunks": 71},
+                  "summary": {"elf_sha": "123456789"}}
+        for health, label in (({"fw": {"elf_sha": "abcdef123"}}, "different build"),
+                              (TimeoutError(), "unknown build")):
+            with patch.object(ctl, "get_json", side_effect=[report, health]), \
+                 patch.object(sys, "stdout", io.StringIO()) as out:
+                self.assertEqual(ctl.cmd_crash(["decode"]), 0)
+            self.assertIn("Last reset=int_wdt rom=9", out.getvalue())
+            self.assertIn("phase=Speaking audio_chunks=71", out.getvalue())
+            self.assertIn(f"Stored flash dump ({label})", out.getvalue())
+        report["summary"] = None
+        with patch.object(ctl, "get_json", return_value=report) as get, \
+             patch.object(sys, "stdout", io.StringIO()) as out:
+            self.assertEqual(ctl.cmd_crash(["decode"]), 0)
+        get.assert_called_once_with("/api/diag/crash")
+        self.assertIn("phase=Speaking", out.getvalue())
+
     def test_crash_short_hash_and_docker_banner(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             elf = Path(tmp) / "explicit.elf"

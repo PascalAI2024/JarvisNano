@@ -100,12 +100,10 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
         "app_aquarium_step_biome", "app_aquarium_set_biome", "app_aquarium_sync_active"))
     helpers = "\n\n".join(extract_function(source, name) for name in (
         "shell_caption_space", "shell_vertical_navigation", "shell_dismiss",
-        "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "glass_vector", "tilt_source",
-        "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
+        "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "imu_to_panel", "glass_vector", "tilt_source",
+        "orientation_source", "shell_rotation_boost", "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
         "shell_apps_swipe", "shell_apps_tap", "shell_apps_input", "shell_reef_tap",
         "shell_apps_tilt"))
-    axes = re.findall(r"^#define JR_TILT_IMU_[XY]_SIGN\s+[^\n]+", source, re.MULTILINE)
-    helpers = "\n".join(axes) + "\n" + helpers
     app = (root / "main/app.h").read_text(encoding="utf-8")
     for typename in ("desk_mode_req_t", "voice_control_request_t"):
         end = app.index("} " + typename + ";") + len(typename) + 3

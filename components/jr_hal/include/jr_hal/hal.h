@@ -43,10 +43,12 @@ jr_clock_t   jr_hal_clock(void);
 jr_display_t jr_hal_display(void);
 jr_input_t   jr_hal_input(void);
 
-/* Register a nonblocking reader of the applied panel rotation, in clockwise
- * quarter turns (0..3, NULL for identity). Physical contacts sample it once
+/* Read the applied panel angle without blocking, in clockwise Q16 turns
+ * (0 = up, 16384 = right, NULL for identity). Physical contacts latch it
  * on first touch. Injected events are already in logical screen coordinates. */
-void jr_hal_touch_set_rotation_probe(uint8_t (*probe)(void));
+void jr_hal_touch_set_rotation_probe(uint16_t (*probe)(void));
+/* True from the first contact sample through the debounced release. */
+bool jr_hal_touch_active(void);
 
 /* Board probe for GET /api/diag/board. With watch_ms == 0 it only reports what
  * is known statically. Otherwise it arms the touch worker for watch_ms

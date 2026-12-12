@@ -595,6 +595,8 @@ bool operator_mode_release(uint32_t now, const char *reason,
 bool ota_confirm_running_image_if_healthy(void);
 void start_diag_http(void);
 void crash_note_boot(void);   /* first line of app_main: reset reason, once */
+void crash_checkpoint(uint32_t now, jr_state_t phase, uint32_t imu_seq,
+                      bool playing, int target_mhz);
 
 /* ---- owned by power.c — CPU gears, deep sleep, wake state ---- */
 

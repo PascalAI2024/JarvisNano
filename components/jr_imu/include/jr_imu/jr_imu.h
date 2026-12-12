@@ -127,6 +127,11 @@ esp_err_t jr_imu_read(jr_imu_t *out);
  */
 bool jr_imu_tilt_read(int *gx_mg, int *gy_mg);
 
+/** Lock-free screen rotation input, same sensor axes and milli-g as tilt.
+ * Gain 1/3 at 100 Hz, direct samples at rest. False on shake, failed reads,
+ * no sample for 180 ms, or a stopped sampler. Outputs stay unchanged on false. */
+bool jr_imu_rotation_read(int *gx_mg, int *gy_mg);
+
 /** @brief True once a QMI8658 has answered WHO_AM_I. */
 bool jr_imu_present(void);
 

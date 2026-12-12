@@ -1079,6 +1079,13 @@ def cmd_crash(argv: list[str]) -> int:
         ap.add_argument("--elf", default=None, help="explicit path to jarvisrobot_v5.elf")
         parsed = ap.parse_args(argv[1:])
         data = get_json("/api/diag/crash")
+        print(f"Last reset={data.get('reset', '?')} rom={data.get('rom_reset', '?')}")
+        previous = data.get("previous")
+        if isinstance(previous, dict):
+            fields = ("uptime_ms", "phase", "capturing", "playing", "muted", "rx_frames",
+                      "audio_chunks", "cpu_mhz", "target_mhz", "rotation_deg", "imu_seq", "reef")
+            print("Last sample before reset  " + " ".join(
+                f"{key}={previous[key]}" for key in fields if key in previous))
         summary = data.get("summary")
         if not isinstance(summary, dict):
             print(f"No stored crash summary on device (reset={data.get('reset')}, "
@@ -1094,7 +1101,15 @@ def cmd_crash(argv: list[str]) -> int:
         ]
         if len(addrs) > 1 and addrs[0] == exc_pc and addrs[1] == exc_pc:
             del addrs[1]  # IDF may include the exception PC as the first frame.
-        print(f"Crash Summary (reset={data.get('reset')}):")
+        try:
+            health = get_json("/api/device/health", timeout=4)
+            running = str(health.get("fw", {}).get("elf_sha") or "")
+        except (OSError, ValueError, AttributeError):
+            running = ""
+        relation = _elf_relation(elf_sha, running)
+        print(f"Stored flash dump ({relation})")
+        if relation == "different build":
+            print("  The dump came from another image. It may predate this reset.")
         print(f"  task:   {summary.get('task')}  cause={summary.get('exc_cause')}  "
               f"pc={exc_pc}  vaddr={summary.get('exc_vaddr')}")
         if summary.get("panic_reason"):

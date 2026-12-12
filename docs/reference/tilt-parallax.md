@@ -14,8 +14,9 @@
 **[2026-11-10] The shape: neutral is wherever it is held**
 `components/jr_display/include/jr_display/tilt.h`. Once a frame the render task gives `jr_tilt_step` the reading and the frame's dt. The neutral pose (`cx_q8`, `cy_q8`, milli-g x 256) eases toward the reading with tau 3000 ms (`dt / (tau + dt)`, the `hud_light_ease` form, never overshoots); the offset is `reading - neutral`; inside +-12 mg the output is exactly 0 (about 0.7 degree, so a still device never shimmers); beyond it the dead zone is subtracted and the result is scaled so 350 mg past the dead zone reads +-256 and clamps there. Output unit: -256..+256, where 256 is the clamp, whatever the sensor unit was. A step of 150 mg reads about 100 on its first frame and is back to exactly 0 in about 8 s (150 * e^(-t/3) falls under the 12 mg dead zone at 7.6 s). A gap over 1000 ms between steps, or a missing source, reseeds the neutral at the current pose, so coming back to the dial starts at rest. Integer maths only: the truncating ease stalls within 0.3 mg of the pose, 40 times inside the dead zone, so ten minutes of a held pose never drifts (`test_tilt_no_drift_in_ten_minutes`).
 
-**[2026-11-10] The wiring: a source function, asked once a frame, only on CELESTIAL**
-`main/main.c:59` `tilt_source()` is the only place the two meet; it reads `jr_imu_tilt_read` and applies `JR_TILT_IMU_X_SIGN/Y_SIGN` (`main.c:53`), registered with `jr_display_set_tilt_source` (`main.c:4517`). The display calls it from `tilt_tick` (`components/jr_display/src/jr_display.c:4163`, called from `overlay_fade_tick` beside `light_tick`, `jr_display.c:1428`) only while `s_style_shown` is CELESTIAL, the panel is lit (`s_panel_off & 3 == 0`) and the render fps is the awake cadence. Any other screen resets the shaper and never calls the source, so the sensor is not a display input elsewhere and `jr_mood` and the stillness rules are untouched: nothing here feeds back into wake or sleep. The shaped lean reaches the dial as `hud_watch_t.tilt_x/tilt_y` (`jr_display.h`/`hud_render.h`), and one packed word (`s_tilt_word`, `jr_display.c:4156`, same x/y layout) feeds `GET /api/display` as `"tilt":[x,y]` (`main/http_routes.c`, after the `light` object; the buffer grew from 1280 to 1408 bytes because the response was already close to its old size).
+**[2026-12-12] Board axes and the glass**
+
+The [1.75C schematic, sheet 2](https://files.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.75C/ESP32-S3-Touch-AMOLED-1.75C-schematic.pdf#page=2) shows +X pointing up and +Y left with USB at the bottom. The [panel transform](../../main/main.c#L44) maps the sensor pair to screen coordinates (-Y, -X) for tilt, lighting and rotation. The tilt shaper still feeds the dial independently of the rotation filter.
 
 **[2026-11-10] What is drawn: a foreground of 14 stars that are not in the dial art**
 The first cut slid CELESTIAL's twinkle glints by depth and failed on the glass: the dial art carries hundreds of baked stars, so a two-pixel glint moving 1 to 6 px among them read as nothing, and a glint detached from its baked star is wrong in itself. The glints are back to being pinned to their baked stars (`hud_celestial_twinkle` is the original function). The parallax is a separate drawn layer, `hud_celestial_foreground` (`components/jr_display/src/hud_render.c:2487-2640`): 14 four-point sparkles at positions that are in no baked star, chosen from the dial art (`s_fg`, `hud_render.c:2514`): off the hub, the hour beads and the bars at 12, and clear of the constellations. The baked field is the far sky and these are the near ones; the depth is the contrast between a still background and moving foreground.
@@ -46,7 +47,7 @@ Host callgrind over the preview (celestial, 365 frames at 24 fps, stand-in dials
 | `components/jr_display/include/jr_display/tilt.h` | The pure shaper, its constants and the diag word. |
 | `components/jr_display/src/jr_display.c:1428, 4156-4178` | Where the display asks, and the gates. |
 | `components/jr_display/src/hud_render.c:2487-2640` | The foreground layer: table, depths, position, draw. |
-| `main/main.c:53-66, 4517` | The only wiring between sensor and display, and the axis signs. |
+| [Panel transform](../../main/main.c#L44) | Shared board mapping for tilt, light and roll. |
 | `components/jr_display/tests/test_hud_render.c` (`test_tilt_*`, `test_fg_depths_travel_and_guards`, `test_fg_is_antialiased_at_sixteenth_pixels`, `test_fg_changes_only_its_pixels_and_gates`) | Shaper and frame tests. |
 | `components/jr_display/tests/test_shell.c` (`test_tilt_word_layout_is_pinned`, `test_tilt_is_read_only_on_a_lit_awake_celestial`) | The word's layout and the gates. |
 
@@ -54,7 +55,6 @@ Host callgrind over the preview (celestial, 365 frames at 24 fps, stand-in dials
 
 ## Open questions
 
-- Axis signs, never judged on the glass. `JR_TILT_IMU_X_SIGN (+1)` and `JR_TILT_IMU_Y_SIGN (-1)` copy the light's mapping (IMU +y toward 12 o'clock, IMU +x assumed toward 3 o'clock, `main.c:39-46`), which is itself unverified for X. The stars slide by +lean, that is toward where the change of UP points on the glass; whether that feels like a window onto a sky or like the sky stuck to the glass is a taste for the device. Flip both signs to reverse it.
 - Is 350 mg past the dead zone (about 20 degrees) the right full lean for a wrist turn, and is 3 s the right re-centre? Both are one constant in `tilt.h`.
 - Is the 80 ms low-pass enough to hide hand tremor at 24 fps, or does a far star shimmer at its 4 px travel?
 - Sizes, travels and colours are tuned in the host preview against the stand-in dial art, not on the AMOLED: judge the near stars' 10 px arms and the breathing on the glass.

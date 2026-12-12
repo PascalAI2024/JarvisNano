@@ -14,6 +14,8 @@ typedef void (*gfx_flush_cb_t)(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
 typedef struct {
     uint16_t h_res, v_res;
     gfx_flush_cb_t flush_cb;
+    bool (*stage_cb)(gfx_disp_t *, int, int, void *);
+    bool (*reuse_cb)(void);
     void *update_cb;
     void *user_data;
     struct { bool swap; bool buff_dma; bool buff_spiram; bool double_buffer; } flags;

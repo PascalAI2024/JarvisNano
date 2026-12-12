@@ -6,6 +6,39 @@
 
 ---
 
+## Reading a restart
+
+| Evidence | What it tells you |
+| --- | --- |
+| `reset` and `rom_reset` | ESP-IDF classification and the raw CPU 0 reset code for this boot |
+| `previous` | Last intact voice task sample before a panic or watchdog, when RTC memory survives |
+| `summary.elf_sha` | Which binary produced the flash dump. Compare with `fw.elf_sha` from health before attributing an error |
+
+The [voice loop](../../main/main.c#L4607) records its phase, counters, microphone
+and playback flags, CPU gears, IMU sequence, screen angle and Reef state.
+The [two RTC slots](../../main/http_routes.c#L1066) use 80 bytes in total.
+The newer intact sample wins. Boot discards both slots after reading, ignores
+samples from other builds and returns `null` when there is no usable sample.
+There are no audio samples, transcripts or flash writes in this path.
+
+A sample describes recent activity. It cannot identify the interrupted
+instruction. An [interrupt watchdog](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/system/wdts.html#interrupt-watchdog-timer-iwdt)
+can reset the chip before a fresh dump reaches flash. A previous dump may
+even have the same build ID. Save the reset report before rebooting again.
+
+### 2026-12-12 on-device check
+
+| Check | Result |
+| --- | --- |
+| Before update | `int_wdt` during reported speech. The stored 34,596-byte dump came from a different image. No matching backtrace. |
+| After OTA | `sw`, ROM code 12, `previous` null. The running image matched the build and passed validation. |
+| Home and Reef under load | Three synthetic echo cancellation and wake-word runs per scene during rotation. No reset or display transfer error. |
+
+The stress check used `POST /api/diag/voiceperf?bench=1` during the
+[rotation preview](display-emote-gfx.md#2026-12-12--continuous-rotation).
+Microphone capture remained off. This check covers concurrent rendering and
+audio processing only. The live conversation failure remains unconfirmed.
+
 ## Routes
 
 | Route | Auth | Result |
@@ -15,7 +48,7 @@
 | `GET /api/diag/coredump.bin` | agent auth, read-only | raw stored image, 4 KB chunks; 404 when absent |
 | `POST /api/diag/crash?clear=1` | agent auth + `X-JarvisNano-Control: 1` | `esp_core_dump_image_erase()` |
 
-`/api/diag/crash` keys: `reset`, `dump_present`, `dump_valid`, `dump_bytes`, `summary`. `summary` is `null` without a valid dump, else: `task`, `exc_pc`, `exc_cause`, `exc_vaddr`, `elf_sha`, `version`, `bt_corrupted`, `bt_depth`, `bt` (hex strings, at most 16).
+`/api/diag/crash` keys: `reset`, `rom_reset`, `previous`, `dump_present`, `dump_valid`, `dump_bytes`, `summary`. `summary` is `null` without a valid dump, else: `task`, `exc_pc`, `exc_cause`, `exc_vaddr`, `elf_sha`, `version`, `bt_corrupted`, `bt_depth`, `bt` (hex strings, at most 16).
 
 Reset names: poweron, ext, sw, panic, int_wdt, task_wdt, wdt, deepsleep, brownout, sdio, usb, jtag, unknown.
 
@@ -23,7 +56,7 @@ Host side: `scripts/jarvisctl.py crash` (summary), `crash dump [out.bin]` (raw i
 
 ## Turning a backtrace into lines
 
-Run `python scripts/jarvisctl.py crash decode` first. It checks the reported SHA prefix against the contents of archived ELF files and the local build. If the prefix is ambiguous, pass `--elf PATH` for the exact build. A **different build** label in a flight report means the dump belongs to another firmware image. It survives a successful update.
+Run `python scripts/jarvisctl.py crash decode` first. It prints the last reset and any retained sample separately from the dump, then compares the dump with the running image if health is available. It checks the reported SHA prefix against the contents of archived ELF files and the local build. If the prefix is ambiguous, pass `--elf PATH` for the exact build. A **different build** label in a flight report means the dump belongs to another firmware image. It survives a successful update.
 
 Use the ELF from the exact build that crashed. Compare `elf_sha` with the prefix of the build's `esp_app_desc` ELF SHA. Another build can produce plausible but wrong line numbers. Run the command below in the matching IDF image, currently `espressif/idf:v5.5.6`.
 

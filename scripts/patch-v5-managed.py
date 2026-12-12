@@ -264,6 +264,148 @@ static void gfx_render_wait_flush(gfx_disp_t *disp, uint32_t sent)
 )
 
 
+# Apply separately so a checkout with PIPE_EDITS already installed upgrades too.
+WAKE_MARKER = "JarvisNano v5: recheck DMA completion after a missed wake"
+WAKE_EDITS = (
+    (
+        GFX_SRC / "gfx_render.c",
+        """        xEventGroupWaitBits(disp->event_group, WAIT_FLUSH_DONE, pdTRUE, pdFALSE, portMAX_DELAY);
+""",
+        f"""        /* {WAKE_MARKER}. The ISR
+         * increments flush_done before posting the wake via the FreeRTOS
+         * timer queue. A full queue can drop that wake. Poll again on
+         * timeout, never release a buffer on elapsed time alone. */
+        xEventGroupWaitBits(disp->event_group, WAIT_FLUSH_DONE, pdTRUE, pdFALSE,
+                            pdMS_TO_TICKS(50) + 1U);
+""",
+    ),
+)
+
+
+STAGE_MARKER = "JarvisNano v5: optional full-frame staging"
+STAGE_EDITS = (
+    (
+        GFX_CORE_H.with_name("gfx_disp.h"),
+        "} gfx_disp_config_t;\n",
+        f"""    /* {STAGE_MARKER}. A NULL pixels probe once per
+     * dirty frame selects staging. Consume each full-width [y1,y2) strip
+     * synchronously, then supply all output pixels in flush_cb. */
+    bool (*stage_cb)(gfx_disp_t *disp, int y1, int y2, void *pixels);
+}} gfx_disp_config_t;
+""",
+    ),
+    (
+        GFX_SRC / "gfx_disp_priv.h",
+        "    gfx_disp_flush_cb_t flush_cb;\n",
+        f"""    gfx_disp_flush_cb_t flush_cb;
+    /* {STAGE_MARKER}. Render task only. */
+    bool (*stage_cb)(gfx_disp_t *disp, int y1, int y2, void *pixels);
+    enum {{ GFX_PASS_NORMAL, GFX_PASS_STAGE, GFX_PASS_PRESENT }} render_pass;
+""",
+    ),
+    (
+        GFX_SRC / "gfx_disp.c",
+        "    new_disp->flush_cb = cfg->flush_cb;\n",
+        f"""    new_disp->flush_cb = cfg->flush_cb;
+    /* {STAGE_MARKER} */
+    new_disp->stage_cb = cfg->stage_cb;
+""",
+    ),
+    (
+        GFX_SRC / "gfx_render.c",
+        """        gfx_sw_blend_fill(buf_act, \\
+                          disp->flags.swap ? __builtin_bswap16(disp->bg_color.full) : disp->bg_color.full, \\
+                          disp->buf_pixels);
+        gfx_render_draw_child_objects(disp, x1, y1, x2, y2, buf_act);
+
+        if (flush_cb) {
+""",
+        """        if (disp->render_pass != GFX_PASS_PRESENT) {
+            gfx_sw_blend_fill(buf_act,
+                              disp->flags.swap ? __builtin_bswap16(disp->bg_color.full) : disp->bg_color.full,
+                              disp->buf_pixels);
+            gfx_render_draw_child_objects(disp, x1, y1, x2, y2, buf_act);
+        }
+
+        if (disp->render_pass == GFX_PASS_STAGE) {
+            (void)disp->stage_cb(disp, y1, y2, buf_act);
+        } else if (flush_cb) {
+""",
+    ),
+    (
+        GFX_SRC / "gfx_render.c",
+        """    uint32_t rendered_blocks = 0;
+
+    if (disp == NULL) {
+        return 0;
+    }
+""",
+        f"""    uint32_t rendered_blocks = 0;
+
+    if (disp == NULL) {{
+        return 0;
+    }}
+
+    /* {STAGE_MARKER}. The last frame drained its
+     * DMA before returning. Reuse the current buffer as scratch without
+     * swapping or signalling, then present via the normal DMA pipeline.
+     * A transform can sample pixels outside any given dirty area. */
+    if (disp->dirty_count && disp->stage_cb && disp->stage_cb(disp, 0, 0, NULL)) {{
+        gfx_area_t full = {{ .x1 = 0, .y1 = 0,
+                            .x2 = (int)disp->h_res - 1, .y2 = (int)disp->v_res - 1 }};
+        disp->render_pass = GFX_PASS_STAGE;
+        (void)gfx_render_part_area(disp, &full, 0, 0);
+        disp->render_pass = GFX_PASS_PRESENT;
+        rendered_blocks = gfx_render_part_area(disp, &full, 0, 0);
+        disp->render_pass = GFX_PASS_NORMAL;
+        gfx_render_wait_flush(disp, disp->flush_sent);
+        return rendered_blocks;
+    }}
+""",
+    ),
+)
+
+
+# Keep STAGE_EDITS intact: an already staged managed tree and a freshly
+# resolved one reach exactly the same anchors here.
+REUSE_MARKER = "JarvisNano v5: reuse staged source"
+REUSE_FIELD = "    bool (*stage_cb)(gfx_disp_t *disp, int y1, int y2, void *pixels);\n"
+REUSE_EDITS = (
+    *(
+        (
+            path,
+            REUSE_FIELD,
+            REUSE_FIELD + f"""    /* {REUSE_MARKER}. Called once after a positive probe.
+     * True skips all source strips. Finalize the transform here and
+     * supply the complete output in flush_cb using the retained source. */
+    bool (*reuse_cb)(void);
+""",
+        )
+        for path in (GFX_CORE_H.with_name("gfx_disp.h"), GFX_SRC / "gfx_disp_priv.h")
+    ),
+    (
+        GFX_SRC / "gfx_disp.c",
+        "    new_disp->stage_cb = cfg->stage_cb;\n",
+        f"""    new_disp->stage_cb = cfg->stage_cb;
+    /* {REUSE_MARKER} */
+    new_disp->reuse_cb = cfg->reuse_cb;
+""",
+    ),
+    (
+        GFX_SRC / "gfx_render.c",
+        """        disp->render_pass = GFX_PASS_STAGE;
+        (void)gfx_render_part_area(disp, &full, 0, 0);
+""",
+        f"""        /* {REUSE_MARKER}. Presentation still submits every strip. */
+        if (!disp->reuse_cb || !disp->reuse_cb()) {{
+            disp->render_pass = GFX_PASS_STAGE;
+            (void)gfx_render_part_area(disp, &full, 0, 0);
+        }}
+""",
+    ),
+)
+
+
 YIELD_MARKER = "JarvisNano v5: no tick floor on an overdue frame"
 YIELD_EDITS = (
     (
@@ -300,10 +442,60 @@ YIELD_EDITS = (
 )
 
 
+EAF_DECODER = GFX_SRC.parent / "lib" / "eaf" / "gfx_eaf_dec.c"
+EAF_MARKER = "JarvisNano v5: retain the current face on parser failure"
+EAF_ALLOC = "    entries = (eaf_frame_entry_t *)malloc(sizeof(eaf_frame_entry_t) * total_frames);\n"
+EAF_INVALIDATE = """    if (anim->is_playing) {
+        gfx_anim_stop(obj);
+    }
+
+    /* Invalidate the old animation */
+    gfx_obj_invalidate(obj);
+
+    if (anim->frame.header.width > 0) {
+        eaf_free_header(&anim->frame.header);
+        memset(&anim->frame.header, 0, sizeof(eaf_header_t));
+    }
+    anim->frame.frame_data = NULL;
+    anim->frame.frame_size = 0;
+
+"""
+EAF_EDITS = (
+    (
+        EAF_DECODER,
+        EAF_ALLOC,
+        EAF_ALLOC + f"""    /* {EAF_MARKER}. */
+    ESP_GOTO_ON_FALSE(entries != NULL, ESP_ERR_NO_MEM, err, TAG, "No mem for frame entries");
+""",
+    ),
+    (
+        GFX_ANIM,
+        EAF_INVALIDATE + """    eaf_format_handle_t new_desc;
+    eaf_init(src_data, src_len, &new_desc);
+    if (new_desc == NULL) {
+        ESP_LOGE(TAG, "Failed to initialize asset parser");
+        return ESP_FAIL;
+    }
+
+""",
+        f"""    /* {EAF_MARKER}. Decoder setup can return
+     * before it writes the output handle. Validate before stopping playback. */
+    eaf_format_handle_t new_desc = NULL;
+    esp_err_t parser_err = eaf_init(src_data, src_len, &new_desc);
+    if (parser_err != ESP_OK || new_desc == NULL) {{
+        ESP_LOGE(TAG, "Failed to initialize asset parser");
+        return parser_err != ESP_OK ? parser_err : ESP_FAIL;
+    }}
+
+""" + EAF_INVALIDATE,
+    ),
+)
+
+
 CLEAR_MARKER = "JarvisNano v5: transparent decodes as black"
 CLEAR_EDITS = (
     (
-        GFX_SRC.parent / "lib" / "eaf" / "gfx_eaf_dec.c",
+        EAF_DECODER,
         """                    gfx_color_t eaf_color;
                     eaf_palette_get_color(&frame_header, index, swap_bytes, &eaf_color);
 """,
@@ -532,9 +724,17 @@ def main() -> int:
 
     patch_group(PIPE_MARKER, PIPE_EDITS, "gfx pipelined strip flush",
                 args.check, changed, missing)
+    patch_group(WAKE_MARKER, WAKE_EDITS, "gfx DMA wake recovery",
+                args.check, changed, missing)
+    patch_group(STAGE_MARKER, STAGE_EDITS, "gfx optional full-frame staging",
+                args.check, changed, missing)
+    patch_group(REUSE_MARKER, REUSE_EDITS, "gfx reuse staged source",
+                args.check, changed, missing)
     patch_group(YIELD_MARKER, YIELD_EDITS, "gfx no tick floor on an overdue frame",
                 args.check, changed, missing)
     patch_group(CLEAR_MARKER, CLEAR_EDITS, "eaf transparent decodes as black",
+                args.check, changed, missing)
+    patch_group(EAF_MARKER, EAF_EDITS, "eaf parser allocation recovery",
                 args.check, changed, missing)
     patch_group(CODEC_RMW_MARKER, CODEC_RMW_EDITS, "codec failed read never writes",
                 args.check, changed, missing)

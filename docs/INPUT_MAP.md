@@ -117,9 +117,11 @@ Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers
 | **Shake** (2 polls, 1.5 s cooldown) | Dismiss a ringing timer, cancel the active voice turn or stir bubbles in the open aquarium, in that order. |
 | **Lift after rest** | Weather glance (8 s) while awake/resting; wakes the ESP32-S3 from deep sleep via QMI8658 Wake-on-Motion (`INT1 → GPIO21`). |
 | **Tilt** | Scroll one page at a time in Apps. Elsewhere, tilt shifts the Home wave and rings, watch reflections, stars and aquarium scenery. |
-| **Turn the case** | Stand the Nano on another edge for about half a second. The picture turns in 90° steps. Laying it flat, balancing it diagonally or shaking it keeps the last clear direction. |
+| **Turn the case** | Hold the screen towards you and roll the case. The picture follows continuously through diagonals. Laying it flat or shaking it holds the last reliable direction. |
 
-Swipe from the top **as you see it**. Each touch keeps its starting orientation until you lift your finger. The paired mirror stays upright. Check `display.rotation_deg` in `/api/cockpit` for the angle applied to the physical glass.
+Swipe from the top **as you see it**. The picture holds steady during a drag and follows the case again when you lift your finger. The paired mirror stays upright.
+
+Check `display.rotation_deg` in `/api/cockpit` for the angle applied to the physical glass. A paired POST to `/api/display/test?pattern=rotation` runs a six-second display sweep and returns to the starting angle. This tests the renderer independently of the motion sensor.
 
 ---
 

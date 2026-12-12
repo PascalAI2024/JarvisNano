@@ -300,10 +300,16 @@ void jr_display_set_light(int gx_mg, int gy_mg, bool valid);
 typedef bool (*jr_display_tilt_fn_t)(int *x_mg, int *y_mg);
 void jr_display_set_tilt_source(jr_display_tilt_fn_t fn);
 
-/* Feed the raw UP vector in physical glass coordinates (+x right, +y down).
- * Touch and tilt use the applied clockwise quarter-turns, never a candidate. */
+/* The owner supplies the motion gate and wakes a parked watch. While
+ * rendering we sample the fast physical UP vector (+x right, +y down).
+ * Touch uses the applied clockwise angle. Only Apps needs a quadrant. */
+void jr_display_set_orientation_source(jr_display_tilt_fn_t fn);
 void jr_display_orientation_sample(uint32_t now, bool valid, int x_mg, int y_mg);
+bool jr_display_rotation_active(void);
+uint16_t jr_display_rotation_q16(void);
 uint8_t jr_display_rotation(void);
+/* One six-second display-only sweep. No changes to IMU or saved settings. */
+bool jr_display_rotation_preview(void);
 
 /* Genuine idle DREAM intent. Local foreground/OTA guards still win. This
  * publishes a packed bit; panel work remains on the presenter/render tasks.
