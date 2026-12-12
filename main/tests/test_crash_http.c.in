@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// Exercise the real crash route against a bounded, synthetic flash partition.
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int esp_err_t;
+enum { ESP_OK = 0, ESP_FAIL = -1 };
+typedef struct { size_t address, size; } esp_partition_t;
+typedef struct { uint32_t padding[2]; char ucDummy7[16]; } StaticTask_t;
+typedef struct {
+    char exc_task[16], app_elf_sha256[66];
+    uint32_t core_dump_version, exc_pc, exc_tcb;
+    struct { uint32_t exc_cause, exc_vaddr; } ex_info;
+    struct { uint32_t bt[16], depth; bool corrupted; } exc_bt_info;
+} esp_core_dump_summary_t;
+
+static uint8_t image[320];
+static esp_partition_t mock_part = { .size = sizeof image };
+static const char *mode;
+static unsigned summaries, reasons, reads;
+#define esp_partition_find_first(type, subtype, label) (&mock_part)
+static esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *out, size_t len)
+{
+    assert(p == &mock_part && off <= sizeof image && len <= sizeof image - off);
+    ++reads;
+    memcpy(out, image + off, len);
+    return ESP_OK;
+}
+static esp_err_t esp_core_dump_image_get(size_t *addr, size_t *size)
+{
+    if (!strcmp(mode, "absent")) return ESP_FAIL;
+    *addr = mock_part.address;
+    *size = !strcmp(mode, "zero") ? 0 : mock_part.size;
+    return ESP_OK;
+}
+static esp_err_t esp_core_dump_image_check(void)
+{
+    return !strcmp(mode, "invalid") ? ESP_FAIL : ESP_OK;
+}
+static esp_err_t esp_core_dump_get_summary(esp_core_dump_summary_t *s)
+{
+    ++summaries;
+    if (strcmp(mode, "empty")) {
+        strcpy(s->exc_task, "mapped");
+        s->exc_pc = 0x42001111;
+    }
+    return ESP_OK;
+}
+static esp_err_t esp_core_dump_get_panic_reason(char *out, size_t n)
+{
+    ++reasons;
+    snprintf(out, n, "idf");
+    return ESP_OK;
+}
+
+typedef struct { char body[2048]; } httpd_req_t;
+#define heap_caps_malloc(n, caps) malloc(n)
+#define heap_caps_calloc(n, size, caps) calloc(n, size)
+#define heap_caps_free free
+#define agent_require_auth(req) ((req) != NULL)
+#define reset_reason_name(reason) "panic"
+#define jr_power_boot_status(on, off) ESP_OK
+#define httpd_resp_send_err(req, status, msg) abort()
+#define httpd_resp_set_type(req, type) assert(!strcmp(type, "application/json"))
+#define httpd_resp_set_hdr(req, key, val) assert(!strcmp(key, "Cache-Control") && !strcmp(val, "no-store"))
+static void httpd_resp_send(httpd_req_t *req, const char *buf, size_t n)
+{
+    assert(n < sizeof req->body);
+    memcpy(req->body, buf, n);
+    req->body[n] = '\0';
+}
+
+__PRODUCTION_HANDLER__
+
+// IDF header + ELF with PT_NOTE (panic and PRSTATUS) and PT_LOAD (task).
+typedef struct {
+    uint8_t prefix[24];
+    jr_elf32_ehdr_t elf;
+    jr_elf32_phdr_t ph[2];
+    jr_elf32_note_t panic;
+    char reason[4];
+    jr_elf32_note_t status;
+    uint32_t regs[19];
+    StaticTask_t task;
+} fixture_t;
+#define ELF_OFFSET(field) (offsetof(fixture_t, field) - offsetof(fixture_t, elf))
+
+int main(int argc, char **argv)
+{
+    assert(argc == 3);
+    mock_part.address = strtoul(argv[1], NULL, 0);
+    mode = argv[2];
+    fixture_t dump = {
+        .elf = { .e_ident = {0x7f, 'E', 'L', 'F'}, .e_phoff = ELF_OFFSET(ph),
+                 .e_phnum = 2, .e_phentsize = sizeof(jr_elf32_phdr_t) },
+        .ph = {
+            { .p_type = 4, .p_offset = ELF_OFFSET(panic),
+              .p_filesz = ELF_OFFSET(task) - ELF_OFFSET(panic) },
+            { .p_type = 1, .p_offset = ELF_OFFSET(task),
+              .p_vaddr = 0x3fc81234, .p_filesz = sizeof(StaticTask_t) },
+        },
+        .panic = { .n_type = 679, .n_descsz = 4 }, .reason = "elf",
+        .status = { .n_type = 1, .n_descsz = 76 },
+        .regs = { [6] = 0x3fc81234, [18] = 0x42001234 },
+        .task = { .ucDummy7 = "render" },
+    };
+    if (!strcmp(mode, "truncated")) dump.elf.e_phnum = 20;
+    if (strcmp(mode, "broken")) memcpy(image, &dump, sizeof dump);
+    httpd_req_t req = {0};
+    assert(crash_get_handler(&req) == ESP_OK);
+    printf("%u %u %u\n%s\n", summaries, reasons, (unsigned)(reads != 0), req.body);
+    return 0;
+}

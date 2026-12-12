@@ -148,6 +148,27 @@ Investigate rising `flush_errors` or a steadily shrinking internal memory block.
 The board probe measures the panel pulse rate separately. Check the glass for
 tearing and brightness.
 
+![Zen Koi with six fish on USB at 240 MHz. Render rate rose from 8.16 to 8.97 FPS. No new intervals reached 200 ms.](evidence/zen-koi-pacing-2026-12-12.svg)
+
+<details>
+<summary>Reproduce the six-fish comparison</summary>
+
+Use the 1.75C on USB at 240 MHz, privacy muted. Open **Zen Koi** with
+six elder fish. Let the scene settle, then run
+`python3 scripts/jarvisctl.py doctor --watch 12 --json` three times per build.
+Keep the mirror off and leave the tank untouched during each run.
+
+| Firmware ELF prefix | Run 1 | Run 2 | Run 3 | Total frames / elapsed time |
+|---|---:|---:|---:|---:|
+| `847974b24` | 99 / 12.067 s | 98 / 12.031 s | 98 / 12.041 s | 295 / 36.139 s |
+| `b73cf054a` | 108 / 12.101 s | 109 / 12.068 s | 108 / 12.075 s | 325 / 36.244 s |
+
+The rate uses total frames divided by total elapsed seconds. Both builds
+recorded zero panel sync timeouts and zero flush errors. Only the second
+build counted gaps of 200 ms or longer. Shorter hitches remain possible.
+
+</details>
+
 ### Input proof
 
 Keep `jarvisctl gestures 80` visible while exercising:

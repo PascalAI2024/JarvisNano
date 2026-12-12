@@ -28,6 +28,7 @@
 #   jr_main_shell_tests       main/tests/                   production input routing
 #   jr_charge_http_tests      main/tests/                   actual paired charge handler
 #   jr_display_http_tests     main/tests/                   actual transfer timing JSON
+#   jr_crash_http_tests       main/tests/                   crash JSON and flash map limits
 #   jr_aquarium_http_tests    main/tests/                   paired feeding and mirror coordinates
 #   jr_companion_main_tests   main/tests/                   actual companion orchestration
 #   jr_companion_integration_tests main/tests/              orchestration to actual renderer
@@ -211,6 +212,7 @@ run_c_suites() {
     run_main_shell_suite
     run_charge_http_suite
     run_production_python_c_suite jr_display_http_tests main/tests/test_display_http.py
+    run_production_python_c_suite jr_crash_http_tests main/tests/test_crash_http.py
     run_production_python_c_suite jr_aquarium_http_tests main/tests/test_aquarium_http.py
     run_production_python_c_suite jr_companion_main_tests main/tests/test_companion_main.py
     run_production_python_c_suite jr_companion_integration_tests main/tests/test_companion_integration.py
