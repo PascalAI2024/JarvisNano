@@ -15,6 +15,54 @@ static unsigned checks, failures;
     } \
 } while (0)
 
+static void test_talk_turn(void)
+{
+    jr_talk_state_t s = {0};
+    CHECK(jr_talk_step(&s, 0, JR_TALK_READY, false) == JR_TALK_OFF);
+    CHECK(jr_talk_step(&s, 90000, JR_TALK_READY, false) == JR_TALK_OFF);
+    CHECK(jr_talk_step(&s, 90100, JR_TALK_LISTENING, false) == JR_TALK_LISTENING);
+    CHECK(jr_talk_step(&s, 93000, JR_TALK_LISTENING, false) == JR_TALK_LISTENING);
+    CHECK(jr_talk_step(&s, 93032, JR_TALK_READY, true) == JR_TALK_THINKING);
+    CHECK(jr_talk_step(&s, 98000, JR_TALK_READY, true) == JR_TALK_THINKING);
+    CHECK(jr_talk_step(&s, 98032, JR_TALK_READY, false) == JR_TALK_THINKING);
+    CHECK(jr_talk_step(&s, 98064, JR_TALK_SPEAKING, false) == JR_TALK_SPEAKING);
+    CHECK(jr_talk_step(&s, 110000, JR_TALK_SPEAKING, false) == JR_TALK_SPEAKING);
+    CHECK(jr_talk_step(&s, 110032, JR_TALK_READY, false) == JR_TALK_READY);
+    CHECK(jr_talk_step(&s, 112999, JR_TALK_READY, false) == JR_TALK_READY);
+    CHECK(jr_talk_step(&s, 113000, JR_TALK_READY, false) == JR_TALK_OFF);
+}
+
+static void test_talk_interruptions(void)
+{
+    jr_talk_state_t s = {0};
+    /* A text turn can start directly at Thinking. A tap or a spoken
+     * interruption takes effect immediately, even during an old wait. */
+    CHECK(jr_talk_step(&s, 10, JR_TALK_THINKING, false) == JR_TALK_THINKING);
+    CHECK(jr_talk_step(&s, 20, JR_TALK_SPEAKING, true) == JR_TALK_SPEAKING);
+    CHECK(jr_talk_step(&s, 30, JR_TALK_READY, true) == JR_TALK_READY);
+    CHECK(jr_talk_step(&s, 40, JR_TALK_LISTENING, true) == JR_TALK_LISTENING);
+    CHECK(jr_talk_step(&s, 50, JR_TALK_READY, true) == JR_TALK_THINKING);
+    CHECK(jr_talk_step(&s, 60, JR_TALK_LISTENING, true) == JR_TALK_LISTENING);
+    CHECK(jr_talk_step(&s, 70, JR_TALK_OFF, true) == JR_TALK_OFF);
+    CHECK(jr_talk_step(&s, 80, JR_TALK_READY, true) == JR_TALK_OFF);
+    CHECK(jr_talk_step(&s, 90, JR_TALK_SPEAKING, false) == JR_TALK_SPEAKING);
+    CHECK(jr_talk_step(&s, 100, JR_TALK_OFF, false) == JR_TALK_OFF);
+    CHECK(jr_talk_step(&s, 110, JR_TALK_READY, false) == JR_TALK_OFF);
+}
+
+static void test_talk_short_speech_wrap(void)
+{
+    jr_talk_state_t s = {0};
+    const uint32_t start = UINT32_MAX - 499U;
+    CHECK(jr_talk_step(&s, start, JR_TALK_LISTENING, false) == JR_TALK_LISTENING);
+    CHECK(jr_talk_step(&s, 0, JR_TALK_READY, false) == JR_TALK_THINKING);
+    CHECK(jr_talk_step(&s, 699, JR_TALK_READY, false) == JR_TALK_THINKING);
+    CHECK(jr_talk_step(&s, 700, JR_TALK_READY, false) == JR_TALK_READY);
+    CHECK(jr_talk_step(&s, 2500, JR_TALK_READY, false) == JR_TALK_OFF);
+    CHECK(jr_talk_step(&s, start, JR_TALK_READY, false) == JR_TALK_OFF);
+    CHECK(jr_talk_step(NULL, start, JR_TALK_LISTENING, false) == JR_TALK_OFF);
+}
+
 static jr_companion_input_t input_default(jr_companion_mode_t mode)
 {
     const jr_companion_input_t input = {
@@ -341,6 +389,9 @@ static void test_sparse_equality(void)
 
 int main(void)
 {
+    test_talk_turn();
+    test_talk_interruptions();
+    test_talk_short_speech_wrap();
     test_policy();
     test_clock_and_night();
     test_future_item();

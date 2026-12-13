@@ -50,6 +50,8 @@ Touch thresholds (`components/jr_hal/src/input_touch.c`): tap/hold drift slop = 
 | **Vertical slide (↑ / ↓)** | Down selects the next ring screen, up the previous. Either direction closes the shade. | Slide up to raise volume on the left (`x ≤ 232`) or brightness on the right by 5. Slide down to lower it. |
 | **Horizontal swipe (← / →)** | On WATCH, step through all 10 dials. Other ring screens open Nano Reef on left swipe or show WATCH for 10 s on right swipe. On the shade, change volume by ±10. | Same horizontal gesture. |
 
+**[Talk](TOUR.md#talk-mode).** Tap the character during a reply to interrupt. Hold the centre to mute. Taps and swipes on the face stay with Talk, even if your finger lifts after the previous screen returns. Wait for the app to reappear before using its controls.
+
 **Apps.** On Home, tap **Apps** while muted, idle or waiting between voice turns. An active conversation, timer or stopwatch can take its place. Swipe up to advance, down to go back, or sideways to close. Tap **Close** for the same exit. Tap a row once to select it. The list ignores row taps while moving.
 
 | Page | Top | Middle | Bottom |
@@ -116,7 +118,7 @@ Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers
 | **Flip face-down** (~600 ms sustained) | Enter flip privacy mute. Six fresh face-up readings can clear **only** a flip-origin mute. Stale, duplicate or sideways readings interrupt the count. A manual mute stays in place. |
 | **Shake** (2 polls, 1.5 s cooldown) | Dismiss a ringing timer, cancel the active voice turn or stir bubbles in the open aquarium, in that order. |
 | **Lift after rest** | Weather glance (8 s) while awake/resting; wakes the ESP32-S3 from deep sleep via QMI8658 Wake-on-Motion (`INT1 → GPIO21`). |
-| **Tilt** | Scroll one page at a time in Apps. Elsewhere, tilt shifts the Home wave and rings, watch reflections, stars and aquarium scenery. |
+| **Tilt** | Scroll one page at a time while Apps is visible. Tilt also shifts the Home ring, watch reflections, stars and aquarium scenery. |
 
 **The screen stays fixed to the case.** In both Wi-Fi and Bluetooth modes, the edge opposite the USB port is always the top of the screen.
 
@@ -150,9 +152,10 @@ For normal use, the highest priority appears first.
 | **3** | **Commit ring** | An 850 ms inner-disc hold in progress cannot be stolen mid-hold. |
 | **4** | **Active Ask / Consent / Codex card** | Owns taps and choice arcs (`r223–231`); double-tap exits Codex lease but never steals a live local ask. |
 | **5** | **Ringing Timer** | Physical tap, shake, or PWR short dismisses the ringing alarm cleanly before normal screen actions run. |
-| **6** | **Apps or Nano Reef** | The visible screen owns taps and directional swipes. A physical hold still controls privacy. |
-| **7** | **Rim level arcs (`r ≥ 168`)** | Vertical slides control volume or brightness outside the top-edge pull gesture. |
-| **8** | **Ring & Shade navigation** | Spatial ring swipes, detail sheets, watch style stepping, and shade controls. |
+| **6** | **Talk** | A tap cuts off a spoken reply. Hidden controls ignore touches and launcher tilt. |
+| **7** | **Apps or Nano Reef** | The visible screen owns taps and directional swipes. A physical hold still controls privacy. |
+| **8** | **Rim level arcs (`r ≥ 168`)** | Vertical slides control volume or brightness outside the top-edge pull gesture. |
+| **9** | **Ring & Shade navigation** | Spatial ring swipes, detail sheets, watch style stepping, and shade controls. |
 
 ---
 

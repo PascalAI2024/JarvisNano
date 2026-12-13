@@ -83,14 +83,14 @@ static void home_title_rows(uint16_t *dst, int y1, int y2, bool swap, jr_face_t 
 {
     if (y1 >= 144 || y2 <= 52) return;
     const bool muted = env->privacy_muted || face == JR_FACE_MUTED;
-    const char *label = muted ? "MIC MUTED" : face == JR_FACE_LISTENING ? "LISTENING" :
+    const char *label = muted ? "MIC MUTED" : face == JR_FACE_LISTENING ? "READY" :
         face == JR_FACE_LINKING ? "CONNECTING" : face == JR_FACE_THINKING ? "THINKING" :
         face == JR_FACE_SPEAKING ? (playing ? "SPEAKING" : "REPLYING") :
         face == JR_FACE_ERROR ? "CHECK LINK" : "JARVIS";
     const uint16_t tint = muted ? 0xfe2b : face == JR_FACE_ERROR ? 0xfaca :
         face == JR_FACE_THINKING ? 0xcc7f : face == JR_FACE_LISTENING ? 0x4ff6 : 0x8ebf;
     sg_txt_t title, clock = {0}, battery = {0};
-    sg_txt_make(&title, GLASS_FONT_TEXT, label, (int)strlen(label), SP_CX, 112, 4, tint, strength);
+    sg_txt_make(&title, GLASS_FONT_TEXT, label, (int)strlen(label), SP_CX, 97, 4, tint, strength);
     uint32_t cw = __atomic_load_n(&s_clock_word, __ATOMIC_ACQUIRE);
 #ifdef ESP_PLATFORM
     if (!(cw & (1u << 16))) cw = s_home_wall_hhmm;

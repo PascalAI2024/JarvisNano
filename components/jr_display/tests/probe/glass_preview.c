@@ -14,9 +14,10 @@
  * 466x466 RGB888.
  *
  * What the host cannot do, and this stands in for:
- *   - the home face is a decoded EAF animation on the device; here the
+ *   - classic Home uses decoded EAF animation on the device; here the
  *     frames come from firmware/mascot/reactive/preview/rwave_*.png contact
- *     sheets cut by scripts/glass-preview.py into bg=DIR/face*.rgb565;
+ *     sheets cut by scripts/glass-preview.py into bg=DIR/face*.rgb565.
+ *     Auto Home with holo on and Talk render directly in the compositor;
  *   - the six baked dials are decoded EAFs; here they are the
  *     dial_*_preview.png files, as bg=DIR/dial_NAME.rgb565;
  *   - input is not routed through main.c (it does not link on the host). The
@@ -44,7 +45,9 @@
  *   set usb on|off        the charger (the rest face needs it for a nightstand)
  *   set rest nightstand|glance|dream|off   the rest face (main.c's companion_update), composed as panel_flush does
  *   set time HH MM | set night on|off   the clock shown, and the night flag of the rest face
- *   set face idle|listening|thinking|speaking|muted|error   present a face and clear the voice signal
+ *   set face idle|listening|thinking|speaking|muted|error   leave Talk and clear the voice signal
+ *   set talk listening|thinking|speaking|ready [KEY]   e.g. set talk speaking wink
+ *   set talk off          release Talk and cancel any reaction. Mute also cancels.
  *   set holo on|off       enable Voice wave on Home
  *   set apps 0|1|2|off    open a launcher page or close the menu
  *   set space weather     navigate to the Weather screen
@@ -230,12 +233,21 @@ static long s_recorded;
  * it handles a silent pre-roll, phrase breaks and the tail of the last word. */
 static uint8_t s_pv_peak;
 static int64_t s_pv_voice_ms;
+static jr_talk_mode_t s_pv_talk;
 
 static void pv_silence(jr_face_t face)
 {
     s_pv_peak = 0;
     jr_display_spectrum_set(NULL);
     display_present_cb(NULL, face, 0);
+}
+
+static void pv_end_talk(jr_face_t face)
+{
+    /* Cancel now even when the script starts a new turn before the next wait. */
+    s_pv_talk = JR_TALK_OFF;
+    jr_display_talk_set(JR_TALK_OFF, false, (uint32_t)(s_fake_us / 1000));
+    pv_silence(face);
 }
 
 static void pv_voice_tick(jr_face_t face, int64_t ms)
@@ -271,7 +283,9 @@ static void pv_voice_tick(jr_face_t face, int64_t ms)
 
 static void pv_env(void)
 {
-    if (s_mute && s_pv_peak) pv_silence((jr_face_t)diag_load(&s_display.requested_face));
+    if (s_mute && s_pv_talk != JR_TALK_OFF) {
+        pv_end_talk(JR_FACE_MUTED);
+    } else if (s_mute && s_pv_peak) pv_silence((jr_face_t)diag_load(&s_display.requested_face));
     jr_display_set_hud_env((uint8_t)s_batt, s_chg, s_mute, 0.0f, 0.0f);
     if (s_batt == 255) jr_display_power_set(255U, 0U, s_usb, false);
     else jr_display_power_set((uint8_t)s_batt, s_batt < 20 ? 3500U : 4020U, s_usb, s_chg);
@@ -399,6 +413,8 @@ static void pv_frame(int64_t t_us, bool record, uint16_t *fb)
      * the frame latch so the HUD sees the face main.c requested. */
     const jr_face_t requested = (jr_face_t)diag_load(&ctx->requested_face);
     pv_voice_tick(requested, ms);
+    /* A reaction can expire during a wait, just as it does in the voice loop. */
+    if (s_pv_talk != JR_TALK_OFF) jr_display_talk_set(s_pv_talk, true, (uint32_t)ms);
     jr_display_rest_voice_busy_set(requested == JR_FACE_LISTENING && s_pv_peak != 0);
     diag_store(&ctx->applied_face, dial == JR_FACE_COUNT ? requested : dial);
     uint16_t *dbuf = dial != JR_FACE_COUNT ? pv_dial(dial) : NULL;
@@ -503,7 +519,7 @@ static void pv_scene(const char *name)
     s_batt = sc->batt;
     s_chg = sc->charging;
     s_mute = sc->muted;
-    pv_silence(JR_FACE_IDLE);
+    pv_end_talk(JR_FACE_IDLE);
     s_pv_rest = JR_DISPLAY_REST_NONE;
     s_pv_peek = false;
     s_usb = true;
@@ -560,6 +576,44 @@ static bool pv_ota(const char *args)
         }
         jr_display_ota_set(state, percent, active, 1u - active, state != JR_DISPLAY_OTA_BLOCKED);
         printf("NOTE ota %s %u%% slot %u frame %ld\n", name, percent, active, s_recorded);
+        return true;
+    }
+    return false;
+}
+
+/* Drive the real Talk mailbox and voice lane. Issuing a reaction during
+ * speech leaves the current syllable (and any explicit set voice) intact. */
+static bool pv_talk(const char *args)
+{
+    if (!strcmp(args, "off")) {
+        pv_end_talk(s_mute ? JR_FACE_MUTED : JR_FACE_LISTENING);
+        return true;
+    }
+    static const struct {
+        const char *phase;
+        jr_talk_mode_t mode;
+        jr_face_t face;
+        uint8_t peak;
+    } phases[] = {
+        {"ready",     JR_TALK_READY,     JR_FACE_LISTENING, 0},
+        {"listening", JR_TALK_LISTENING, JR_FACE_LISTENING, 170},
+        {"thinking",  JR_TALK_THINKING,  JR_FACE_THINKING,  0},
+        {"speaking",  JR_TALK_SPEAKING,  JR_FACE_SPEAKING,  235},
+    };
+    char phase[16], key[32], extra;
+    const int n = sscanf(args, "%15s %31s %c", phase, key, &extra);
+    if (s_mute || n < 1 || n > 2) return false;
+    for (size_t i = 0; i < sizeof phases / sizeof phases[0]; ++i) {
+        if (strcmp(phase, phases[i].phase)) continue;
+        const jr_talk_mode_t mode = phases[i].mode;
+        const uint32_t ms = (uint32_t)(pv_t_of(s_frame) / 1000);
+        if (n == 2 && !jr_display_talk_react(key, ms, 5000U)) return false;
+        if (mode != s_pv_talk) {
+            pv_silence(phases[i].face);
+            s_pv_peak = phases[i].peak;
+            s_pv_voice_ms = -1;
+        }
+        s_pv_talk = mode;
         return true;
     }
     return false;
@@ -650,7 +704,7 @@ int main(int argc, char **argv)
         if (s_pv_face) s_pv_nface = (int)(bytes / (466L * 466L * 2L));
         if (s_pv_nface < 1) { free(s_pv_face); s_pv_face = NULL; }
     }
-    if (!s_pv_face) fprintf(stderr, "preview: no face.rgb565, the home face is black\n");
+    if (!s_pv_face) fprintf(stderr, "preview: no face.rgb565, classic EAF background is black\n");
     s_outf = fopen(outp, "wb");
     if (!s_outf) { fprintf(stderr, "cannot write %s\n", outp); return 2; }
 
@@ -708,6 +762,12 @@ int main(int argc, char **argv)
             sscanf(s->a, "%23s %95[^\n]", k, v);
             if (!strcmp(k, "battery")) { s_batt = atoi(v); pv_env(); }
             else if (!strcmp(k, "card") && pv_card(v)) continue;
+            else if (!strcmp(k, "talk")) {
+                if (!pv_talk(v)) {
+                    fprintf(stderr, "%s:%d: Talk requires an unmuted phase [expression key] or off\n", script, s->line);
+                    return 2;
+                }
+            }
             else if (!strcmp(k, "expression")) {
                 if (!pv_expression(v)) {
                     fprintf(stderr, "%s:%d: invalid expression or caption\n", script, s->line);
@@ -765,7 +825,7 @@ int main(int argc, char **argv)
                                   : !strcmp(v, "speaking") ? JR_FACE_SPEAKING
                                   : !strcmp(v, "muted") ? JR_FACE_MUTED
                                   : !strcmp(v, "error") ? JR_FACE_ERROR : JR_FACE_IDLE;
-                pv_silence(f);
+                pv_end_talk(f);
             }
             else if (!strcmp(k, "condition")) {
                 jr_display_weather_t w = s_weather[__atomic_load_n(&s_weather_slot, __ATOMIC_ACQUIRE) & 1u];
@@ -785,7 +845,7 @@ int main(int argc, char **argv)
     fclose(s_outf);
     printf("MARK %ld 0\n", s_recorded);
     if (s_pv_note_face || !s_pv_face)
-        printf("NOTE face: black (no face.rgb565)\n");
+        printf("NOTE face: black EAF background (no face.rgb565), procedural screens unaffected\n");
     else
         printf("NOTE face: contact sheets (%d idle frames), no EAF decode or binding delay\n", s_pv_nface);
     if (s_pv_note_dial)

@@ -1386,23 +1386,20 @@ static bool voice_expression_name(const char *json, char *name, size_t cap)
     return valid;
 }
 
-/* Called under s_brain_lock. The voice turn itself is expected here, unlike
- * a remote reaction. Never take the glass from an existing owner. */
+/* A reaction changes Talk's face. Ordinary apps stay open underneath.
+ * Keep protected surfaces and consent in charge of their own interactions. */
 static bool voice_expression_available(uint32_t now_ms)
 {
     const uint32_t until = atomic_load(&s_pairing_claim_until_ms);
-    const bool own = s_brain_surface.active && s_brain_surface.voice_expression;
     return !atomic_load(&s_voice_privacy_paused) && !atomic_load(&s_flip_muted) &&
         !atomic_load(&s_ota_active) && !operator_mode_active(now_ms) &&
         s_demo_start_ms == 0U &&
         !(atomic_load(&s_pairing_claim_code) && (int32_t)(until - now_ms) > 0) &&
         !atomic_load(&s_touch_challenge_active) && !atomic_load(&s_touch_challenge_start_requested) &&
-        !s_tool_consent.active && (!s_brain_surface.active || own) && !s_brain_surface.local_owned &&
+        !s_tool_consent.active && !s_brain_surface.active && !s_brain_surface.local_owned &&
         jr_display_is_ready() && !jr_display_update_visible() &&
         !jr_display_boot_ignition_active() && jr_display_get_test_pattern() == JR_DISPLAY_TEST_OFF &&
-        jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE && !jr_display_choices_active() &&
-        (own || !jr_display_surface_is_active()) && !jr_display_canvas_active() && !jr_display_gist_active() &&
-        !jr_display_desk_mode_active() && !jr_display_aquarium_active() &&
+        !jr_display_choices_active() && !jr_display_surface_is_active() &&
         !jr_timer_any_ringing(&s_timers);
 }
 
@@ -1411,8 +1408,8 @@ static void device_show_expression(const jr_command_t *cmd, local_tool_result_t 
 {
     char *out = slot->response_json;
     const size_t cap = sizeof slot->response_json;
-    brain_surface_state_t face = {0};
-    if (!voice_expression_name(cmd->tool_args, face.view.title, sizeof face.view.title)) {
+    char name[32];
+    if (!voice_expression_name(cmd->tool_args, name, sizeof name)) {
         slot->status = JR_TOOL_STATUS_INVALID_ARGS;
         snprintf(out, cap, "{\"error\":{\"code\":\"invalid_expression\","
                  "\"message\":\"Use a listed mood such as wink. Omit style. Every dial supports every expression.\"}}");
@@ -1424,16 +1421,10 @@ static void device_show_expression(const jr_command_t *cmd, local_tool_result_t 
         return;
     }
     const uint32_t ttl_ms = 5000U;
-    face.active = face.voice_expression = true;
-    face.view.kind = JR_DISPLAY_SURFACE_EXPRESSION;
-    face.expires_ms = now_ms + ttl_ms;
     bool available = false, accepted = false;
     if (s_brain_lock && xSemaphoreTake(s_brain_lock, 0) == pdTRUE) {
         available = voice_expression_available(now_ms);
-        if (available && jr_display_surface_present(&face.view) == ESP_OK) {
-            s_brain_surface = face;
-            accepted = true;
-        }
+        accepted = available && jr_display_talk_react(name, now_ms, ttl_ms);
         xSemaphoreGive(s_brain_lock);
     }
     if (!accepted) {
@@ -1447,10 +1438,10 @@ static void device_show_expression(const jr_command_t *cmd, local_tool_result_t 
      * accepted the request; this is not optical confirmation. */
     jr_mood_poke_awake(&s_mood, now_ms);
     atomic_store(&s_glass_poke_req, true);
-    char *mood = strchr(face.view.title, '.');
-    const char *style = mood ? face.view.title : "cyber";
+    char *mood = strchr(name, '.');
+    const char *style = mood ? name : "cyber";
     if (mood) *mood++ = '\0';
-    else mood = face.view.title;
+    else mood = name;
     snprintf(out, cap, "{\"ok\":true,\"accepted\":true,\"mood\":\"%s\","
              "\"style\":\"%s\",\"ttl_ms\":%u}", mood, style, (unsigned)ttl_ms);
 }

@@ -33,11 +33,15 @@ The [Command Deck simulator](https://pascalai2024.github.io/JarvisNano/deck/) us
 
 ## Life on the desk
 
+**Cyber is the face of Home.** Start talking from a watch, Apps or the reef and [Talk fills the screen](docs/TOUR.md#talk-mode). The headset bars follow your voice. Cyber thinks, then the smile turns into a wave as Nano replies. Ask **“Give me a wink”** to see a reaction. Your screen returns after the conversation.
+
+[![Cyber listens, thinks, speaks and winks in an offline preview](docs/evidence/talk-2026-12-12.png)](docs/reference/glass-preview.md#replaying-a-conversation)
+
 **“Jarvis, give me a tour.”** Nano opens one screen at a time and waits while you practise. Say **next**, **repeat** or **stop the tour**. Ask **“What can I do here?”** after a swipe. [Nine-stop guide](docs/TOUR.md) · [Try the browser walkthrough](https://pascalai2024.github.io/JarvisNano/deck/#tour)
 
 | What you want | How it works |
 | --- | --- |
-| **Hands-free conversation** | Gemini 4 Live handles speech over Wi-Fi with your API key. The wave follows your voice and the reply. [Adaptive voice](docs/ADAPTIVE_VOICE.md) can ask for a second opinion. |
+| **Hands-free conversation** | Gemini 4 Live handles speech over Wi-Fi with your API key. Tap during a reply to cut in. [Adaptive voice](docs/ADAPTIVE_VOICE.md) can ask for a second opinion. |
 | **Local controls** | Open **Apps**, swipe or tilt to change pages, then tap to select. Timers, Focus, Breathe, watch faces and the reef run on the board. [Gesture guide](docs/INPUT_MAP.md) |
 | **Android preview** | In [Bluetooth mode](android/README.md), hold **BOOT** to speak. The phone runs Vosk and Qwen3-0.6B offline. Nano shows a short reply. Return to Wi-Fi for Gemini, the dashboard and updates. |
 

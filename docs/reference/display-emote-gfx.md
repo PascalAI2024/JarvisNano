@@ -2,11 +2,19 @@
 
 **What it is** — `espressif2022/esp_emote_gfx` is a lightweight emotion-driven graphics engine for embedded systems. It provides a widget set for animated and static baked images on the CO5300 AMOLED panel. Version is managed via the IDF component manager.
 
-**How we use it here** — `esp_emote_gfx` drives the JarvisRobot emote face: idle animations, voice-state transitions (listening / thinking / speaking), and the reactive waveform display. Assets are pre-baked AAF/EAF frames stored in the `emote` flash partition at `0x820000`.
+**How we use it here** — `esp_emote_gfx` schedules rendering. The compositor draws Cyber directly into panel strips. The [baked fallback clips](../../components/jr_display/src/jr_display.c#L314) live in the `emote_assets` flash partition.
 
 ---
 
 ## Findings & gotchas
+
+### Home and Talk
+
+On the default [Home](../../components/jr_display/src/jr_display.c#L11871), Cyber uses Hello at rest and Sleepy in privacy gold when muted. [Talk](../TOUR.md#talk-mode) can fill the screen with either `holo` setting. It leaves navigation intact.
+
+- The [voice task](../../main/main.c#L6955) distinguishes confirmed speech from an open mic. [`jr_talk_step()`](../../components/jr_display/src/companion.c#L7) holds Thinking across a 1.2 s gap after speech, extending it while a reply is pending. Ready lasts about three seconds after playback.
+- [`talk_rows()`](../../components/jr_display/src/talk_gfx.inc#L5) samples voice and pose on the first strip. The [headset](../../components/jr_display/src/expression_signals.inc#L6) uses mic level in the centre and 16 spectrum bands around it. Playback energy shapes the [speaking smile](../../components/jr_display/src/expression_cyber.inc#L274).
+- A [requested reaction](../../components/jr_display/src/jr_display.c#L1823) has its own clock. The expression can continue through a change of speaker while the phase label updates.
 
 ### Fixed panel coordinates
 

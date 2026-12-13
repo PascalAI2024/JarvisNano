@@ -1,7 +1,6 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
- * Signal reactions. Use the same card clock as the HUD, including for the
- * decorative waveform. None of these gestures read the microphone.
+ * Signal reactions. Only the live headset uses the voice snapshot.
  */
 
 static void ex_signal_listen(const ex_row_t *r, const ex_pose_t *p)
@@ -33,12 +32,21 @@ static void ex_signal_listen(const ex_row_t *r, const ex_pose_t *p)
     }
     const int v = y + 75;
     if (abs(r->y - v) > 41) return;
-    ex_halo(r, x, v, 98, 40, a, 73);
-    /* Two travelling waves interfere within a tapered envelope. */
+    ex_halo(r, x, v, 98, 40, a, p->listening ? 34 + (p->amp >> 2) : 73);
     for (int i = -8; i <= 8; ++i) {
-        const int phase = glass_sin_q15(p->ms*112u - i*6900u) +
-                          glass_sin_q15(p->ms*69u + i*3500u);
-        const int h = 3 + ((abs(phase) * (9-abs(i))) >> 14);
+        int h;
+        if (p->listening) {
+            /* The middle bar tracks mic level. Fan the 16 bands out from
+             * low to high, with enough level underneath for quiet speech
+             * below the FFT gate. At rest only a row of dots remains. */
+            const int k = abs(i);
+            const int band = k ? p->bands[2*k - (i < 0 ? 2 : 1)] : p->amp;
+            h = 1 + (((p->amp + 3*band) * (9-k)) >> 8);
+        } else {
+            const int phase = glass_sin_q15(p->ms*112u - i*6900u) +
+                              glass_sin_q15(p->ms*69u + i*3500u);
+            h = 3 + ((abs(phase) * (9-abs(i))) >> 14);
+        }
         const int d = abs(r->y - v);
         if (d > h + 2) continue;
         const int u = x + i*11;

@@ -3860,13 +3860,7 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
             xSemaphoreGive(s_brain_lock);
             return true;
         }
-        if (s_brain_surface.voice_expression) {
-            /* A local reaction has no remote session or action to acknowledge.
-             * Consume its tap without toggling the microphone underneath. */
-            jr_display_surface_dismiss();
-            s_brain_surface.active = false;
-            tapped_dismiss = tapped_action = true;
-        } else if (s_brain_surface.local_owned) {
+        if (s_brain_surface.local_owned) {
             if (!physical || (int32_t)(emitted_ms - s_tool_consent.presented_ms) < 0) {
                 ESP_LOGW(TAG, "consent ignored non-physical/stale tap");
                 xSemaphoreGive(s_brain_lock);
@@ -4037,8 +4031,7 @@ bool operator_mode_release(uint32_t now, const char *reason,
     atomic_store(&s_companion_audio_lease_id, 0U);
     atomic_store(&s_companion_audio_last_end, false);
     jr_display_canvas_clear();
-    if (s_brain_surface.active && !s_brain_surface.local_owned &&
-        !s_brain_surface.voice_expression) {
+    if (s_brain_surface.active && !s_brain_surface.local_owned) {
         jr_display_surface_dismiss();
         s_brain_surface.active = false;
     }
@@ -4831,6 +4824,8 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
     const uint32_t canvas_left = jr_display_canvas_remaining_ms();
     /* Hardware support and Gemini's local tool catalogue are separate.
      * Report what the next setup offers even while privacy is engaged. */
+    const char *talk_phase, *talk_mood;
+    jr_display_talk_status(&talk_phase, &talk_mood);
     bool voice_expression = false, navigation = false;
     const unsigned expression_calls = (unsigned)atomic_load(&s_tool_diag.expression_calls);
     const char *last_expression = atomic_load(&s_tool_diag.last_expression);
@@ -4877,6 +4872,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"consent_cancelled\":%u,\"show_expression\":%s,\"tour_steps\":%u,"
         "\"expression_calls\":%u,\"last_expression\":\"%s\"},"
         "\"display\":{\"init\":\"%s\",\"view\":\"%s\","
+        "\"return_view\":\"%s\",\"talk_visible\":%s,\"talk_phase\":\"%s\",\"talk_mood\":\"%s\","
         "\"expression_active\":%s,\"render_frames\":%u,"
         "\"actual_fps\":%u,\"render_fps_x10\":%u,\"render_frame_us\":%u,"
         "\"motion_intervals\":%u,\"motion_slow\":%u,"
@@ -4961,7 +4957,9 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         display.init_state == JR_DISPLAY_INIT_READY ? "ready" :
         display.init_state == JR_DISPLAY_INIT_STARTING ? "starting" :
         display.init_state == JR_DISPLAY_INIT_FAILED ? "failed" : "stopped",
-        voice_glass_view(), jr_display_expression_active() ? "true" : "false",
+        talk_phase ? "talk" : voice_glass_view(), voice_glass_view(),
+        talk_phase ? "true" : "false", talk_phase ? talk_phase : "off",
+        talk_mood ? talk_mood : "none", jr_display_expression_active() ? "true" : "false",
         (unsigned)display.render_frames,
         (unsigned)display.actual_fps,
         (unsigned)display.render_fps_x10,

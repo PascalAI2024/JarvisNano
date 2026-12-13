@@ -268,6 +268,47 @@ static void ex_hud_matrix(const ex_row_t *r, const ex_pose_t *p, int x, int y, i
 #include "expression_signals.inc"
 #include "expression_emotes.inc"
 
+/* A single luminous trace. Playback opens the smile into a wave, with
+ * the lower bands at its centre. The ends stay anchored and the trace
+ * settles back into a smile between words, even without an FFT frame. */
+static void ex_hud_voice(const ex_row_t *r, const ex_pose_t *p)
+{
+    const int y = p->cy + 78;
+    if (abs(r->y - y) > 38) return;
+    const int half = 29 + ((p->amp * 35 + 128) >> 8);
+    const int smile = 11 - (p->amp >> 5);
+    const int row = (r->y - y) * 16 + 8;
+    int left = p->cx - half, start = 0;
+    /* Interpolate 32 short spans in sixteenths of a pixel. The parabolic
+     * envelope also fixes the last point at zero, outside the 16 bands. */
+    for (int k = -15; k <= 16; ++k) {
+        const int right = p->cx + ((k * half + 8) >> 4);
+        int end = 0;
+        if (k < 16) {
+            const int height = (p->amp * (320 + p->bands[abs(k)])) >> 9;
+            const int wave = (glass_sin_q15(k * 4096 - p->ms * 116u) * height) >> 15;
+            end = ((smile * 16 + wave) * (256 - k*k)) >> 8;
+        }
+        const int step = (end - start) / (right - left);
+        const int width = 56 + abs(step) / 2;
+        for (int x = left; x < right; ++x) {
+            if (x < r->lo || x > r->hi) continue;
+            const int d = abs(row - start - step * (x - left) - step / 2) - width;
+            if (d >= 144) continue;
+            const int alpha = d <= 0 ? 255 : d < 16 ? 255 - 12*d :
+                              ((144 - d) * (144 - d)) >> 8;
+            const uint16_t ink = d < 0 ? surface_lerp565(p->light, p->pearl, -d * 8) : p->light;
+            r->px[x] = glass_blend565(r->px[x], ink, alpha, r->swap);
+        }
+        left = right;
+        start = end;
+    }
+    for (int s = -1; s <= 1; s += 2) {
+        ex_oval(r, p->cx + s * half, y, 4, 4, p->light);
+        ex_oval(r, p->cx + s * half, y, 2, 2, p->pearl);
+    }
+}
+
 static void ex_cyber(const ex_row_t *r, const ex_pose_t *p)
 {
     const int x = p->cx, y = p->cy;
@@ -332,6 +373,10 @@ static void ex_cyber(const ex_row_t *r, const ex_pose_t *p)
     }
     switch (p->mood) {
     case EX_HELLO:
+        if (p->speaking) {
+            ex_hud_voice(r, p);
+            break;
+        }
         /* Both endpoints of the smile sit 30 px below its centre.
          * Even the 13 px glow around the rounded tips misses upper rows. */
         if (r->y >= y + 56) ex_arc(r, x, y + 48, 41, 4, 8500, 15768, a, b);
@@ -373,7 +418,8 @@ static void ex_cyber(const ex_row_t *r, const ex_pose_t *p)
         break;
     }
     case EX_SLEEPY:
-        for (int i = 0; i < 3; ++i) {
+        /* Home reserves the brow for the microphone privacy label. */
+        for (int i = 0; !p->home && i < 3; ++i) {
             const int h = 10 + i * 3, bob = glass_sin_q15(p->ms * 26u - i * 5400u) >> 13;
             const int dx = x + 26 + 27 * i, dy = r->y - (y - 57 - 32 * i + bob);
             if (abs(dy) < h) {

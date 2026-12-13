@@ -1811,6 +1811,62 @@ static void surface_symbol_row(uint16_t *row, int y, int lo, int hi, bool swap,
 
 #include "expression_gfx.inc"
 
+/* Single writer (jr_voice). Bits 0..7 phase, 8..15 optional expression
+ * index + 1, 16..31 reaction sequence to restart even a repeated wink.
+ * Only gfx_render publishes the actual owner, once per scan. */
+_Static_assert(JR_EX_COUNT <= UINT8_MAX, "talk expression field overflow");
+static _Atomic uint32_t s_talk_word, s_talk_frame;
+static uint32_t s_reaction_until;
+static uint16_t s_reaction_seq;
+static uint8_t s_reaction;
+
+bool jr_display_talk_react(const char *name, uint32_t now_ms, uint32_t ttl_ms)
+{
+    const int idx = jr_expression_index(name);
+    if (idx < 0 || !ttl_ms || ttl_ms > INT32_MAX) return false;
+    s_reaction = (uint8_t)(idx + 1);
+    s_reaction_until = now_ms + ttl_ms;
+    ++s_reaction_seq;
+    return true;
+}
+
+void jr_display_talk_set(jr_talk_mode_t mode, bool enabled, uint32_t now_ms)
+{
+    if (!enabled || (int32_t)(now_ms - s_reaction_until) >= 0) s_reaction = 0;
+    if (!enabled) mode = JR_TALK_OFF;
+    if (s_reaction && mode == JR_TALK_OFF) mode = JR_TALK_READY;
+    uint32_t word = mode;
+    if (s_reaction) word |= ((uint32_t)s_reaction_seq << 16) | ((uint32_t)s_reaction << 8);
+    if (atomic_load(&s_talk_word) != word) {
+        atomic_store(&s_talk_word, word);
+        nav_wake();
+    }
+}
+
+static int talk_expression(uint32_t word)
+{
+    const int override = (word >> 8) & 255;
+    if (override) return override - 1;
+    switch ((jr_talk_mode_t)(word & 255)) {
+    case JR_TALK_LISTENING: return EX_LISTENING;
+    case JR_TALK_THINKING: return EX_THINKING;
+    default: return EX_HELLO;
+    }
+}
+
+bool jr_display_talk_visible(void)
+{
+    return atomic_load(&s_talk_frame) != 0;
+}
+
+void jr_display_talk_status(const char **phase, const char **mood)
+{
+    static const char *const names[] = {NULL, "ready", "listening", "thinking", "speaking"};
+    const uint32_t frame = atomic_load(&s_talk_frame);
+    *phase = names[frame & 255];
+    *mood = frame ? jr_expression_mood((ex_mood_t)(talk_expression(frame) % JR_EX_MOODS)) : NULL;
+}
+
 static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                                   int x2, int y2, uint16_t *pixels)
 {
@@ -2108,6 +2164,7 @@ static bool             s_caption_grey;            /* a quiet hint, not a messag
 static volatile int     s_caption_on;
 #define JR_DISPLAY_CAPTION_ACTIVE 1
 #define JR_DISPLAY_CAPTION_AMBIENT 2
+#define JR_DISPLAY_CAPTION_TRANSCRIPT 4
 static uint8_t          s_caption_label;           /* 0: speech; else jr_display_label_kind_t + 1 */
 #define JR_CAPTION_STYLE_Y 338                      /* a style label: clear of every dial's six o'clock marks */
 
@@ -2122,6 +2179,7 @@ static bool             s_capd_grey;
 static bool             s_capd_lease;
 static bool             s_capd_label;
 static bool             s_capd_ambient;
+static bool             s_capd_transcript;
 static uint32_t         s_cap_rev_seen;
 static int              s_cap_p = 256;             /* the label's own phase, 0..256 */
 static bool             s_cap_dip;                 /* old name on glass: out, swap, in */
@@ -2761,7 +2819,7 @@ static bool caption_is_lease(const char *text)
     return n > t && strcmp(text + n - t, tail) == 0;
 }
 
-static void caption_store(const char *text, uint8_t label)
+static void caption_store(const char *text, uint8_t label, bool transcript)
 {
     if (atomic_load(&s_caption_pinned)) {
         return;
@@ -2778,7 +2836,8 @@ static void caption_store(const char *text, uint8_t label)
      * (466 - 6*len) is even, so the centred origin is exact and each line
      * ends at HUD_W - x0. */
     const size_t len = strnlen(text, 96U);
-    if (__atomic_load_n(&s_caption_on, __ATOMIC_ACQUIRE) != 0 &&
+    const int on = __atomic_load_n(&s_caption_on, __ATOMIC_ACQUIRE);
+    if (on && !!(on & JR_DISPLAY_CAPTION_TRANSCRIPT) == transcript &&
         s_caption_label == label &&
         strlen(s_caption_text) == len && memcmp(s_caption_text, text, len) == 0) {
         return;
@@ -2796,6 +2855,7 @@ static void caption_store(const char *text, uint8_t label)
     s_caption_label = label;
     __atomic_store_n(&s_cap_set_ms, (uint32_t)(esp_timer_get_time() / 1000), __ATOMIC_RELEASE);
     __atomic_store_n(&s_caption_on, JR_DISPLAY_CAPTION_ACTIVE |
+                     (transcript ? JR_DISPLAY_CAPTION_TRANSCRIPT : 0) |
                      (caption_is_ambient(s_caption_text)
                          ? JR_DISPLAY_CAPTION_AMBIENT : 0), __ATOMIC_RELEASE);
     __atomic_add_fetch(&s_caption_revision, 1U, __ATOMIC_RELEASE);
@@ -2804,12 +2864,17 @@ static void caption_store(const char *text, uint8_t label)
 
 void jr_display_caption_set(const char *text)
 {
-    caption_store(text, 0U);
+    caption_store(text, 0U, false);
+}
+
+void jr_display_caption_transcript(const char *text)
+{
+    caption_store(text, 0U, true);
 }
 
 void jr_display_caption_label(const char *text, jr_display_label_kind_t kind)
 {
-    caption_store(text, (uint8_t)kind + 1U);
+    caption_store(text, (uint8_t)kind + 1U, false);
 }
 
 void jr_display_caption_clear(void)
@@ -4571,6 +4636,7 @@ static void caption_copy_staged(int on)
     s_capd_grey = s_caption_grey;
     s_capd_lease = s_caption_lease;
     s_capd_label = s_caption_label != 0U;
+    s_capd_transcript = (on & JR_DISPLAY_CAPTION_TRANSCRIPT) != 0;
     s_capd_ambient = !s_capd_label && (on & JR_DISPLAY_CAPTION_AMBIENT) != 0;
 }
 
@@ -11802,14 +11868,31 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
             tx = holo_look(tx, dx, rip_age);
             ty = holo_look(ty, dx*dx + dy*dy < 40*40 ? 100 : dy, rip_age);
         }
+        const bool character = full_wave && s_space_black == 0 &&
+            (af == JR_FACE_IDLE || af == JR_FACE_MUTED || af == JR_FACE_LISTENING);
         if (full_wave) {
             if (!level.word) home_ring_rows(pixels, y1, y2, ctx->board.swap_color_bytes,
                                             frame_ms, mode, energy, strength, tx, ty);
+            if (character) {
+                static ex_pose_t idle;
+                if (y1 == 0) {
+                    idle = ex_pose_index(silent ? EX_SLEEPY : EX_HELLO, true, frame_ms);
+                    idle.home = true;
+                    idle.cy = 200 + (glass_sin_q15(frame_ms * 24u) >> 13);
+                    if (silent) {
+                        idle.light = SP_C_GOLD;
+                        idle.pearl = 0xff56;
+                    }
+                }
+                draw_expression(ctx, y1, y2, pixels, &idle, "");
+            }
             home_title_rows(pixels, y1, y2, ctx->board.swap_color_bytes, af, &env, playback_started, strength);
         }
-        jr_showpiece_wave_rows(pixels, y1 + (full_wave ? 15 : 0), nrows, ctx->board.swap_color_bytes,
-                               frame_ms, full_wave ? 192 : (g3_use_aeth ? 112 : 148), mode,
-                               tx, ty, silent ? quiet : voice.bands, energy, strength);
+        if (!character) {
+            jr_showpiece_wave_rows(pixels, y1 + (full_wave ? 15 : 0), nrows, ctx->board.swap_color_bytes,
+                                   frame_ms, full_wave ? 192 : (g3_use_aeth ? 112 : 148), mode,
+                                   tx, ty, silent ? quiet : voice.bands, energy, strength);
+        }
     }
     if (apps) {
         home_apps_rows(pixels, y1, y2, ctx->board.swap_color_bytes, (255 * (256-s_space_black)) >> 8);
@@ -13044,36 +13127,48 @@ static int apps_scroll(int page, uint32_t now)
     return pos;
 }
 
+#include "talk_gfx.inc"
+
 static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
 {
     if (ota_screen_active()) {
-        if (y1 == 0) foreground_without_card(false);
+        if (y1 == 0) {
+            atomic_store(&s_talk_frame, 0);
+            foreground_without_card(false);
+        }
         apply_ota_overlay(ctx, y1, y2, pixels, s_ota_frame);
         return true;
     }
-    enum { BASE, CARD, GIST, PHOTO, APPS };
+    enum { BASE, CARD, GIST, PHOTO, APPS, TALK };
     static int scroll;
     static int owner;
     static bool muted;
     if (y1 == 0) {
         const int apps_page = jr_display_apps_page();
+        const uint32_t talk = atomic_load(&s_talk_word);
+        muted = sp_privacy_muted();
         owner = BASE;
         if (!jr_display_boot_ignition_active() &&
             diag_load(&ctx->test_pattern) == JR_DISPLAY_TEST_OFF &&
-            __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) == 0 &&
-            s_ask_ease == 0 && s_shade_ease == 0 && s_detail_ease == 0) {
-            if (jr_display_surface_is_active()) owner = CARD;
-            else if (s_canvas_ease > 0 && s_canvas) owner = PHOTO;
-            else if (s_canvas_ease == 0 && !jr_display_desk_mode_active() &&
-                     jr_display_gist_active()) owner = GIST;
-            else if (s_canvas_ease == 0 && !jr_display_desk_mode_active() &&
-                     !jr_display_aquarium_active() && apps_page >= 0) owner = APPS;
+            __atomic_load_n(&s_choice_n, __ATOMIC_ACQUIRE) == 0 && s_ask_ease == 0) {
+            const bool card = jr_display_surface_is_active();
+            if (talk && !muted && !card && !atomic_load(&s_pairing_code) && !sp_timer_ringing() &&
+                !(__atomic_load_n(&ctx->requested_word, __ATOMIC_ACQUIRE) & JR_DISPLAY_CMD_BLANK)) {
+                owner = TALK;
+            } else if (s_shade_ease == 0 && s_detail_ease == 0) {
+                if (card) owner = CARD;
+                else if (s_canvas_ease > 0 && s_canvas) owner = PHOTO;
+                else if (s_canvas_ease == 0 && !jr_display_desk_mode_active() &&
+                         jr_display_gist_active()) owner = GIST;
+                else if (s_canvas_ease == 0 && !jr_display_desk_mode_active() &&
+                         !jr_display_aquarium_active() && apps_page >= 0) owner = APPS;
+            }
         }
+        atomic_store(&s_talk_frame, owner == TALK ? talk : 0);
         scroll = apps_scroll(owner == APPS ? apps_page : -1, s_fade_prev_ms);
         if (owner != BASE) atomic_store(&s_apps_button, false);
         if (owner == CARD) atomic_store(&s_canvas_visible, false);
         else foreground_without_card(owner == PHOTO);
-        muted = sp_privacy_muted();
     }
     if (owner == BASE) return false;
     if (owner == APPS) {
@@ -13082,6 +13177,10 @@ static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint1
     }
     if (owner != PHOTO || s_canvas_ease < 256) {
         memset(pixels, 0, (size_t)(y2 - y1) * HUD_W * sizeof *pixels);
+    }
+    if (owner == TALK) {
+        talk_rows(ctx, y1, y2, pixels);
+        return true;
     }
     if (owner == PHOTO) apply_canvas(ctx, 0, y1, HUD_W, y2, pixels);
     else if (owner == CARD) apply_surface_overlay(ctx, 0, y1, HUD_W, y2, pixels);
@@ -13354,7 +13453,8 @@ static uint32_t rest_rim_key(const jr_display_ctx_t *ctx)
 
 static bool presenter_fast(void)
 {
-    return transition_in_flight() || jr_display_aquarium_active() || jr_display_expression_active();
+    return atomic_load(&s_talk_word) || jr_display_talk_visible() ||
+           transition_in_flight() || jr_display_aquarium_active() || jr_display_expression_active();
 }
 
 static bool presenter_ticks_the_glass(void)
@@ -13715,7 +13815,11 @@ static bool presenter_tank_covers_face(void)
 static bool presenter_backdrop_tick(jr_display_ctx_t *ctx, uint32_t request)
 {
     const int park = __atomic_load_n(&s_park_want, __ATOMIC_ACQUIRE);
-    const bool wave = !s_dial_blit && voice_wave_covers_face(request);
+    const bool talk = atomic_load(&s_talk_word) && !(request & JR_DISPLAY_CMD_BLANK) &&
+                      !sp_privacy_muted() && !jr_display_choices_active() &&
+                      !jr_display_surface_is_active() && !jr_display_boot_ignition_active() &&
+                      diag_load(&ctx->test_pattern) == JR_DISPLAY_TEST_OFF;
+    const bool wave = !s_dial_blit && (talk || voice_wave_covers_face(request));
     const bool tank = park != PARK_DATA && !wave && presenter_tank_covers_face();
     const bool want = wave || ((park == PARK_DATA || tank) && !(request & JR_DISPLAY_CMD_BLANK) &&
                       !__atomic_load_n(&ctx->blanked, __ATOMIC_RELAXED) &&
@@ -15131,6 +15235,7 @@ bool jr_display_canvas_visible(void)
 
 bool jr_display_expression_active(void)
 {
+    if (atomic_load(&s_talk_frame) & 0xff00U) return true;
     taskENTER_CRITICAL(&s_surface_mux);
     const bool active = s_surface_active && s_surface.kind == JR_DISPLAY_SURFACE_EXPRESSION;
     taskEXIT_CRITICAL(&s_surface_mux);
@@ -16185,7 +16290,7 @@ void jr_display_aquarium_set(const jr_display_aq_state_t *st)
 bool jr_display_aquarium_visible(void)
 {
     const uint32_t session = atomic_load(&s_aq_slot) & ~AQ_INDEX;
-    return (session & AQ_OPEN) && session == atomic_load(&s_aq_visible) &&
+    return !jr_display_talk_visible() && (session & AQ_OPEN) && session == atomic_load(&s_aq_visible) &&
            jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE && !sp_shade_open() &&
            !jr_display_choices_active() && !jr_display_surface_is_active() &&
            !jr_display_desk_mode_active() && !jr_display_canvas_active() &&

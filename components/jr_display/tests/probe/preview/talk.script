@@ -1,0 +1,24 @@
+scene home
+set glass auto
+set holo on
+set mute on
+set face muted
+wait 1000
+set mute off
+set face listening
+wait 1000
+set reef 0
+wait 1000
+set talk listening
+wait 1000
+set talk thinking
+wait 1000
+set talk speaking
+wait 1000
+set talk speaking wink
+wait 1000
+set talk off
+set talk ready
+wait 1000
+set talk off
+wait 1000

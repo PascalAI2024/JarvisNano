@@ -8918,6 +8918,122 @@ static void test_apps_render_and_hits(void)
     free(whole); free(scan); free(last);
 }
 
+static void test_talk_owns_the_frame(void)
+{
+    const size_t bytes = (size_t)HUD_W * HUD_H * sizeof(uint16_t);
+    uint16_t *whole = malloc(bytes), *scan = malloc(bytes);
+    CHECK(whole && scan, "Talk frame allocation");
+    if (!whole || !scan) { free(whole); free(scan); return; }
+    dream_fixture();
+    jr_display_dream_set(false);
+    stage_space(JR_DISPLAY_SPACE_WATCH);
+    jr_display_set_hud_env(80, false, false, 0.f, 0.f);
+    uint8_t bands[16];
+    memset(bands, 180, sizeof bands);
+    jr_display_spectrum_set(bands);
+    display_present_cb(&s_display, JR_FACE_LISTENING, 205);
+    s_fade_prev_ms = 1800;
+    jr_display_talk_set(JR_TALK_LISTENING, true, 1800);
+    memset(whole, 0, bytes);
+    CHECK(!jr_display_talk_visible() && presenter_fast(), "wait for the first strip");
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, whole) &&
+          jr_display_talk_visible(), "accepted speech replaces the dial");
+    const char *phase, *mood;
+    jr_display_talk_status(&phase, &mood);
+    CHECK(phase && mood && !strcmp(phase, "listening") && !strcmp(mood, "listening"),
+          "default headset without a model tool call");
+
+    /* Start from an unrelated app with nonblack pixels. Change the voice
+     * and FFT mid-scan. The result must match a clean scan pixel for pixel. */
+    jr_display_nav_apps(1);
+    memset(scan, 0xa5, bytes);
+    bool owned = true;
+    for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
+        if (y == STRIP_ROWS) {
+            jr_display_spectrum_set(NULL);
+            display_present_cb(&s_display, JR_FACE_THINKING, 0);
+            jr_display_talk_set(JR_TALK_THINKING, true, 1810);
+        }
+        const int end = y + STRIP_ROWS > HUD_H ? HUD_H : y + STRIP_ROWS;
+        owned &= apply_foreground_screen(&s_display, y, end, scan + y * HUD_W);
+    }
+    CHECK(owned && !memcmp(whole, scan, bytes) && jr_display_apps_hit(SP_CX, 226) < 0,
+          "no app pixels, mixed strips or hidden targets");
+    s_fade_prev_ms += 50;
+    apply_foreground_screen(&s_display, 0, HUD_H, scan);
+    jr_display_talk_status(&phase, &mood);
+    CHECK(mood && !strcmp(mood, "thinking") && memcmp(whole, scan, bytes),
+          "waiting for the reply has its own expression");
+
+    display_present_cb(&s_display, JR_FACE_SPEAKING, 210);
+    jr_display_talk_set(JR_TALK_SPEAKING, true, 1900);
+    s_fade_prev_ms += 50;
+    apply_foreground_screen(&s_display, 0, HUD_H, whole);
+    jr_display_talk_status(&phase, &mood);
+    CHECK(phase && mood && !strcmp(phase, "speaking") && !strcmp(mood, "hello") &&
+          !jr_display_expression_active(), "automatic speech uses the Cyber character");
+    CHECK(!jr_display_talk_react("unknown", 1900, 5000) &&
+          jr_display_talk_react("iris.wink", UINT32_MAX - 1000, 5000), "valid reaction");
+    jr_display_talk_set(JR_TALK_SPEAKING, true, 3998);
+    apply_foreground_screen(&s_display, 0, HUD_H, scan);
+    jr_display_talk_status(&phase, &mood);
+    CHECK(phase && mood && !strcmp(phase, "speaking") && !strcmp(mood, "wink") &&
+          jr_display_expression_active() && !jr_display_surface_is_active() &&
+          memcmp(whole, scan, bytes), "reaction replaces only the face through clock wrap");
+    jr_display_talk_set(JR_TALK_SPEAKING, true, 3999);
+    apply_foreground_screen(&s_display, 0, HUD_H, scan);
+    CHECK(!jr_display_expression_active() && jr_display_talk_visible(),
+          "expiry preserves the turn");
+    const char *answers[] = {"Yes", "No"};
+    jr_display_present_choices("Continue?", answers, 2);
+    CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, scan) &&
+          !jr_display_talk_visible(), "choices outrank Talk");
+    jr_display_dismiss_choices();
+    jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, 37U, 0U, 1U, true);
+    sp_fade_tick(s_fade_prev_ms, 42U, 8);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) &&
+          !jr_display_talk_visible(), "OTA outranks Talk");
+    jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0U, 0U, 1U, true);
+    sp_fade_tick(s_fade_prev_ms, 42U, 8);
+    jr_display_talk_set(JR_TALK_READY, true, 4050);
+    apply_foreground_screen(&s_display, 0, HUD_H, scan);
+    CHECK(jr_display_talk_visible(), "follow-up stays with character");
+    jr_display_talk_set(JR_TALK_OFF, true, 7050);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && !jr_display_talk_visible() &&
+          jr_display_apps_page() == 1, "exact launcher page returns");
+
+    jr_display_nav_home();
+    const jr_display_aq_state_t tank = {.active = true, .biome = 2};
+    jr_display_aquarium_set(&tank);
+    jr_display_talk_react("happy", 7100, 5000);
+    jr_display_talk_set(JR_TALK_OFF, true, 7100);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && jr_display_talk_visible() &&
+          !jr_display_aquarium_visible(), "a requested reaction can cover Reef");
+    jr_display_talk_set(JR_TALK_SPEAKING, false, 7150);
+    jr_display_talk_set(JR_TALK_OFF, true, 7200);
+    CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, scan) && !jr_display_talk_visible() &&
+          jr_display_aquarium_active(), "mute cancels the reaction without closing Reef");
+    jr_display_aquarium_set(NULL);
+
+    /* Freeze the pose. Only signal energy may move these pixels. */
+    for (int speech = 0; speech <= 1; ++speech) {
+        ex_pose_t p = ex_pose_index(speech ? EX_HELLO : EX_LISTENING, true, 600);
+        p.speaking = speech;
+        p.listening = !speech;
+        const int y = p.cy + 35, rows = 84;
+        const size_t band_bytes = rows * HUD_W * sizeof *scan;
+        memset(whole, 0, band_bytes);
+        memset(scan, 0, band_bytes);
+        draw_expression(&s_display, y, y + rows, whole, &p, "");
+        p.amp = 240;
+        memset(p.bands, 210, sizeof p.bands);
+        draw_expression(&s_display, y, y + rows, scan, &p, "");
+        CHECK(memcmp(whole, scan, band_bytes) != 0,
+              speech ? "playback moves the mouth" : "mic input moves the headset bars");
+    }
+    free(whole); free(scan);
+}
+
 int main(void)
 {
     CHECK(holo_look(15, 180, 0) == 15 && holo_look(15, 180, HUD_RIPPLE_MS) == 15,
@@ -9080,6 +9196,7 @@ int main(void)
     test_voice_motion();
     test_foreground_owns_scan();
     test_apps_render_and_hits();
+    test_talk_owns_the_frame();
 
     if (g_failures) {
         printf("%d failure(s) of %d checks\n", g_failures, g_checks);

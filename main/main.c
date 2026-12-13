@@ -1404,7 +1404,7 @@ static void caption_show_tail(const char *acc)
             tail = sp + 1;              /* don't open mid-word */
         }
     }
-    jr_display_caption_set(tail);
+    jr_display_caption_transcript(tail);
 }
 
 static void caption_append(const char *part)
@@ -3627,7 +3627,7 @@ static bool shell_apps_tilt(bool usable, uint32_t now_ms)
     static uint8_t settled, centred;
     static int lean;
     const int page = jr_display_apps_page();
-    if (page < 0 || shell_apps_blocked(now_ms)) {
+    if (page < 0 || jr_display_talk_visible() || shell_apps_blocked(now_ms)) {
         settled = centred = 0U;
         lean = 0;
         return false;
@@ -4166,6 +4166,50 @@ static void speaking_stop_playback(uint64_t now)
     jr_orch_inject(&s_app.orch, jr_event(JR_EV_BARGE_DETECTED), now);
 }
 
+/* A physical tap cuts the reply through its server boundary. A diagnostic
+ * tap may stop local playback but cannot discard incoming audio. */
+static void shell_stop_reply(uint64_t now, bool physical)
+{
+    speaking_stop_playback(now);
+    if (physical) {
+        jr_reply_cut_begin(&s_reply_cut, (uint32_t)now);
+    }
+    jr_display_caption_set("LISTENING");
+    ESP_LOGI(TAG, "gesture: tap stopped playback%s",
+             physical ? " and cut the reply" : "");
+}
+
+/* The HAL reports a tap/swipe before PRESS_UP. A finger which landed on the
+ * character must not select a tile when a turn ends before it lifts. */
+static bool shell_talk_contact(const jr_input_event_t *ev)
+{
+    static bool held;
+    const bool visible = jr_display_talk_visible();
+    if (ev->flags & JR_INPUT_FLAG_SYNTHETIC) return visible;
+    if (ev->kind == JR_INPUT_PRESS_DOWN) held = visible;
+    if (ev->kind == JR_INPUT_BEZEL_SCRUB && visible) held = true;
+    const bool owned = held || visible;
+    if (ev->kind == JR_INPUT_PRESS_UP) held = false;
+    return owned;
+}
+
+/* Only a tap during a reply has an action. Other contacts stay with the
+ * character, except the owner's privacy hold and its down/up lifecycle. */
+static bool shell_talk_input(const jr_input_event_t *ev, bool owned,
+                             jr_state_t phase, uint64_t now)
+{
+    if (!owned || (ev->kind != JR_INPUT_TAP && ev->kind != JR_INPUT_SWIPE))
+        return false;
+    s_last_tap_ms = 0U;
+    atomic_store(&s_reef_repeat, false);
+    if (ev->kind == JR_INPUT_TAP && phase == JR_ST_SPEAKING &&
+        jr_display_talk_visible() &&
+        (!s_ask_tap_grace_ms || (int32_t)((uint32_t)now - s_ask_tap_grace_ms) >= 0)) {
+        shell_stop_reply(now, !(ev->flags & JR_INPUT_FLAG_SYNTHETIC));
+    }
+    return true;
+}
+
 static void voice_task(void *arg)
 {
     (void)arg;
@@ -4375,11 +4419,7 @@ static void voice_task(void *arg)
                                    now);
                     ESP_LOGI(TAG, "gesture: shake cancelled %s",
                              jr_state_name(sp));
-                } else if (app_aquarium_is_active() &&
-                           !jr_display_surface_is_active() &&
-                           !jr_display_choices_active() &&
-                           jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_NONE &&
-                           !jr_display_canvas_active()) {
+                } else if (jr_display_aquarium_visible()) {
                     app_aquarium_shake();
                     ESP_LOGI(TAG, "gesture: shake bubbled aquarium");
                 }
@@ -4769,24 +4809,6 @@ static void voice_task(void *arg)
                     ESP_LOGW(TAG, "battery low: %u%%", (unsigned)lb.percent);
                 }
             }
-
-            /* VOICE NO LONGER STEALS THE SCREEN YOU CHOSE.
-             *
-             * This used to pull the ring back to JARVIS on any THINKING or
-             * SPEAKING turn. That was right when the spaces were temporary
-             * side utilities you fell out of; it is wrong now that the ring IS
-             * the navigation — you slide to WATCH, the assistant says one
-             * word, and the screen you deliberately opened vanishes under a
-             * "JARVIS - VOICE READY" caption. Observed on the device while
-             * screenshotting the ring: every swipe was followed within a
-             * second by "voice reclaimed primary surface".
-             *
-             * It is also redundant. An ask already owns the glass by
-             * construction — apply_hud_overlay draws the choice arcs and skips
-             * the shell entirely whenever an ask is up — and captions draw over
-             * every space. Voice stays fully visible without confiscating
-             * navigation, so nothing is lost by letting the user stay where
-             * they put themselves. Double-tap remains the way home. */
 
             if (atomic_exchange(&s_panic_home_request, false)) {
                 s_consent_hold_active = false;
@@ -5466,7 +5488,8 @@ static void voice_task(void *arg)
 
         /* 2) manual/PTT input (CST9217 via jr_hal input_touch) */
         static bool apps_scrub;
-        if (jr_display_apps_page() >= 0 && shell_apps_blocked((uint32_t)now)) {
+        if (jr_display_apps_page() >= 0 && !jr_display_talk_visible() &&
+            shell_apps_blocked((uint32_t)now)) {
             jr_display_nav_apps(-1);
         }
         jr_input_event_t iev;
@@ -5512,6 +5535,8 @@ static void voice_task(void *arg)
             }
             const bool physical =
                 (iev.flags & JR_INPUT_FLAG_SYNTHETIC) == 0U;
+            const bool talk_contact = shell_talk_contact(&iev);
+            if (talk_contact) apps_scrub = false;
 
             /* Hold-to-commit ring. PRESS_DOWN starts it, PRESS_UP ends it, and
              * the per-tick update below fills it. Releasing before the 850 ms
@@ -5534,7 +5559,8 @@ static void voice_task(void *arg)
                 apps_scrub = false;
                 s_consent_hold_committed = false;
                 const uint32_t pressed_ms = iev.emitted_ms ? iev.emitted_ms : (uint32_t)now;
-                s_consent_hold_token = physical ? jr_display_consent_token(pressed_ms) : 0;
+                s_consent_hold_token = physical && !talk_contact
+                    ? jr_display_consent_token(pressed_ms) : 0;
                 if (s_consent_hold_token && brain_surface_is_consent_active() &&
                     jr_display_surface_hit_test(iev.x, iev.y) == 1) {
                     s_consent_hold_active = true;
@@ -5586,6 +5612,7 @@ static void voice_task(void *arg)
                     s_consent_hold_active = false;
                     jr_display_surface_hold_set(0U);
                 }
+                if (talk_contact) continue;
                 if (apps_scrub || jr_display_apps_page() >= 0) {
                     apps_scrub = true;
                     continue;
@@ -5633,11 +5660,11 @@ static void voice_task(void *arg)
                 ESP_LOGI(TAG, "consent: suppressed long-press privacy toggle");
                 continue;
             }
-            if (s_watch_peek_until_ms != 0U) {
+            if (!talk_contact && s_watch_peek_until_ms != 0U) {
                 s_watch_peek_until_ms = 0U;
                 caption_reset();   /* a swallowed tap must not strand it */
             }
-            s_glance_until_ms = 0U;   /* a touched glance is a chosen screen */
+            if (!talk_contact) s_glance_until_ms = 0U; /* a touched glance is a chosen screen */
             /* ANY physical contact is activity. The mood ladder was poked
              * only by TAP, so a hand actively sliding the ring — swipe after
              * swipe — still counted as stillness and the device dozed off
@@ -5652,7 +5679,7 @@ static void voice_task(void *arg)
             }
             if (iev.kind == JR_INPUT_TAP) {
                 /* A photo owns the glass. Never tap through to a hidden control. */
-                if (jr_display_canvas_visible()) continue;
+                if (!talk_contact && jr_display_canvas_visible()) continue;
                 atomic_fetch_add(&s_touch_taps, 1U);
                 /* Universal touch feedback (TRANS-05): every tap ripples,
                  * whatever it goes on to mean. Fire-and-forget, self-expiring. */
@@ -5660,7 +5687,7 @@ static void voice_task(void *arg)
                 jr_mood_poke_awake(&s_mood, (uint32_t)now);
                 /* Tap may undo only a mood-owned operational pause. Deliberate
                  * hold/flip privacy remains authoritative. */
-                if (s_mood_rest_disarmed && !s_flip_muted) {
+                if (!talk_contact && s_mood_rest_disarmed && !s_flip_muted) {
                     s_mood_rest_disarmed = false;
                     atomic_store(&s_voice_control_request, VOICE_CONTROL_RESUME);
                     jr_display_caption_clear();
@@ -5691,6 +5718,9 @@ static void voice_task(void *arg)
                     jr_display_ripple(iev.x, iev.y);
                 }
             }
+
+            if (shell_talk_input(&iev, talk_contact, jr_orch_phase(&s_app.orch), now))
+                continue;
 
             /* NOTE: taps are NOT injected as JR_EV_TAP here, and must not be.
              *
@@ -6430,21 +6460,7 @@ static void voice_task(void *arg)
                 } else if (p == JR_ST_SPEAKING) {
                     /* Tap while it talks = stop playback but stay armed.
                      * Deliberate privacy lives on hold, flip, and shade. */
-                    speaking_stop_playback(now);
-                    if (physical) {
-                        /* With the echo gate the owner cannot barge in by
-                         * voice, so this is how a reply is stopped. The
-                         * server is not told (no transport message ends a
-                         * turn without starting another) and keeps sending:
-                         * discard the rest of that reply until its boundary,
-                         * or it would unmute the DAC and play on. Synthetic
-                         * input stops the local audio as before but cannot
-                         * cut the reply: it acts on the session. */
-                        jr_reply_cut_begin(&s_reply_cut, (uint32_t)now);
-                    }
-                    jr_display_caption_set("LISTENING");
-                    ESP_LOGI(TAG, "gesture: tap stopped playback%s",
-                             physical ? " and cut the reply" : "");
+                    shell_stop_reply(now, physical);
                 } else if (p != JR_ST_DRAINING) {
                     /* Tap in any other live phase: harmless attention. */
                     jr_display_caption_set("YES, SIR?");
@@ -6464,7 +6480,7 @@ static void voice_task(void *arg)
         if (codex_tap_pending) {
             const uint32_t tap_now =
                 (uint32_t)jr_clock_now_ms(&s_app.clock);
-            if (!operator_mode_active(tap_now)) {
+            if (jr_display_talk_visible() || !operator_mode_active(tap_now)) {
                 codex_tap_pending = false;
             } else if (tap_now - codex_pending_tap_ms >= 400U) {
                 bool owned = brain_surface_handle_tap(
@@ -6938,6 +6954,21 @@ capture_complete:
             jr_display_present(&s_app.display, f, amp);
         }
 
+        /* A connected microphone alone is not a turn. Keep navigation intact
+         * while the renderer temporarily owns the glass for conversation. */
+        static jr_talk_state_t talk;
+        const bool talk_enabled = !muted && !s_demo_start_ms &&
+            !atomic_load(&s_ota_active) && !operator_mode_active((uint32_t)now) &&
+            !atomic_load(&s_touch_challenge_active) &&
+            (face_phase == JR_ST_LISTENING || face_phase == JR_ST_THINKING ||
+             face_phase == JR_ST_SPEAKING);
+        const jr_talk_mode_t signal = !talk_enabled ? JR_TALK_OFF :
+            face_phase == JR_ST_SPEAKING ? JR_TALK_SPEAKING :
+            face_phase == JR_ST_THINKING ? JR_TALK_THINKING :
+            s_listen_speech_active ? JR_TALK_LISTENING : JR_TALK_READY;
+        const jr_talk_mode_t mode = jr_talk_step(&talk, (uint32_t)now, signal, s_utt.armed);
+        jr_display_talk_set(mode, talk_enabled, (uint32_t)now);
+
         /* Even a codec-paced loop can wake immediately and monopolize CPU1.
          * Always block for at least one tick so IDLE1 services the task WDT. */
         /* CONFIG_FREERTOS_HZ=100: a millisecond conversion is zero ticks.
@@ -7061,6 +7092,8 @@ static void compose_system_instruction(void)
         "immediately. Default to mood wink. Omit style unless requested. "
         "Watch dials like Reactor never limit expressions. A question about "
         "your expressions invites a wink unless asked to explain only. "
+        "Listening, thinking and speaking animate automatically. Occasionally "
+        "use show_expression for a fitting reaction, like proud for a win. "
         "One face per reply. If busy, say so briefly. Never pretend it showed.\n\n";
     char when[160] = "";
     time_t tt = time(NULL);

@@ -12,6 +12,27 @@ extern "C" {
 #define JR_COMPANION_LINE_COUNT 4
 
 typedef enum {
+    JR_TALK_OFF = 0,
+    JR_TALK_READY,
+    JR_TALK_LISTENING,
+    JR_TALK_THINKING,
+    JR_TALK_SPEAKING,
+} jr_talk_mode_t;
+
+/* Zero-initialized, owned by the voice task. */
+typedef struct {
+    jr_talk_mode_t last_active;
+    uint32_t last_active_ms;
+} jr_talk_state_t;
+
+/* Step once per voice loop. READY means an open, quiet microphone. Only
+ * accepted speech or an actual response takes over the current screen.
+ * awaiting extends the gap while the utterance watch waits for a reply.
+ * OFF cancels immediately, including any lingering follow-up window. */
+jr_talk_mode_t jr_talk_step(jr_talk_state_t *state, uint32_t now_ms,
+                            jr_talk_mode_t signal, bool awaiting);
+
+typedef enum {
     JR_COMPANION_OFF,
     JR_COMPANION_NIGHTSTAND,
     JR_COMPANION_GLANCE,

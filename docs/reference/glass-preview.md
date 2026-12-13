@@ -43,11 +43,12 @@ One step per line; `#` starts a comment. Scripts live in `components/jr_display/
 | `swipe up\|down\|left\|right` | A centre-glass swipe, routed as `main.c` does (see below). |
 | `tap X Y` | Trigger the production tap ripple, then hit-test the glass. The privacy button toggles mute, Nano Reef opens the tank, and taps inside the tank drop food. The probe prints the action id. |
 | `set glass auto`, `set glass classic` | Select the automatic Glass 3 or classic compositor. |
-| `set holo on\|off` | Show or hide the Home voice wave. The wire name stays compatible with older dashboards. Use `set glass auto` and `set holo on` for the device defaults. |
+| `set holo on\|off` | Use `set glass auto` and `set holo on` for the default Cyber character on Home. On the device, [Talk](../TOUR.md#talk-mode) works with either `holo` setting. |
 | `set apps 0`, `set apps 1`, `set apps 2`, `set apps off` | Open a launcher page, scroll to a different one or close Apps. |
 | `set expression NAME [CAPTION]`, `set expression off` | Show an expression with an optional caption, or dismiss it. Use a bare mood for Cyber (`set expression proud All green!`) or a [style prefix](../CODEX.md#send-an-expression-or-a-picture) for the other six styles (`set expression iris.wink Nice one`). |
 | `tilt X Y`, `tilt orbit MS MG` | Supply simulated in-plane gravity in milli-g, or make one circular movement over MS milliseconds, then return to neutral. |
 | `set face idle\|listening\|thinking\|speaking\|muted\|error` | Present the requested face and clear any synthetic voice input. Use `set mute on` as well as `set face muted` to model deliberate privacy. |
+| `set talk listening\|thinking\|speaking\|ready [KEY]`, `set talk off` | Take over the current app with Cyber. Listening and Speaking supply simulated audio. Add a five-second reaction such as `set talk speaking wink`. Turn Talk off to return to the app and clear the reaction. |
 | `set voice PEAK` | In unmuted listening or speaking, replay a repeating synthetic phrase with peak amplitude 1–255 and 16 spectrum bands. `set voice 0` stops the signal while keeping the current face. |
 | `set ota preflight`, `set ota receiving PCT`, `set ota verifying`, `set ota rebooting`, `set ota probation`, `set ota valid` | Publish a simulated update stage. Receiving requires a whole percentage from 0 to 100. Each stage holds until the next command. |
 | `set ota blocked`, `set ota failed [PCT]`, `set ota rollback`, `set ota idle` | Exercise refusal, failure at an optional percentage, rollback or a return to idle. |
@@ -61,9 +62,11 @@ Steps other than `wait` take no time. Extending is adding lines; a new verb is o
 
 ### Replaying a conversation
 
+Run `python scripts/glass-preview.py --script talk --fps 24 --out talk.gif` to see Cyber wake up, take over Reef, wink during a reply and return to the same tank. The [script](../../components/jr_display/tests/probe/preview/talk.script) advances phases manually and shortens the waits for a quick preview.
+
 `presence.script` runs for 309 frames at 24 fps (12.875 seconds). Follow the touch at (345, 185), a short question, a thinking pause, silent playback pre-roll, two spoken phrases and the gold muted face. To inspect anticipation, lengthen the `wait` between `set face speaking` and `set voice 236`. To check how the display handles a pause inside a reply, insert `set voice 0`, a wait, then another `set voice` without changing the face.
 
-The probe supplies synthetic amplitude and bands through the same display APIs used by the voice task. It runs offline with no microphone, speaker or model connection. The motion comes from the production compositor. Playback timing and the sensor trajectory are fixtures.
+The probe supplies synthetic amplitude and bands through the same display APIs used by the voice task. It runs offline with no microphone, speaker or model connection. The motion comes from the production compositor. Playback timing and the sensor trajectory are fixtures. The `set face` and `set voice` commands alone do not run the [Talk state machine](display-emote-gfx.md#home-and-talk).
 
 ### Browsing the launcher
 
@@ -87,7 +90,7 @@ Gemini supplied the eight key pose durations for each of the original eight mood
 
 ### Checking update screens
 
-`update.script` puts six one-second stages over a muted Home with the wave, agent rim, caption and a progress card still present. It sends display facts through `jr_display_ota_set`. It never uploads an image, writes flash or reboots a device. These six seconds are a layout test. Real transfer and boot times vary.
+`update.script` shows six one-second stages while a muted Home, agent rim, caption and progress card are active underneath. It sends display facts through `jr_display_ota_set`. It never uploads an image, writes flash or reboots a device. These six seconds are a layout test. Real transfer and boot times vary.
 
 ```bash
 python scripts/glass-preview.py --script update --fps 24 --check --contact-sheet 24 --sheet-cols 3 \
@@ -105,7 +108,7 @@ The probe follows the production `panel_flush` order. Exclusive foregrounds own 
 
 Stand-ins, printed at the end of every run:
 
-- **Home face.** `scripts/glass-preview.py` reads the idle, listening, thinking, speaking and muted contact sheets under `firmware/mascot/reactive/preview/`. Their frame counts and layout follow `STATE_FRAMES` and `write_preview` in `firmware/mascot/gen_reactive_face.py`. The probe supplies these RGB565 frames to the graphics stubs. Production `apply_face` and `program_segment` select the voice segment and decay hold. The stub starts the selected segment immediately and advances it at the requested rate. Idle loops at 24 fps and supplies the fallback for missing sheets and the error face. There is no EAF decoding on the host.
+- **Baked fallback faces.** `scripts/glass-preview.py` reads the idle, listening, thinking, speaking and muted contact sheets under `firmware/mascot/reactive/preview/`. Their frame counts and layout follow `STATE_FRAMES` and `write_preview` in `firmware/mascot/gen_reactive_face.py`. The probe supplies these RGB565 frames to the graphics stubs. Production `apply_face` and `program_segment` select the voice segment and decay hold. The stub starts the selected segment immediately and advances it at the requested rate. Idle loops at 24 fps and supplies the fallback for missing sheets and the error face. There is no EAF decoding on the host.
 - **Baked dials.** For DIVER, DRESS, PILOT, FUTURE, SKELETON and CELESTIAL, the host composites `dial_*_preview.png` on black, converts it to RGB565 and blits it through `apply_dial`. Hands, caption plate, bloom and date use production code. The probe has no EAF decoder. Its six preview slots omit the ORRERY and REACTOR backgrounds used on the device. JARVIS and MINIMAL draw entirely in code.
 - **Face and dial binding is instant.** On the device a face change is an engine rebind with its own latency. The preview switches the background in the frame the nav word changes. A pop that appears exactly where a background changes may be this, so check the layer that moved before calling it firmware.
 - **Input is replayed, not routed.** `main.c` does not link on the host. The verbs call the same `jr_display_nav_*`, `jr_display_watch_style_step`, `jr_display_bloom` (not on a style change any more) and `jr_display_caption_set` / `jr_display_caption_label` functions in the order of the swipe handler (`main.c:3541-3700`, `shell_vertical_navigation`, `shell_dismiss`). Not modelled: edge swipes (volume/brightness), left/right on the shade (volume), the 10 s watch peek, cues and sounds, the mood ladder and rest/dream compositing, the room-light IMU input.

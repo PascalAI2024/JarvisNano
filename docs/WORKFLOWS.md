@@ -46,7 +46,7 @@ sequenceDiagram
     participant G as Gemini Live
     participant L as Local tools
     participant M as JarvisMCP (Keep-Alive)
-    participant D as Speaker + Glass Halo
+    participant D as Speaker + Talk
 
     U->>A: Speak or say "Jarvis"
     A->>A: 24->16 kHz AEC + WakeNet9 detect
@@ -64,10 +64,10 @@ sequenceDiagram
     end
     C->>G: functionResponse
     G-->>D: 24 kHz PCM -> Adaptive Jitter Buffer
-    D->>U: ES8311 audio + DAC-synced speech cadence halo
+    D->>U: ES8311 audio + playback-driven smile
 ```
 
-A [guided tour](PROTOCOL.md#voice-navigation) advances one step per user turn. For a [voice reaction](PROTOCOL.md#voice-expressions), the board checks privacy and screen ownership before accepting a five-second silent face.
+A [guided tour](PROTOCOL.md#voice-navigation) advances one step per user turn. [Talk](TOUR.md#talk-mode) fills the screen during the conversation and returns to the lesson afterward. An accepted [voice reaction](PROTOCOL.md#voice-expressions) changes the character’s expression for five seconds without adding a sound.
 
 ## 3. Adaptive Power & Deep-Sleep Ladder
 

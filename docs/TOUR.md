@@ -4,6 +4,21 @@ On a Nano with Wi-Fi and Gemini Live set up, say **“Jarvis, give me a tour.”
 
 **[Try the browser walkthrough](https://pascalai2024.github.io/JarvisNano/deck/#tour)** · [Gesture map](INPUT_MAP.md) · [Explore 112 expressions](https://pascalai2024.github.io/JarvisNano/#studio)
 
+## Talk mode
+
+Cyber greets you on Home. If you see gold, sleepy eyes, the mic is muted. Hold the centre to unmute.
+
+Open **Apps → Reef** and ask **“Jarvis, what time is it?”** Once Nano detects speech, the character fills the screen. A quiet, open microphone leaves the fish in view.
+
+| Look for | What it means |
+| --- | --- |
+| **Listening** | The headset bars follow your voice. |
+| **Thinking** | Nano is waiting for the reply. |
+| **Speaking** | The smile moves with playback. Tap once to interrupt. |
+| **Ready** | You have about three seconds to follow up before the reef returns. |
+
+Ask **“Give me an Iris wink”** to change the expression for five seconds. You can still hold the centre to mute. A consent request or firmware update takes priority.
+
 ## At your pace
 
 Say **next**, **previous**, **repeat** or **stop the tour**. Each step opens a real screen. Try the gesture before moving on. You can always ask **“What can I do here?”** for the screen you’re looking at.
@@ -18,7 +33,7 @@ Say **next**, **previous**, **repeat** or **stop the tour**. Each step opens a r
 | 6 · Weather | Swipe down through the centre to advance one screen. |
 | 7 · Nano Reef | Tap to feed. Swipe sideways to change habitat or down to leave. |
 | 8 · Controls | Try the left arc for volume or the right for brightness. |
-| 9 · Home | Ask for a Cyber wink. Tap the face to dismiss it. |
+| 9 · Home | Ask for a Cyber wink. Watch the expression change during Talk. |
 
 The lesson pauses while you practise. It ends when you name another destination, finish, stop or leave it idle for three minutes. Stopping keeps your current view. A tutorial step never starts a Focus session or changes privacy.
 

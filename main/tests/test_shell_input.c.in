@@ -15,8 +15,10 @@ enum { DISPLAY_MAX_FISH = JR_AQ_MAX_FISH };
 #include "jr_core/aquarium.h"
 _Static_assert(DISPLAY_MAX_FISH == JR_AQ_MAX_FISH, "tank and display capacity must agree");
 #include "jr_core/desk_mode.h"
+#include "jr_core/echo_gate.h"
 #include "jr_core/mood.h"
 #include "jr_core/session.h"
+#include "jr_display/companion.h"
 #include "jr_tools/jr_tools.h"
 #include "jr_core/timer.h"
 #include "jr_core/cue.h"
@@ -106,6 +108,9 @@ bool jr_imu_tilt_read(int *x, int *y)
 
 /* Stand-ins for the voice task, surface lock and NVS, kept off the device. */
 static struct { struct { jr_session_t session; } orch; } s_app;
+static uint64_t speaker_stop_ms;
+static jr_reply_cut_t s_reply_cut;
+static void speaking_stop_playback(uint64_t now) { speaker_stop_ms = now; }
 static jr_mood_state_t s_mood;
 static _Atomic bool s_touch_challenge_start_requested, s_glass_poke_req;
 static _Atomic uint32_t s_pairing_claim_code, s_pairing_claim_until_ms;
@@ -464,6 +469,92 @@ static void test_launcher_tilt(void)
     reset_nav();
 }
 
+static bool talk_event(jr_input_kind_t kind, uint8_t flags, jr_state_t phase, uint64_t now)
+{
+    const jr_input_event_t ev = { .kind = kind, .flags = flags, .x = 233, .y = 233 };
+    return shell_talk_input(&ev, shell_talk_contact(&ev), phase, now);
+}
+
+/* Feed the real compositor. The first strip publishes which screen owns input. */
+static bool talk_scan(jr_talk_mode_t mode, uint32_t now)
+{
+    uint16_t strip[HUD_W * STRIP_ROWS] = {0};
+    jr_display_talk_set(mode, true, now);
+    s_fade_prev_ms = now;
+    apply_foreground_screen(&s_display, 0, STRIP_ROWS, strip);
+    return jr_display_talk_visible();
+}
+
+static void test_talk_contacts(void)
+{
+    reset_nav();
+    jr_display_nav_apps(1);
+    s_voice_privacy_paused = false;
+    s_last_tap_ms = 100;
+    s_reef_repeat = true;
+    CHECK(talk_scan(JR_TALK_LISTENING, 110) && jr_display_apps_hit(SP_CX, 141) == -1,
+          "listener takes the glass and withdraws launcher targets");
+    CHECK(talk_event(JR_INPUT_TAP, 0, JR_ST_LISTENING, 120) &&
+          !s_last_tap_ms && !s_reef_repeat && !speaker_stop_ms,
+          "tapping the listener cannot launch, feed, or prime a double-tap");
+    lean_for(160, 400, true, 7);
+    CHECK(!lean_for(-160, 400, true, 5) && jr_display_apps_page() == 1,
+          "a hidden launcher ignores tilt");
+    CHECK(talk_scan(JR_TALK_THINKING, 130), "thinking retains input");
+    CHECK(talk_event(JR_INPUT_SWIPE, JR_INPUT_FLAG_TOP_EDGE, JR_ST_THINKING, 130) &&
+          talk_event(JR_INPUT_TAP, JR_INPUT_FLAG_SYNTHETIC, JR_ST_THINKING, 140),
+          "top edge and remote input cannot select hidden screens");
+
+    CHECK(talk_scan(JR_TALK_SPEAKING, 490), "reply retains input");
+    s_ask_tap_grace_ms = 500;
+    CHECK(talk_event(JR_INPUT_TAP, 0, JR_ST_SPEAKING, 499) &&
+          talk_event(JR_INPUT_SWIPE, 0, JR_ST_SPEAKING, 510) && !speaker_stop_ms,
+          "answer grace and swipes leave playback alone");
+    CHECK(talk_event(JR_INPUT_TAP, JR_INPUT_FLAG_SYNTHETIC, JR_ST_SPEAKING, 520) &&
+          speaker_stop_ms == 520 && !s_reply_cut.cuts, "diagnostic tap only stops local playback");
+    const uint64_t clock = (uint64_t)UINT32_MAX + 600U;
+    CHECK(talk_event(JR_INPUT_TAP, 0, JR_ST_SPEAKING, clock) &&
+          speaker_stop_ms == clock && s_reply_cut.cuts == 1 &&
+          jr_reply_cut_drop_audio(&s_reply_cut, (uint32_t)clock + 20U),
+          "physical tap cuts the reply including late audio");
+    jr_reply_cut_boundary(&s_reply_cut);
+    CHECK(!jr_reply_cut_drop_audio(&s_reply_cut, (uint32_t)clock + 25U) &&
+          !s_voice_privacy_paused, "the next turn plays and privacy is unchanged");
+    s_ask_tap_grace_ms = 0;
+    CHECK(talk_scan(JR_TALK_READY, 650), "ready retains input");
+    CHECK(!talk_event(JR_INPUT_PRESS_DOWN, 0, JR_ST_LISTENING, 700) &&
+          !talk_event(JR_INPUT_LONG_PRESS, 0, JR_ST_LISTENING, 1550) &&
+          !talk_event(JR_INPUT_PRESS_UP, 0, JR_ST_LISTENING, 1600),
+          "privacy hold and release remain available on the character");
+    talk_event(JR_INPUT_PRESS_DOWN, 0, JR_ST_LISTENING, 1700);
+    CHECK(!talk_scan(JR_TALK_OFF, 1750) && jr_display_apps_hit(SP_CX, 141) == 3,
+          "the same page resumes after the turn");
+    CHECK(talk_event(JR_INPUT_TAP, 0, JR_ST_LISTENING, 1750) &&
+          !talk_event(JR_INPUT_PRESS_UP, 0, JR_ST_LISTENING, 1750) &&
+          !talk_event(JR_INPUT_TAP, 0, JR_ST_LISTENING, 1800),
+          "a tap begun on the character cannot hit the restored page");
+    const jr_input_event_t detent = { .kind = JR_INPUT_BEZEL_SCRUB };
+    CHECK(jr_display_talk_react("wink", 1810, 60) && talk_scan(JR_TALK_OFF, 1820) &&
+          talk_event(JR_INPUT_TAP, 0, JR_ST_LISTENING, 1825),
+          "a tool reaction outside speech also owns the glass");
+    CHECK(shell_talk_contact(&detent), "Talk captures a bezel stroke already under way");
+    CHECK(!talk_scan(JR_TALK_OFF, 1870), "reaction expires");
+    CHECK(shell_talk_contact(&detent), "the captured stroke cannot adjust hidden levels");
+    talk_event(JR_INPUT_PRESS_UP, 0, JR_ST_LISTENING, 1900);
+    jr_display_nav_apps(-1);
+    s_timers.slots[0].state = JR_TIMER_RINGING;
+    jr_display_timer_set(true, true, 0, 0, "TEA");
+    CHECK(!talk_scan(JR_TALK_SPEAKING, 1990) &&
+          !talk_event(JR_INPUT_TAP, 0, JR_ST_SPEAKING, 2000) && speaker_stop_ms == clock,
+          "a visible alarm gets the tap even during speech");
+    s_timers.slots[0].state = JR_TIMER_IDLE;
+    jr_display_timer_set(false, false, 0, 0, NULL);
+    talk_scan(JR_TALK_OFF, 2050);
+    s_voice_privacy_paused = true;
+    jr_display_caption_clear();
+    reset_nav();
+}
+
 static uint32_t flip_ms;
 static jr_imu_t sample;
 static void flip_for(const char *orientation, int polls)
@@ -766,6 +857,10 @@ static void test_reef_taps(void)
     CHECK(app_aquarium_feed(ev.x, ev.y, true) < 0 && !opens, "hidden target refused under lock");
     const uint32_t visit = atomic_load(&s_aq_slot) & ~AQ_INDEX;
     atomic_store(&s_aq_visible, visit);
+    CHECK(talk_scan(JR_TALK_LISTENING, 1020) &&
+          !jr_display_aquarium_visible() && app_aquarium_feed(ev.x, ev.y, true) < 0 &&
+          !opens, "a previous tank frame cannot accept a feed through the character");
+    talk_scan(JR_TALK_OFF, 1040);
     const size_t baseline = s_stub_heap_bytes;
     s_stub_malloc_fail = 1;
     shell_reef_tap(&ev, true, 1100);
@@ -850,6 +945,7 @@ int main(void)
     test_local_controls();
     test_launcher();
     test_launcher_tilt();
+    test_talk_contacts();
     test_flip_privacy();
     test_voice_tour();
     test_voice_navigation_rejections();

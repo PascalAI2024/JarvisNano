@@ -54,7 +54,7 @@ Swipe down on the idle glass to restart normally. With no authenticated session,
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/` | Open (LAN) | Embedded **Wi-Fi Command Deck** (`main/diagnostics.html`) with a live 466×466 mirror, 10 watch dials, timers, stopwatch, NVS notes, Codex Studio, board probe, crash forensics and logs |
-| `POST` | `/api/glass` | Token + Control | Accepts `screen=jarvis\|watch\|weather\|status\|activity\|desk`, `style=jarvis\|diver\|dress\|pilot\|minimal\|future\|skeleton\|celestial\|orrery\|reactor`, `hbm=0\|1` (returns `409` if thermal or battery limits prevent activation), `ui_sounds=0\|1` and `holo=0\|1` (Home voice wave). Preserves privacy and lease state. |
+| `POST` | `/api/glass` | Token + Control | Accepts `screen=jarvis\|watch\|weather\|status\|activity\|desk`, `style=jarvis\|diver\|dress\|pilot\|minimal\|future\|skeleton\|celestial\|orrery\|reactor`, `hbm=0\|1` (returns `409` if thermal or battery limits prevent activation), `ui_sounds=0\|1` and `holo=0\|1` (Home character on Glass 3 Auto). Talk works with either `holo` setting. Preserves privacy and lease state. |
 | `GET` | `/api/notes` | Token | Read NVS-persisted quick desk notes (`{count, max, notes:[{id, text, created_s}]}`) |
 | `POST` | `/api/notes` | Token + Control | Add a note via JSON `{"text":"..."}` (or `?text=...`), delete one (`?delete=<id>`), or clear all (`?clear=1`) |
 | `POST` | `/api/debug/timer` | Token + Control | Set/manage on-device timers: `?sec=N[&label=...]`, Pomodoro `?focus=M[&label=...]`, `?cancel=1[&label=...]`, or `?dismiss=1` |
@@ -65,7 +65,14 @@ Swipe down on the idle glass to restart normally. With no authenticated session,
 
 On a paired host, run `python scripts/jarvisctl.py doctor --json` for a read-only health and cockpit summary. Add `--watch 5` to sample frame and flush counters for five seconds. This checks software activity. Only a physical check confirms what the panel shows.
 
-In `/api/cockpit`, `tools.declared` counts voice declarations and `tools.show_expression` reports whether the voice catalogue includes the tool, even during privacy pause. `tools.tour_steps` reports the number of guided lessons. `display.view` includes the launcher, Reef and panels while `display.space` tracks the underlying ring. `display.expressions` indicates renderer support and `display.expression_active` reports an active face.
+In `/api/cockpit`, `tools.declared` counts voice declarations and `tools.show_expression` reports whether the voice catalogue includes the tool, even during privacy pause. `tools.tour_steps` reports the number of guided lessons.
+
+| Cockpit field | Meaning |
+| --- | --- |
+| `display.view` · `display.talk_visible` | `talk` and `true` while [Talk](TOUR.md#talk-mode) fills the screen. |
+| `display.talk_phase` · `display.talk_mood` | Conversation phase and facial expression. Outside Talk these read `off` and `none`. |
+| `display.return_view` · `display.space` | Navigation destination, including Apps, Reef and panels, and the underlying ring screen. |
+| `display.expressions` · `display.expression_active` | Renderer support and whether a requested reaction or expression card is active. |
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -172,7 +179,7 @@ The [catalogue](../main/main.c) holds 32 declarations. Fast starts with 25 local
 | `set_battery_care` | `enable` | Choose the desk or travel charging limit |
 | `show_gist` | `kind`, `eyebrow`, `hero`, `detail?`, `footer?` | Show a short reply on the glass |
 | `aquarium` | `action`, `species?`, `name?`, `biome?` | Manage Nano Reef or read tank status |
-| `show_expression` | `mood`, `style?` | Show a [silent animated face](#voice-expressions) for five seconds |
+| `show_expression` | `mood`, `style?` | Change the [Talk expression](#voice-expressions) for five seconds without playing a cue |
 
 #### Voice navigation
 
@@ -186,7 +193,7 @@ Use `set_glass` for one action per user turn. Its `screen` values are separate f
 | Change watch dial | `next_dial`, `prev_dial` |
 | Get help or take the tour | `help`, `tour`, `repeat`, `stop` |
 
-`{"screen":"help"}` explains the current view. `{"screen":"tour"}` starts the [nine-step tour](TOUR.md) at Home. The response includes `screen`, `watch_style`, `step`, `steps`, `wait` and `tip`. Speak the tip, then wait for the user. Keep faces and cards off the glass during the step. If the glass is busy, explain briefly and stop.
+`{"screen":"help"}` explains the current view. `{"screen":"tour"}` starts the [nine-step tour](TOUR.md) at Home. The response includes `screen`, `watch_style`, `step`, `steps`, `wait` and `tip`. Speak the tip, then let Talk return to the lesson and wait for the user. If the glass is busy, explain briefly and stop.
 
 During a tour, `next` advances one lesson, `previous` or `back` goes back one, `repeat` reopens the current step and `stop` ends the tour in place. The tour expires after three minutes of inactivity. Outside a tour, `next` and `previous` move between Apps pages or ring screens.
 
@@ -194,18 +201,18 @@ During a tour, `next` advances one lesson, `previous` or `back` goes back one, `
 
 #### Voice expressions
 
-“Give me an Iris wink” maps to `show_expression` with `{"mood":"wink","style":"iris"}`. For “show me an expression”, the default is a Cyber wink. Each new voice reaction can replace the previous voice reaction and restart its five seconds. Tap the face to dismiss it.
+“Give me an Iris wink” maps to `show_expression` with `{"mood":"wink","style":"iris"}`. For “show me an expression”, the default is a Cyber wink. Each reaction changes the face within Talk and restarts the five-second timer. The conversation phase and navigation target stay intact. A tap during speech interrupts the reply.
 
 - `mood` accepts `hello`, `curious`, `thinking`, `happy`, `proud`, `oops`, `sleepy`, `love`, `listening`, `scanning`, `wink`, `laughing`, `alert`, `working`, `success` or `party`.
 - `style` accepts `cyber` (default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. Omit it unless the user names an art style. All ten watch dials support every expression. A dial accidentally supplied as `style` maps to Cyber and leaves the watch unchanged. Captions and custom durations belong to the [paired surface API](CODEX.md#send-an-expression-or-a-picture).
 
-`{"ok":true,"accepted":true,"mood":"wink","style":"iris","ttl_ms":5000}` confirms compositor acceptance. Privacy, pairing, consent, updates, demos, ringing timers and existing screen owners take priority. On `invalid_expression`, `screen_busy`, `display_unavailable` or `stale_session`, skip the reaction for this turn.
+`{"ok":true,"accepted":true,"mood":"wink","style":"iris","ttl_ms":5000}` confirms compositor acceptance. Privacy, pairing, consent, updates, demos, ringing timers, active cards, choices and operator leases take priority. On `invalid_expression`, `screen_busy`, `display_unavailable` or `stale_session`, skip the reaction for this turn.
 
 #### Voice diagnostics
 
 The paired `GET /api/cockpit` exposes `tools.expression_calls` and `tools.last_expression`. The latter records `none`, `accepted`, `invalid`, `busy`, `unavailable` or `stale`. Other tool calls leave it untouched. The result records the request outcome without retaining its arguments.
 
-`device_status` reads counters without capturing a frame. `screen` identifies the current view (`jarvis` for Home) and `muted` covers manual and face-down privacy. `tools` counts declarations. Here `show_expression` means the screen can accept a reaction **right now**. `fps`, `render_ms` (mean render time per frame) and `flush_errors` describe display activity. `heap` and `largest_block` give free internal RAM and its largest contiguous block in bytes.
+`device_status` reads counters without capturing a frame. `screen` identifies the navigation destination under Talk (`jarvis` for Home) and `muted` covers manual and face-down privacy. `tools` counts declarations. Here `show_expression` means the screen can accept a reaction **right now**. `fps`, `render_ms` (mean render time per frame) and `flush_errors` describe display activity. `heap` and `largest_block` give free internal RAM and its largest contiguous block in bytes.
 
 ### Auto only
 

@@ -121,8 +121,10 @@ expose the counters below.
 ### Catch a hitch during motion
 
 Open **Apps → Reef** and let the water settle. On a paired host, run a
-read-only watch for 1–60 seconds. Repeat separately during an expression or
-while the live voice wave moves to compare scenes.
+read-only watch for 1–60 seconds. Repeat while speaking to Nano. In
+[`/api/cockpit`](PROTOCOL.md), check that `display.view` changes from `reef`
+to `talk` and `display.return_view` stays `reef`. Watch `display.talk_phase`
+and `display.talk_mood` separately when requesting a wink.
 
 ```bash
 python3 scripts/jarvisctl.py doctor --watch 10
@@ -136,7 +138,7 @@ python3 scripts/jarvisctl.py doctor --watch 10 --json
 | **Sync** | `te_waits` and `te_timeouts` | Look for new waits with few or no timeouts on a moving tank. Quiet screens can skip waits. |
 
 The host samples the firmware counters at most once a second. JSON shows
-changes under `watch`. Only the tank, expressions and live voice wave count
+changes under `watch`. Only the tank, expressions (including Talk) and live voice wave count
 towards **Pacing**. Switching between these types or entering low-rate rest
 breaks the run.
 

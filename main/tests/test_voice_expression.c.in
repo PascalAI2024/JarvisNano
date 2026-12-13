@@ -29,7 +29,10 @@ static _Atomic uint32_t s_pairing_claim_until_ms, s_pairing_claim_code;
 static uint32_t s_demo_start_ms;
 static struct { bool active; } s_tool_consent;
 static bool s_brain_lock = true, contended, held, reject;
-static int blocked;
+static enum {
+    CLEAR, OPERATOR, NOT_READY, UPDATING, BOOTING, TEST_PATTERN, CHOICES, SURFACE, RINGING
+} blocked;
+static enum { HOME, NAV, CANVAS, GIST, DESK, REEF } scene;
 static unsigned calls, pokes;
 static uint32_t test_now = UINT32_MAX - 1000U;
 #define pdTRUE true
@@ -40,28 +43,29 @@ static bool xSemaphoreTake(bool lock, unsigned wait)
     return held;
 }
 static void xSemaphoreGive(bool lock) { CHECK(lock && held); held = false; }
-#define operator_mode_active(now) ((void)(now), blocked == 1)
-#define jr_display_is_ready() (blocked != 2)
-#define jr_display_update_visible() (blocked == 3)
-#define jr_display_boot_ignition_active() (blocked == 4)
-#define jr_display_get_test_pattern() (blocked == 5)
-#define jr_display_nav_overlay() (blocked == 6)
-#define jr_display_choices_active() (blocked == 7)
-#define jr_display_surface_is_active() (blocked == 8 || s_brain_surface.active)
-#define jr_display_canvas_active() (blocked == 9)
-#define jr_display_gist_active() (blocked == 10)
-#define jr_display_desk_mode_active() (blocked == 11)
-#define jr_display_aquarium_active() (blocked == 12)
-#define jr_timer_any_ringing(t) (blocked == 13)
+#define operator_mode_active(now) ((void)(now), blocked == OPERATOR)
+#define jr_display_is_ready() (blocked != NOT_READY)
+#define jr_display_update_visible() (blocked == UPDATING)
+#define jr_display_boot_ignition_active() (blocked == BOOTING)
+#define jr_display_get_test_pattern() (blocked == TEST_PATTERN)
+#define jr_display_nav_overlay() (scene == NAV)
+#define jr_display_choices_active() (blocked == CHOICES)
+#define jr_display_surface_is_active() (blocked == SURFACE)
+#define jr_display_canvas_active() (scene == CANVAS)
+#define jr_display_gist_active() (scene == GIST)
+#define jr_display_desk_mode_active() (scene == DESK)
+#define jr_display_aquarium_active() (scene == REEF)
+#define jr_timer_any_ringing(t) (blocked == RINGING)
 #define jr_mood_poke_awake(m, now) (++pokes)
-static jr_display_surface_t received;
-esp_err_t jr_display_surface_present(const jr_display_surface_t *view)
+static char received[32];
+bool jr_display_talk_react(const char *name, uint32_t now_ms, uint32_t ttl_ms)
 {
-    CHECK(held && view->kind == JR_DISPLAY_SURFACE_EXPRESSION);
-    CHECK(view->action_count == 0 && !view->body[0]);
+    CHECK(held && now_ms == test_now && ttl_ms == 5000U);
+    CHECK(jr_expression_index(name) >= 0 && strlen(name) < sizeof received);
     ++calls;
-    received = *view;
-    return reject ? -1 : ESP_OK;
+    if (reject) return false;
+    strcpy(received, name);
+    return true;
 }
 
 __PRODUCTION__
@@ -154,15 +158,14 @@ static void request(const char *json, jr_tool_status_t status, const char *expec
     if (result.status != status)
         fprintf(stderr, "Unexpected status %d for fixture %s\n", result.status, json ? json : "(null)");
     CHECK(!held && result.status == status);
+    /* The talk character never allocates, replaces or clears a paired surface. */
+    CHECK(!memcmp(before, &s_brain_surface, sizeof before));
     cJSON *reply = cJSON_ParseWithOpts(result.response_json, NULL, true);
     CHECK(cJSON_IsObject(reply));
     if (status == JR_TOOL_STATUS_OK) {
         CHECK(cJSON_IsTrue(cJSON_GetObjectItem(reply, "accepted")));
         CHECK(calls == was + 1 && pokes == awake + 1 && s_glass_poke_req);
-        CHECK(!strcmp(received.title, expected) && !strcmp(s_brain_surface.view.title, expected));
-        CHECK(s_brain_surface.active && s_brain_surface.voice_expression && !s_brain_surface.local_owned);
-        CHECK(!s_brain_surface.session[0] && !s_brain_surface.id[0]);
-        CHECK(s_brain_surface.expires_ms == test_now + 5000U);
+        CHECK(!strcmp(received, expected));
         CHECK(cJSON_GetObjectItem(reply, "ttl_ms")->valueint == 5000);
         const char *style = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "style"));
         const char *mood = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "mood"));
@@ -171,7 +174,6 @@ static void request(const char *json, jr_tool_status_t status, const char *expec
         CHECK(dot ? strlen(style) == (size_t)(dot - expected) && !strncmp(style, expected, strlen(style))
                   : !strcmp(style, "cyber"));
     } else {
-        CHECK(!memcmp(before, &s_brain_surface, sizeof before));
         CHECK(calls == was + reject && awake == pokes && !s_glass_poke_req);
         CHECK(!cJSON_HasObjectItem(reply, "accepted"));
         const cJSON *error = cJSON_GetObjectItem(reply, "error");
@@ -197,7 +199,6 @@ static void check_voice_aliases(void)
         char json[96];
         snprintf(json, sizeof json, "{\"mood\":\"wink\",\"style\":\"%s\"}", cyber_styles[i]);
         request(json, JR_TOOL_STATUS_OK, "wink");
-        s_brain_surface = (brain_surface_state_t){0};
     }
     static const struct { const char *json, *art; } aliases[] = {
         {"{\"mood\":\"smile\"}", "happy"},
@@ -212,7 +213,6 @@ static void check_voice_aliases(void)
     };
     for (size_t i = 0; i < sizeof aliases / sizeof *aliases; ++i) {
         request(aliases[i].json, JR_TOOL_STATUS_OK, aliases[i].art);
-        s_brain_surface = (brain_surface_state_t){0};
     }
 }
 
@@ -220,34 +220,31 @@ static void check_voice_replacement(void)
 {
     const char *next = "{\"mood\":\"smile\",\"style\":\"reactor\"}";
     const uint32_t start = test_now;
+    /* An inactive paired view can still hold metadata. A reaction must
+     * preserve it even while replacing another live reaction. */
+    strcpy(s_brain_surface.session, "paired");
+    strcpy(s_brain_surface.id, "face");
+    s_brain_surface.view.kind = JR_DISPLAY_SURFACE_EXPRESSION;
+    strcpy(s_brain_surface.view.title, "happy");
     request("{\"mood\":\"Wink\"}", JR_TOOL_STATUS_OK, "wink");
     test_now += 2000U; /* Still active, across tick rollover. */
+    scene = REEF;
     s_tool_consent.active = true;
     request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
     s_tool_consent.active = false;
     s_voice_privacy_paused = true;
     request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
     s_voice_privacy_paused = false;
-    blocked = 9; /* canvas */
-    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
-    blocked = 0;
     reject = true;
     request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    CHECK(!strcmp(received, "wink"));
     reject = false;
     request(next, JR_TOOL_STATUS_OK, "happy");
-    /* A leftover voice tag alone cannot authorise replacing an active
-     * display after the voice surface has been released. */
-    s_brain_surface.active = false;
-    blocked = 8;
-    request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
-    blocked = 0;
-    s_brain_surface.active = true;
     /* A paired face may have identical artwork, but a different owner. */
-    s_brain_surface.voice_expression = false;
-    strcpy(s_brain_surface.session, "paired");
-    strcpy(s_brain_surface.id, "face");
+    s_brain_surface.active = true;
     request(next, JR_TOOL_STATUS_UNAVAILABLE, NULL);
     s_brain_surface = (brain_surface_state_t){0};
+    scene = HOME;
     test_now = start;
 }
 
@@ -265,7 +262,7 @@ static void check_reactor_round_trip(void)
     jr_command_t cmd = {.tool_args = call->tool_args, .session_gen = 17};
     local_tool_result_t result = {0};
     device_show_expression(&cmd, &result, test_now);
-    CHECK(result.status == JR_TOOL_STATUS_OK && !strcmp(received.title, "wink"));
+    CHECK(result.status == JR_TOOL_STATUS_OK && !strcmp(received, "wink"));
     char *wire = jr_gemini_build_tool_response(call->call_id_text, call->tool_name, result.response_json);
     jr_gemini_parse_free(&packet);
     CHECK(wire);
@@ -279,7 +276,6 @@ static void check_reactor_round_trip(void)
     CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(reply, "style")), "cyber"));
     CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(reply, "mood")), "wink"));
     cJSON_Delete(root);
-    s_brain_surface = (brain_surface_state_t){0};
 }
 
 int main(void)
@@ -298,7 +294,6 @@ int main(void)
                      s ? (int)strlen(prefix) - 1 : 5, s ? prefix : "cyber", mood);
             snprintf(expected, sizeof expected, "%s%s", prefix, mood);
             request(json, JR_TOOL_STATUS_OK, expected);
-            s_brain_surface = (brain_surface_state_t){0};
         }
     }
     check_reactor_round_trip();
@@ -320,8 +315,14 @@ int main(void)
     };
     for (size_t n = 0; n < sizeof invalid / sizeof *invalid; ++n)
         request(invalid[n], JR_TOOL_STATUS_INVALID_ARGS, NULL);
-    for (blocked = 1; blocked <= 13; ++blocked) request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
-    blocked = 0;
+    for (scene = HOME; scene <= REEF; ++scene) {
+        blocked = CLEAR;
+        request(valid, JR_TOOL_STATUS_OK, "wink");
+        for (blocked = OPERATOR; blocked <= RINGING; ++blocked)
+            request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
+    }
+    scene = HOME;
+    blocked = CLEAR;
 #define BUSY(flag) do { flag = true; request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL); flag = false; } while (0)
     BUSY(s_voice_privacy_paused); BUSY(s_flip_muted); BUSY(s_ota_active); BUSY(contended);
     BUSY(s_touch_challenge_active); BUSY(s_touch_challenge_start_requested); BUSY(s_tool_consent.active);
@@ -337,7 +338,6 @@ int main(void)
     request(valid, JR_TOOL_STATUS_UNAVAILABLE, NULL);
     s_pairing_claim_until_ms = UINT32_MAX - 1000U;
     request(valid, JR_TOOL_STATUS_OK, "wink");
-    s_brain_surface = (brain_surface_state_t){0};
     s_pairing_claim_code = s_pairing_claim_until_ms = 0U;
     ++s_app.orch.session.session_gen;
     request(valid, JR_TOOL_STATUS_STALE, NULL);

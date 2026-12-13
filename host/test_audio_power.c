@@ -391,12 +391,20 @@ static void test_production_echo_gate_sits_inside_the_privacy_branch_and_keeps_c
     char *send_uplink = strstr(s, "const bool send_uplink =");
     TEST_ASSERT_NOT_NULL(send_uplink); TEST_ASSERT_TRUE(send_uplink < gate);
     free(s);
-    /* The reply cut starts only from a physical tap. */
+    /* Both tap paths use the same physical-only reply cut. */
     s = source_section("main/main.c", "} else if (p == JR_ST_SPEAKING) {",
                        "} else if (p != JR_ST_DRAINING) {");
+    TEST_ASSERT_NOT_NULL(strstr(s, "shell_stop_reply(now, physical);"));
+    free(s);
+    s = source_section("main/main.c", "static bool shell_talk_input(", "static void voice_task(");
+    TEST_ASSERT_NOT_NULL(strstr(s, "shell_stop_reply(now, !(ev->flags & JR_INPUT_FLAG_SYNTHETIC));"));
+    free(s);
+    s = source_section("main/main.c", "static void shell_stop_reply(", "static bool shell_talk_contact(");
     char *phys = strstr(s, "if (physical) {");
     char *cut = strstr(s, "jr_reply_cut_begin(");
     TEST_ASSERT_NOT_NULL(phys); TEST_ASSERT_NOT_NULL(cut); TEST_ASSERT_TRUE(phys < cut);
+    char *end = strchr(phys, '}');
+    TEST_ASSERT_NOT_NULL(end); TEST_ASSERT_TRUE(cut < end);
     free(s);
 }
 static void test_production_wake_barge_is_fed_only_from_a_live_unmuted_frame(void)

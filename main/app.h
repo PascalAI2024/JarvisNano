@@ -290,7 +290,6 @@ typedef struct {
 typedef struct {
     bool active;
     bool local_owned;
-    bool voice_expression; /* transient local face, no remote session or action */
     char session[BRAIN_SESSION_CAP];
     char id[BRAIN_SURFACE_ID_CAP];
     uint32_t inbox_seq;

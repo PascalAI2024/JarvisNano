@@ -17,6 +17,7 @@
 
 #include "esp_err.h"
 #include "jr_ports/display.h"
+#include "jr_display/companion.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -265,6 +266,13 @@ esp_err_t jr_display_surface_present(const jr_display_surface_t *surface);
 void jr_display_surface_dismiss(void);
 bool jr_display_surface_is_active(void);
 bool jr_display_expression_active(void);
+
+/* Voice task owns phase and timed reactions. Input and diagnostics observe
+ * the frame selected by the renderer, even if a higher priority UI intervenes. */
+void jr_display_talk_set(jr_talk_mode_t mode, bool enabled, uint32_t now_ms);
+bool jr_display_talk_react(const char *name, uint32_t now_ms, uint32_t ttl_ms);
+bool jr_display_talk_visible(void);
+void jr_display_talk_status(const char **phase, const char **mood);
 /* Zero for input predating the last complete consent scan or while hidden. */
 uint32_t jr_display_consent_token(uint32_t emitted_ms);
 bool jr_display_canvas_visible(void);
@@ -345,6 +353,7 @@ bool jr_display_hud_enabled(void);
  * edges ease over ~250 ms render-side (band and text together); text swaps
  * while visible stay immediate — a live transcript must not lag its voice. */
 void jr_display_caption_set(const char *text);
+void jr_display_caption_transcript(const char *text);
 /* A caption that names where you are, not something being said: the name of a
  * screen the swipe landed on, or the watch style just chosen. It is a LABEL:
  * text with a soft halo and no plate behind it; when it replaces a label already

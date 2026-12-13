@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Companion reactions. All styles share one clock.
- * Pose is a pure function of the card clock so an eyelid
- * never jumps between strips, even when the frame rate changes.
+ * The clock and optional voice snapshot stay fixed for a whole scan
+ * so the eyes and mouth never jump between strips.
  * Included by jr_display.c for the surface text and clipping helpers.
  */
 #include "jr_ports/expression.h"
@@ -17,7 +17,8 @@ typedef struct {
 typedef struct {
     ex_mood_t mood;
     ex_style_t style;
-    bool caption;
+    bool caption, listening, speaking, home;
+    uint8_t amp, bands[16];  /* Smoothed once per scan. Zero on standalone cards. */
     uint16_t light, shade, pearl;
     int cx, cy, gaze, tilt, blink, spring, beat, twinkle;
     uint32_t ms;
@@ -35,7 +36,7 @@ static int ex_pulse(int t, int start, int attack, int hold, int release)
 
 /* Legacy bare mood keys stay valid. The wire accepts one optional,
  * case-sensitive namespace and never passes user text to the drawing code. */
-static bool ex_parse(const char *name, ex_pose_t *pose)
+static void ex_palette(int idx, ex_pose_t *pose)
 {
     static const struct { uint16_t light, shade; } palette[JR_EX_MOODS] = {
         [EX_HELLO] = {0x07ff, 0x025f},
@@ -55,13 +56,10 @@ static bool ex_parse(const char *name, ex_pose_t *pose)
         [EX_SUCCESS] = {0x9fed, 0x0528},
         [EX_PARTY] = {0xfadd, 0x8819},
     };
-    const int idx = jr_expression_index(name);
-    if (idx < 0) return false;
     pose->style = (ex_style_t)(idx / JR_EX_MOODS);
     pose->mood = (ex_mood_t)(idx % JR_EX_MOODS);
     pose->light = palette[pose->mood].light;
     pose->shade = palette[pose->mood].shade;
-    return true;
 }
 
 bool jr_display_expression_valid(const char *name)
@@ -111,10 +109,10 @@ static int ex_act(ex_mood_t mood, uint32_t ms, int *nod)
     return 0;
 }
 
-static ex_pose_t ex_pose(const char *name, bool caption, uint32_t ms)
+static ex_pose_t ex_pose_index(int idx, bool caption, uint32_t ms)
 {
     ex_pose_t p = {.caption = caption};
-    if (!ex_parse(name, &p)) ex_parse("hello", &p);
+    ex_palette(idx, &p);
     if (p.style == EX_CLAY) ms -= ms % 100u;
     /* Ruby leans into the beat. Vega takes a little longer to react. */
     if (p.style == EX_RUBY) ms += ms / 8u;
@@ -152,6 +150,12 @@ static ex_pose_t ex_pose(const char *name, bool caption, uint32_t ms)
     case EX_LOVE:     p.tilt += glass_sin_q15(ms * 31u) >> 13; break;
     }
     return p;
+}
+
+static ex_pose_t ex_pose(const char *name, bool caption, uint32_t ms)
+{
+    const int idx = jr_expression_index(name);
+    return ex_pose_index(idx < 0 ? EX_HELLO : idx, caption, ms);
 }
 
 /* Anti-aliased horizontal span. A solid run takes one panel-order store

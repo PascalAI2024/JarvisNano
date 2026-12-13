@@ -71,6 +71,17 @@ def validate_dispatch(source: str) -> None:
     if not (voice.index("app_aquarium_sync_active();") < voice.index("app_aquarium_tick(") <
             voice.index("while (input_next(")):
         raise AssertionError("a contended Reef open must retry before the next input batch")
+    events = voice[voice.index("while (input_next("):]
+    if not (events.index("const bool talk_contact = shell_talk_contact(&iev);") <
+            events.index("if (talk_contact) apps_scrub = false;") <
+            events.index("s_consent_hold_token = physical && !talk_contact") <
+            events.index("if (iev.kind == JR_INPUT_PRESS_UP)") <
+            events.index("if (talk_contact) continue;") <
+            events.index("if (apps_scrub || jr_display_apps_page() >= 0)") <
+            events.index("if (shell_talk_input(&iev, talk_contact, jr_orch_phase(&s_app.orch), now))") <
+            events.index("if (atomic_load(&s_touch_challenge_active))") <
+            events.index("shell_apps_input(&iev, physical, (uint32_t)now)")):
+        raise AssertionError("Talk must keep hold lifecycle and own input ahead of hidden screens")
     if not (voice.index("shell_apps_input(&iev, physical, (uint32_t)now)") <
             voice.index("const bool double_tap =") <
             voice.index("bool style_changed") < voice.index("shell_apps_tilt(")):
@@ -103,7 +114,7 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
         "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "imu_to_panel", "tilt_source",
         "shell_update_light", "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
         "shell_apps_swipe", "shell_apps_tap", "shell_apps_input", "shell_reef_tap",
-        "shell_apps_tilt"))
+        "shell_apps_tilt", "shell_stop_reply", "shell_talk_contact", "shell_talk_input"))
     app = (root / "main/app.h").read_text(encoding="utf-8")
     for typename in ("desk_mode_req_t", "voice_control_request_t"):
         end = app.index("} " + typename + ";") + len(typename) + 3
@@ -150,6 +161,7 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
     command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
                "-Wno-unused-function", "-D_GNU_SOURCE", str(generated),
                str(root / "components/jr_core/src/aquarium.c"),
+               str(root / "components/jr_core/src/echo_gate.c"),
                str(root / "components/jr_core/src/timer.c"),
                str(root / "components/jr_core/src/desk_mode.c"),
                str(root / "components/jr_core/src/mood.c"),

@@ -4,6 +4,36 @@
 #include <stddef.h>
 #include <string.h>
 
+jr_talk_mode_t jr_talk_step(jr_talk_state_t *state, uint32_t now_ms,
+                            jr_talk_mode_t signal, bool awaiting)
+{
+    if (state == NULL) return JR_TALK_OFF;
+    switch (signal) {
+    case JR_TALK_LISTENING:
+    case JR_TALK_THINKING:
+    case JR_TALK_SPEAKING:
+        state->last_active = signal;
+        state->last_active_ms = now_ms;
+        return signal;
+    case JR_TALK_READY: {
+        if (state->last_active == JR_TALK_OFF) return JR_TALK_OFF;
+        /* Server VAD can leave the session in Listening right up to the
+         * first audio chunk. Short utterances may never arm the watch.
+         * Bridge that gap, but never resurrect a cancelled or cut reply. */
+        const bool after_speech = state->last_active == JR_TALK_LISTENING;
+        if (after_speech && awaiting) state->last_active_ms = now_ms;
+        const uint32_t age = now_ms - state->last_active_ms;
+        if (after_speech && age < 1200U) return JR_TALK_THINKING;
+        if (age < 3000U) return JR_TALK_READY;
+        break;
+    }
+    default:
+        break;
+    }
+    *state = (jr_talk_state_t){0};
+    return JR_TALK_OFF;
+}
+
 static bool time_valid(const jr_companion_input_t *input)
 {
     return input->time_valid && input->hour < 24U && input->minute < 60U;
