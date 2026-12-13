@@ -1681,51 +1681,6 @@ static void test_shade_hits_resolve_to_controls(void)
     CHECK(!jr_display_aquarium_visible(), "no tap until first tank frame");
     atomic_store(&s_aq_visible, atomic_load(&s_aq_slot) & ~AQ_INDEX);
     CHECK(jr_display_aquarium_visible(), "visible aquarium accepts a mirror tap");
-    const uint32_t save_ota_frame = s_ota_frame, save_aq = s_aq_composed;
-    const int64_t save_clock = s_fake_us;
-    s_ota_frame = diag_load(&s_ota_word);
-    s_fake_us = 1000000;
-    s_aq_composed = atomic_load(&s_aq_visible);
-    CHECK(rotation_reserve_frame(1000), "allocate one frame for upright aquarium");
-    uint16_t *row = calloc(HUD_W * JR_DISPLAY_STRIP_ROWS, sizeof(*row));
-    CHECK(row, "native tank strip available");
-    rotation_capture_begin();
-    s_turn_captured_rows = 0;
-    rotation_capture_native(0, 0, HUD_W, 12, row, true);
-    CHECK(!s_turn_tank && s_turn_captured_rows < 0, "a private strip cancels tank capture");
-    s_turn_captured_rows = 0;
-    rotation_capture_native(0, 12, HUD_W, 24, row, false);
-    CHECK(!s_turn_tank && s_turn_captured_rows < 0, "missing rows cannot reach the next frame");
-    s_turn_captured_rows = 0;
-    for (int y = 0; y < HUD_H; y += JR_DISPLAY_STRIP_ROWS) {
-        const int end = y + JR_DISPLAY_STRIP_ROWS;
-        row[0] = y + 1;
-        rotation_capture_native(0, y, HUD_W, end < HUD_H ? end : HUD_H, row, false);
-        CHECK(!s_turn_tank || end >= HUD_H, "only a complete tank may be used");
-    }
-    free(row);
-    s_fake_us += 42000;
-    atomic_store(&s_turn_active, true);
-    s_turn_late = false;
-    CHECK(s_turn_frame[456 * HUD_W] == 457 && panel_reuse() &&
-          s_turn_tank_ms == 1000 && s_turn_used_ms == 1042,
-          "first oblique scan uses the native tank without extending its lifetime");
-    CHECK(rotation_reuse_tank(1042) && !rotation_reuse_tank(1145),
-          "only a fresh tank can be resampled between motion frames");
-    s_turn_env ^= 1U << 9;
-    CHECK(!rotation_reuse_tank(1050), "mute changes invalidate a moving tank");
-    s_turn_env ^= 1U << 9;
-    ++s_turn_caption;
-    CHECK(!rotation_reuse_tank(1055), "caption changes invalidate a moving tank");
-    --s_turn_caption;
-    jr_display_aquarium_tap(60, 60);
-    CHECK(!rotation_reuse_tank(1060), "feeding the fish forces immediate composition");
-    atomic_store(&s_turn_active, false);
-    s_turn_tank = 0;
-    s_ota_frame = save_ota_frame;
-    s_aq_composed = save_aq;
-    s_fake_us = save_clock;
-    CHECK(rotation_storage(0, 3000) && !s_turn_frame, "flat aquarium releases the frame");
     const uint32_t pinned = aquarium_claim();
     CHECK(pinned & AQ_OPEN, "claim pins the rendered tank");
     jr_display_aq_state_t change = tank;
@@ -7609,7 +7564,7 @@ static void snapshot_submit_test_frame(void)
     memset(strip, 0x6c, sizeof strip);
     for (int y = 0; y < HUD_H; y += JR_DISPLAY_STRIP_ROWS) {
         const int end = y + JR_DISPLAY_STRIP_ROWS;
-        snapshot_record_flush(&s_display, 0, y, HUD_W, end < HUD_H ? end : HUD_H, strip, false, false);
+        snapshot_record_flush(&s_display, 0, y, HUD_W, end < HUD_H ? end : HUD_H, strip, false);
     }
     assert(!s_display.snapshot_armed);  /* Host scheduler ticks are frozen. */
 }
@@ -7687,16 +7642,16 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
     s_display.snapshot_armed = 1U;
     s_display.snapshot_frame_dropped = 1U;
     s_display.snapshot_next_y = H - STRIP;
-    snapshot_record_flush(&s_display, 0, H - STRIP, W, H, strip, false, false);
+    snapshot_record_flush(&s_display, 0, H - STRIP, W, H, strip, false);
     CHECK(!s_display.snapshot_valid && mirror[(H - 1) * W] == 0x1234,
           "a partial frame cannot satisfy a new mirror request");
     for (int y = 0; y < H; y += STRIP) {
         const int y2 = y + STRIP < H ? y + STRIP : H;
-        snapshot_record_flush(&s_display, 0, y, W, y2, strip, false, false);
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, false);
     }
     CHECK(s_display.snapshot_valid && s_display.snapshot_rgb565 == mirror,
           "the full frame was published");
-    snapshot_record_flush(&s_display, 0, 0, W, STRIP, strip, false, false);
+    snapshot_record_flush(&s_display, 0, 0, W, STRIP, strip, false);
     CHECK(!s_display.snapshot_armed && other[W / 2] == 0x1234,
           "mirror stops copying immediately after a full frame");
     int wrong = 0, lit = 0;
@@ -7730,7 +7685,7 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
             for (int i = 0; i < W * (y2 - y); ++i) changed += strip[i] != 0;
             if (y2 >= PAIR_BOTTOM) jr_display_pairing_code_set(0U);
         }
-        snapshot_record_flush(&s_display, 0, y, W, y2, strip, secret, false);
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, secret);
     }
     for (int i = W * PAIR_TOP; i < W * PAIR_BOTTOM; ++i) {
         private_rows += s_display.snapshot_rgb565[i] != 0;
@@ -7739,22 +7694,16 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
           "only the physical panel gets the pairing plate");
     CHECK(shade_shortcuts() && !pairing_panel_strip(false, 360, 372, strip),
           "pairing expiry restores the shortcuts and clears the code");
-    /* Half-turn DMA is already reversed at capture time. Its mirror must
-     * be upright, including the two strips straddling the private rows. */
-    const size_t baseline = s_stub_heap_bytes;
-    atomic_store(&s_applied_angle, 32768U);
-    latch_rotation(1000U);
-    CHECK(jr_display_rotation() == 2 && !s_turn_scratch && s_stub_heap_bytes == baseline,
-          "a half-turn needs no scratch allocation");
+    /* Check asymmetric DMA pixels in the mirror, including
+     * the two strips straddling the private rows. */
     s_display.snapshot_armed = 1U;
     wrong = 0;
     for (int y = 0; y < H; y += STRIP) {
         const int y2 = y + STRIP < H ? y + STRIP : H;
         const int n = (y2 - y) * W;
         for (int i = 0; i < n; ++i) strip[i] = (uint16_t)(y * W + i + 1);
-        jr_upright_strip(2, W, (jr_strip_rect_t){0, y, W, y2}, strip, strip);
-        snapshot_record_flush(&s_display, 0, y, W, y2, strip, y < PAIR_BOTTOM && y2 > PAIR_TOP, true);
-        for (int i = 0; i < n; ++i) wrong += strip[i] != (uint16_t)(y * W + n - i);
+        snapshot_record_flush(&s_display, 0, y, W, y2, strip, y < PAIR_BOTTOM && y2 > PAIR_TOP);
+        for (int i = 0; i < n; ++i) wrong += strip[i] != (uint16_t)(y * W + i + 1);
     }
     CHECK(!wrong && !s_display.snapshot_armed && s_display.snapshot_rgb565 == mirror,
           "snapshot publishes without modifying the in-flight DMA buffer");
@@ -7765,99 +7714,52 @@ static void test_snapshot_mirror_blacks_out_the_corners(void)
             wrong += mirror[y * W + x] != (visible ? (uint16_t)(y * W + x + 1) : 0);
         }
     }
-    CHECK(!wrong, "reversed DMA restores logical pixels, round clipping and private rows");
-    atomic_store(&s_applied_angle, 0U);
-    latch_rotation(2000U);
+    CHECK(!wrong, "native DMA preserves pixel positions, round clipping and private rows");
     jr_display_glass3_set(JR_GLASS3_CLASSIC);
     reset_nav();
     free(mirror); free(other); free(strip);
     s_display = saved;
 }
 
-/* Exercise the prepass, scanout, redaction and release as one transaction. */
-static void test_rotation_staging(void)
+/* Motion can shade a dial. Every DMA strip stays in panel coordinates. */
+static void test_fixed_panel_scan(void)
 {
     enum { W = HUD_W, H = HUD_H, STEP = JR_DISPLAY_STRIP_ROWS };
     const jr_display_ctx_t saved = s_display;
-    const size_t budget = s_stub_psram_budget;
     const int64_t clock = s_fake_us;
+    const uint32_t light = s_light_word;
     dream_fixture();
     jr_display_dream_set(false);
     s_stub_disp_user_data = &s_display;
     s_display.test_pattern = JR_DISPLAY_TEST_COLOR_BARS;
     const size_t baseline = s_stub_heap_bytes;
-    s_stub_psram_budget = baseline + DIAL_PSRAM_FLOOR;
-    CHECK(jr_display_rotation_preview(), "start rotation sweep on a lit panel");
-    CHECK(!panel_stage(s_display.disp, 0, 0, NULL), "zero degrees keeps native DMA");
-    s_fake_us += 500000;
-    CHECK(!panel_stage(s_display.disp, 0, 0, NULL) && !s_turn_frame &&
-          !jr_display_rotation_q16(), "low PSRAM holds the physical and touch angle");
-    s_stub_psram_budget = baseline + DIAL_PSRAM_FLOOR + W * H * sizeof(uint16_t);
-    s_fake_us += 2100000;
-    CHECK(panel_stage(s_display.disp, 0, 0, NULL) && s_turn_frame &&
-          jr_display_rotation_q16() > 0 && jr_display_rotation_q16() < 8192,
-          "oblique angle starts one full-frame pass after the backoff");
-    CHECK(!panel_reuse(), "first turn composes a complete logical frame");
-    uint16_t *strip = calloc(W * STEP, sizeof *strip);
-    uint16_t *mirror = calloc(W * H, sizeof *mirror);
-    uint16_t *other = calloc(W * H, sizeof *other);
-    CHECK(strip && mirror && other, "test buffers allocated");
-    s_display.snapshot_capture_rgb565 = mirror;
-    s_display.snapshot_rgb565 = other;
-    s_display.snapshot_initialized = s_display.snapshot_armed = 1U;
-    s_display.snapshot_consumer_ms = (uint32_t)(s_fake_us / 1000);
-    jr_display_glass3_set(JR_GLASS3_AUTO);
-    jr_display_nav_shade(true);
-    s_shade_ease = 256;
-    jr_display_pairing_code_set(123456U);
-    const uint16_t a = jr_display_rotation_q16();
-    for (int y = 0; y < H; y += STEP) {
-        panel_stage(s_display.disp, y, y + STEP < H ? y + STEP : H, strip);
-        s_fake_us += 1000;
-    }
-    jr_display_pairing_code_set(0U);
-    CHECK(s_turn_private && a == jr_display_rotation_q16() && !s_stub_draw_calls,
-          "composing a protected frame never submits or changes the angle twice");
     const uint32_t errors = s_display.flush_errors;
-    int rotated = 0;
-    for (int y = 0; y < H; y += STEP) {
-        const int end = y + STEP < H ? y + STEP : H;
-        panel_flush(s_display.disp, 0, y, W, end, strip);
-        complete_test_transfer();
-        rotated += strip[(W / 2)] != s_turn_frame[y * W + W / 2];
+    uint16_t *strip = calloc(W * STEP, sizeof *strip);
+    CHECK(strip, "test strip allocated");
+    const int gravity[][2] = {{0, -1000}, {1000, 0}, {707, 707}, {0, 1000}, {-1000, 0}};
+    for (size_t i = 0; i < sizeof gravity / sizeof gravity[0]; ++i) {
+        jr_display_set_light(gravity[i][0], gravity[i][1], true);
+        s_fake_us += 100000;
+        int wrong = 0;
+        for (int y = 0; y < H; y += STEP) {
+            const int end = y + STEP < H ? y + STEP : H;
+            panel_flush(s_display.disp, 0, y, W, end, strip);
+            complete_test_transfer();
+            for (int row = y; row < end; ++row) for (int x = 0; x < W; ++x) {
+                wrong += strip[(row - y) * W + x] !=
+                    test_pattern_pixel(&s_display, JR_DISPLAY_TEST_COLOR_BARS, x, row);
+            }
+        }
+        CHECK(!wrong, "gravity sample %zu keeps every pixel in place", i);
+        CHECK(s_stub_draw_calls == (i + 1) * ((H + STEP - 1) / STEP) &&
+              s_display.flush_errors == errors && s_stub_heap_bytes == baseline,
+              "one DMA transfer per strip with no extra frame allocation");
     }
-    CHECK(rotated > 3 && s_display.flush_errors == errors && s_stub_draw_calls == 39,
-          "one rotated DMA transfer per strip including the ten-row tail");
-    int wrong = 0;
-    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
-        const int dx = 2 * x + 1 - W, dy = 2 * y + 1 - H;
-        const bool public = dx * dx + dy * dy <= W * W && (y < PAIR_TOP || y >= PAIR_BOTTOM);
-        wrong += mirror[y * W + x] != (public ? s_turn_frame[y * W + x] : 0);
-    }
-    CHECK(!wrong && s_display.snapshot_rgb565 == mirror,
-          "oblique scanout keeps the mirror logical and masks the private plate");
-    s_panel_off = 2U;
-    CHECK(!panel_stage(s_display.disp, 0, 0, NULL), "asleep panel skips staging");
-    const unsigned ready = s_stub_flush_ready_calls;
-    jr_display_panel_on_request();
-    panel_flush(s_display.disp, 0, 0, W, STEP, strip);
-    CHECK(s_stub_draw_calls == 39 && s_stub_flush_ready_calls == ready + 1 &&
-          (s_panel_off & 3U) == 3U, "wake race cannot present an unstaged diagonal");
-    s_panel_off = 0U;
-    s_fake_us += 4000000;
-    CHECK(panel_stage(s_display.disp, 0, 0, NULL), "last oblique frame latches late");
-    CHECK(!panel_reuse(), "no reuse of protected content across wake");
-    panel_stage(s_display.disp, H - 10, H, strip);
-    CHECK(!jr_display_rotation_q16() && s_turn_frame, "ending sweep retains in-flight source");
-    s_fake_us += 2000000;
-    CHECK(!panel_stage(s_display.disp, 0, 0, NULL) && !s_turn_frame &&
-          !atomic_load(&s_turn_active), "native path releases temporary PSRAM and fast cadence");
-    free(mirror); free(other); free(strip);
-    jr_display_glass3_set(JR_GLASS3_CLASSIC);
+    free(strip);
+    s_light_word = light;
     reset_nav();
     s_display = saved;
     s_stub_disp_user_data = NULL;
-    s_stub_psram_budget = budget;
     s_fake_us = clock;
 }
 
@@ -9165,7 +9067,7 @@ int main(void)
     test_park_yields_to_blank_to_a_failed_lock_and_to_a_dial();
     test_snapshot_scratch_reclaim();
     test_snapshot_mirror_blacks_out_the_corners();
-    test_rotation_staging();
+    test_fixed_panel_scan();
     test_timer_overlay();
     test_rim_level_arc();
     test_weather_rain_record_matches_unrecorded();

@@ -14,8 +14,10 @@
 | `previous` | Last intact voice task sample before a panic or watchdog, when RTC memory survives |
 | `summary.elf_sha` | Which binary produced the flash dump. Compare with `fw.elf_sha` from health before attributing an error |
 
-The [voice loop](../../main/main.c#L4607) records its phase, counters, microphone
-and playback flags, CPU gears, IMU sequence, screen angle and Reef state.
+The [voice loop](../../main/main.c) calls `crash_checkpoint()` to record its
+phase, counters, microphone and playback flags, CPU gears, IMU sequence
+and Reef state. New samples report zero in `previous.rotation_deg`.
+Earlier reports can contain the screen angle from that build.
 The [two RTC slots](../../main/http_routes.c#L1066) use 80 bytes in total.
 The newer intact sample wins. Boot discards both slots after reading, ignores
 samples from other builds and returns `null` when there is no usable sample.
@@ -35,7 +37,9 @@ even have the same build ID. Save the reset report before rebooting again.
 | Home and Reef under load | Three synthetic echo cancellation and wake-word runs per scene during rotation. No reset or display transfer error. |
 
 The stress check used `POST /api/diag/voiceperf?bench=1` during the
-[rotation preview](display-emote-gfx.md#2026-12-12--continuous-rotation).
+[rotation preview](../evidence/rotation-preview-2026-12-12.svg) in build
+[`4f950d4`](https://github.com/PascalAI2024/JarvisNano/blob/4f950d4689437d649f9f672d85aef64028dd82f8/docs/reference/display-emote-gfx.md#L11).
+The preview has since been removed.
 Microphone capture remained off. This check covers concurrent rendering and
 audio processing only. The live conversation failure remains unconfirmed.
 

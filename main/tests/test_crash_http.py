@@ -44,7 +44,7 @@ def run(out):
         assert doc["rom_reset"] == 9
         assert doc["previous"] == {
             "uptime_ms": 700, "phase": "Speaking", "imu_seq": 48, "rx_frames": 0,
-            "audio_chunks": 123, "rotation_deg": 90, "cpu_mhz": 160, "target_mhz": 240,
+            "audio_chunks": 123, "rotation_deg": 0, "cpu_mhz": 160, "target_mhz": 240,
             "muted": 0, "capturing": 1, "playing": 1, "reef": 1,
         }, doc
         summary = doc["summary"]

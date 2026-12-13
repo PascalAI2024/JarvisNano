@@ -20,7 +20,6 @@
 #include "showpiece_gfx.h"
 #include "glass3_ring.h"
 #include "glass3_screens.h"
-#include "upright.h"
 #if !defined(ESP_PLATFORM) && !defined(JR_DISPLAY_LINK_AQUARIUM_GFX)
 #define JR_AQ_API static
 #include "aquarium_gfx.h"
@@ -6173,140 +6172,6 @@ static volatile uint32_t s_tilt_word;         /* jr_tilt_pack(x, y); httpd reads
 void jr_display_set_tilt_source(jr_display_tilt_fn_t fn)
 {
     __atomic_store_n(&s_tilt_src, fn, __ATOMIC_RELEASE);
-}
-
-/* Only gfx_render owns the filter, scratch and preview clock. The published
- * angle changes at most once per frame. Both touch and tilt consume it. */
-static _Atomic uint32_t s_applied_angle;
-static _Atomic bool s_orientation_allowed, s_turn_active, s_preview_requested;
-static jr_display_tilt_fn_t volatile s_orientation_src;
-static jr_upright_t s_upright;
-static uint16_t *s_turn_scratch, *s_turn_frame;
-static uint32_t s_turn_used_ms;
-static _Atomic uint32_t s_turn_retry_ms;
-static bool s_preview;
-static uint16_t s_preview_base;
-static uint32_t s_preview_start;
-
-void jr_display_set_orientation_source(jr_display_tilt_fn_t fn)
-{
-    __atomic_store_n(&s_orientation_src, fn, __ATOMIC_RELEASE);
-}
-
-uint16_t jr_display_rotation_q16(void)
-{
-    return (uint16_t)atomic_load(&s_applied_angle);
-}
-
-uint8_t jr_display_rotation(void)
-{
-    return ((jr_display_rotation_q16() + 8192U) >> 14) & 3U;
-}
-
-bool jr_display_rotation_active(void)
-{
-    return atomic_load(&s_turn_active) && !(diag_load(&s_panel_off) & 3U);
-}
-
-static bool rotation_backoff(uint32_t now)
-{
-    const uint32_t retry = atomic_load(&s_turn_retry_ms);
-    return retry && (int32_t)(now - retry) < 0;
-}
-
-static void rotation_wake(void)
-{
-    atomic_store(&s_turn_active, true);
-    diag_store(&s_display.snapshot_refresh_requested, 1U);
-    nav_wake();
-}
-
-bool jr_display_rotation_preview(void)
-{
-    if (jr_display_update_visible() || (diag_load(&s_panel_off) & 3U)) return false;
-    atomic_store(&s_preview_requested, true);
-    rotation_wake();
-    return true;
-}
-
-void jr_display_orientation_sample(uint32_t now, bool valid, int x_mg, int y_mg)
-{
-    atomic_store(&s_orientation_allowed, valid);
-    if (!valid || (diag_load(&s_panel_off) & 3U) || atomic_load(&s_turn_active) ||
-        rotation_backoff(now)) return;
-
-    /* This slow owner tick only wakes stopped dials. Do not clock the
-     * animation from it or dirty a resting watch on every bit of noise. */
-    jr_upright_t probe = {0};
-    const uint16_t a = jr_display_rotation_q16();
-    const uint16_t b = jr_upright_step(&probe, now, true, x_mg, y_mg, a);
-    const int delta = (int)(uint16_t)(b - a + 32768) - 32768;
-    if (delta > 180 || delta < -180) rotation_wake();
-}
-
-static bool rotation_reserve_frame(uint32_t now)
-{
-    const size_t bytes = HUD_W * HUD_H * sizeof(uint16_t);
-    if (!s_turn_frame) {
-        if (rotation_backoff(now)) return false;
-        if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= bytes + DIAL_PSRAM_FLOOR) {
-            s_turn_frame = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        }
-        if (!s_turn_frame) {
-            s_turn_retry_ms = now + 2000U;
-            return false;
-        }
-        s_turn_retry_ms = 0;
-    }
-    s_turn_used_ms = now;
-    return true;
-}
-
-static bool rotation_storage(uint16_t a, uint32_t now)
-{
-    /* Oblique rows can sample any source strip. Keep one external frame
-     * briefly across axis crossings, including the final scanout. */
-    if (a & 0x3fffU) return rotation_reserve_frame(now);
-    if ((a & 0x4000U) && !s_turn_scratch) {
-        s_turn_scratch = heap_caps_malloc(HUD_W * JR_DISPLAY_STRIP_ROWS * sizeof(uint16_t),
-                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_turn_scratch) return false;
-    }
-    if (s_turn_frame && now - s_turn_used_ms >= 1500U) {
-        heap_caps_free(s_turn_frame);
-        s_turn_frame = NULL;
-    }
-    return true;
-}
-
-static void latch_rotation(uint32_t now)
-{
-    const uint16_t before = jr_display_rotation_q16();
-    const bool blocked = jr_display_update_visible() || (diag_load(&s_panel_off) & 1U);
-    const bool requested = atomic_exchange(&s_preview_requested, false);
-    if (!blocked && requested && !s_preview) {
-        s_preview = true;
-        s_preview_base = before;
-        s_preview_start = now;
-    }
-    uint16_t next;
-    if (s_preview) {
-        const uint32_t dt = now - s_preview_start;
-        s_preview = !blocked && dt < 6000U;
-        next = s_preview_base;
-        if (s_preview) next += glass_sin_q15(dt * 65536U / 6000U) / 3;
-    } else {
-        int x = 0, y = 0;
-        const jr_display_tilt_fn_t src = __atomic_load_n(&s_orientation_src, __ATOMIC_ACQUIRE);
-        const bool valid = !blocked && atomic_load(&s_orientation_allowed) && src && src(&x, &y);
-        next = jr_upright_step(&s_upright, now, valid, x, y, before);
-    }
-    if (!rotation_storage(next, now)) next = before;
-    if (next != before) {
-        if (((next + 8192U) >> 14 & 3U) != jr_display_rotation()) jr_tilt_reset(&s_tilt);
-        atomic_store(&s_applied_angle, next);
-    }
-    atomic_store(&s_turn_active, s_preview || next != before);
 }
 
 static void tilt_tick(uint32_t now_ms)
@@ -12730,7 +12595,7 @@ static void apply_cine_composite(const jr_display_ctx_t *ctx, int y1, int y2,
  * radius (doubled coordinates, so every term is an integer). Only the mirror
  * copy runs this, never the render path. */
 static void snapshot_copy_row(uint16_t *dst, const uint16_t *src, int y,
-                              int panel_w, int panel_h, bool reversed)
+                              int panel_w, int panel_h)
 {
     const int dy = 2 * y + 1 - panel_h;
     const int a = sp_isqrt(panel_w * panel_w - dy * dy);
@@ -12744,11 +12609,7 @@ static void snapshot_copy_row(uint16_t *dst, const uint16_t *src, int y,
         memset(dst, 0, edge * sizeof *dst);
         memset(dst + end, 0, edge * sizeof *dst);
     }
-    if (reversed) {
-        for (size_t x = edge; x < end; ++x) dst[x] = src[panel_w - 1u - x];
-    } else {
-        memcpy(dst + edge, src + edge, (end - edge) * sizeof *dst);
-    }
+    memcpy(dst + edge, src + edge, (end - edge) * sizeof *dst);
 }
 
 /* Pairing is a physical proof. Paint after every transition/capture pass
@@ -12806,7 +12667,7 @@ static void snapshot_reclaim_idle(jr_display_ctx_t *ctx, uint32_t frame_ms)
 
 static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
                                   int x2, int y2, const uint16_t *pixels,
-                                  bool private_strip, bool reversed)
+                                  bool private_strip)
 {
     if (diag_load(&ctx->snapshot_armed) == 0U || pixels == NULL ||
         __atomic_load_n(&ctx->snapshot_initialized, __ATOMIC_ACQUIRE) == 0U ||
@@ -12843,15 +12704,12 @@ static void snapshot_record_flush(jr_display_ctx_t *ctx, int x1, int y1,
     for (int row = 0; row < height; ++row) {
         uint16_t *dst = mirror +
             (size_t)(y1 + row) * (size_t)ctx->board.width + (size_t)x1;
-        /* Undo the in-place half-turn only for a requested mirror. All
-         * clipping and privacy decisions stay in logical coordinates. */
-        const int src_row = reversed ? height - 1 - row : row;
-        const uint16_t *src = pixels + (size_t)src_row * (size_t)width;
+        const uint16_t *src = pixels + (size_t)row * (size_t)width;
         if (private_strip && y1 + row >= PAIR_TOP && y1 + row < PAIR_BOTTOM) {
             memset(dst, 0, (size_t)width * sizeof(uint16_t));
             continue;
         }
-        snapshot_copy_row(dst, src, y1 + row, width, (int)ctx->board.height, reversed);
+        snapshot_copy_row(dst, src, y1 + row, width, (int)ctx->board.height);
     }
     ctx->snapshot_next_y = (uint16_t)y2;
     if (y2 == (int)ctx->board.height) {
@@ -13240,7 +13098,7 @@ static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint1
     return true;
 }
 
-/* Both presentation paths composite the exact same logical strips. */
+/* Compose each strip directly into its DMA buffer in panel coordinates. */
 static bool compose_strip(jr_display_ctx_t *ctx, int x1, int y1, int x2, int y2,
                           uint16_t *outbound, bool *glance)
 {
@@ -13327,134 +13185,6 @@ static bool compose_strip(jr_display_ctx_t *ctx, int x1, int y1, int x2, int y2,
     return private_strip;
 }
 
-static bool s_turn_staged, s_turn_late, s_turn_private, s_turn_glance;
-static uint32_t s_turn_stage_us;
-static int s_turn_cos, s_turn_sin;
-
-/* A tank can cost two or three refresh intervals to draw. While the hand
- * turns, resample the last complete tank between simulation updates. Only
- * reuse a clean, current tank. A tap, new session, privacy/voice change,
- * foreground screen or overlay forces a fresh composition immediately. */
-static uint32_t s_turn_tank, s_turn_tank_ms, s_turn_tap, s_turn_env, s_turn_caption;
-static bool rotation_reuse_tank(uint32_t now)
-{
-    return s_turn_tank && now - s_turn_tank_ms < 145U && atomic_load(&s_turn_active) &&
-           (atomic_load(&s_aq_slot) & ~AQ_INDEX) == s_turn_tank &&
-           (diag_load(&s_hud_env_word) & 0xffffU) == s_turn_env &&
-           atomic_load(&s_aq_tap_wr) == s_turn_tap && !atomic_load(&s_aq_shake_pending) &&
-           diag_load(&s_ota_word) == s_ota_frame && !atomic_load(&s_pairing_code) &&
-           diag_load(&s_caption_revision) == s_turn_caption && !rim_level_active(now) &&
-           !__atomic_load_n(&s_commit_pct, __ATOMIC_ACQUIRE) &&
-           !transition_in_flight() && jr_display_aquarium_visible();
-}
-
-static void rotation_prepare_scan(uint32_t now)
-{
-    s_turn_used_ms = now; /* keep this frame alive through final DMA */
-    if (s_turn_late) latch_rotation(now);
-    const uint16_t angle = jr_display_rotation_q16();
-    s_turn_cos = glass_cos_q15(angle);
-    s_turn_sin = glass_sin_q15(angle);
-}
-
-static int s_turn_captured_rows = -1;
-
-static void rotation_capture_begin(void)
-{
-    s_turn_tank = 0;
-    s_turn_tap = atomic_load(&s_aq_tap_wr);
-    s_turn_caption = diag_load(&s_caption_revision);
-    s_turn_env = diag_load(&s_hud_env_word) & 0xffffU;
-}
-
-/* A native tank can take over 100 ms. A second draw before the first
- * rotated strip would double that delay. Keep the last clean logical
- * frame while the glass is upright, using the same buffer as scanout.
- * Never reuse a partial capture, a private strip or an interrupted pass. */
-static void rotation_capture_native(int x1, int y1, int x2, int y2,
-                                    const uint16_t *src, bool obscured)
-{
-    if (s_turn_captured_rows < 0) return;
-    if (obscured || !s_aq_composed || x1 != 0 || x2 != HUD_W ||
-        y1 != s_turn_captured_rows || y2 <= y1 || y2 > HUD_H) {
-        s_turn_captured_rows = -1;
-        return;
-    }
-    memcpy(s_turn_frame + (size_t)y1 * HUD_W, src,
-           (size_t)(y2 - y1) * HUD_W * sizeof(uint16_t));
-    s_turn_captured_rows = y2;
-    if (y2 == HUD_H) {
-        s_turn_captured_rows = -1;
-        s_turn_tank = s_aq_composed;
-        s_turn_tank_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    }
-}
-
-/* Called only after a successful staging probe. A reusable tank can
- * skip all 39 source strips, including the engine's fill and draw calls.
- * Sampling again must not extend the original tank's lifetime. */
-static bool panel_reuse(void)
-{
-    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-    if (rotation_reuse_tank(now)) {
-        rotation_prepare_scan(now);
-        return true;
-    }
-    rotation_capture_begin();
-    return false;
-}
-
-/* gfx probes once per dirty frame. At an oblique angle gather all logical
- * rows before any DMA. A late sample just before scanout keeps expensive
- * scenes from adding a full composition pass of latency to hand motion. */
-static bool panel_stage(gfx_disp_t *disp, int y1, int y2, void *pixels)
-{
-    jr_display_ctx_t *ctx = (jr_display_ctx_t *)gfx_disp_get_user_data(disp);
-    if (!pixels) {
-        s_turn_stage_us = 0;
-        s_turn_captured_rows = -1;
-        s_turn_glance = s_turn_private = s_turn_staged = false;
-        if (!ctx || !ctx->board.panel) return false;
-        const uint32_t power = diag_load(&s_panel_off) & 3U;
-        if (power == 1U || power == 2U) {
-            s_turn_tank = 0;
-            atomic_store(&s_turn_active, false);
-            return false;
-        }
-        /* Once between axes the buffer already exists. Defer the latch to
-         * the final staged strip. For an axis start decide the path now. */
-        s_turn_late = (jr_display_rotation_q16() & 0x3fffU) != 0;
-        const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-        if (!s_turn_late) latch_rotation(now);
-        s_turn_staged = (jr_display_rotation_q16() & 0x3fffU) != 0;
-        if (!s_turn_staged) {
-            s_turn_tank = 0;
-            if ((s_upright.tracking || s_preview) && jr_display_aquarium_visible() &&
-                rotation_reserve_frame(now)) {
-                rotation_capture_begin();
-                s_turn_captured_rows = 0;
-            }
-        }
-        return s_turn_staged;
-    }
-    const int64_t start = esp_timer_get_time();
-    bool glance = false;
-    s_turn_private |= compose_strip(ctx, 0, y1, HUD_W, y2, pixels, &glance);
-    s_turn_glance |= glance;
-    memcpy(s_turn_frame + (size_t)y1 * HUD_W, pixels,
-           (size_t)(y2 - y1) * HUD_W * sizeof(uint16_t));
-    if (y2 == HUD_H) {
-        const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-        if (!s_turn_private && !s_turn_glance && s_aq_composed) {
-            s_turn_tank = s_aq_composed;
-            s_turn_tank_ms = now;
-        }
-        rotation_prepare_scan(now);
-    }
-    s_turn_stage_us += (uint32_t)(esp_timer_get_time() - start);
-    return true;
-}
-
 static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
                         const void *pixels)
 {
@@ -13480,9 +13210,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
      * on the render task, and the command's tx_param waits out the previous
      * strip's DMA before it goes on the bus. This is the only place a panel
      * command may be issued. */
-    /* A wake request can race a skipped prepass during panel sleep. Only a
-     * complete staged frame may acknowledge wake at an oblique angle. */
-    if (!panel_service(ctx) || (!s_turn_staged && (jr_display_rotation_q16() & 0x3fffU))) {
+    if (!panel_service(ctx)) {
         (void)gfx_disp_flush_ready(disp, true);
         return;
     }
@@ -13493,35 +13221,9 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     const int64_t t0 = esp_timer_get_time();
     const bool frame_start = x1 == 0 && y1 == 0;
     uint16_t *outbound = (uint16_t *)pixels;
-    const uint16_t *mirror_src = outbound;
-    jr_strip_rect_t rect = {x1, y1, x2, y2};
-    bool private_strip, glance_time;
-    const uint8_t turn = s_turn_staged ? 0 : jr_display_rotation();
-    if (s_turn_staged) {
-        private_strip = s_turn_private;
-        glance_time = s_turn_glance && y2 == HUD_H;
-        mirror_src = s_turn_frame + (size_t)y1 * HUD_W;
-        jr_upright_resample(s_turn_frame, outbound, HUD_W, y1, y2, s_turn_cos, s_turn_sin);
-    } else {
-        private_strip = compose_strip(ctx, x1, y1, x2, y2, outbound, &glance_time);
-        rotation_capture_native(x1, y1, x2, y2, outbound, private_strip || glance_time);
-    }
-    if (turn != 0) {
-        const size_t count = (size_t)(x2 - x1) * (y2 - y1);
-        if (count > HUD_W * JR_DISPLAY_STRIP_ROWS || ((turn & 1u) && !s_turn_scratch)) {
-            diag_store(&ctx->snapshot_frame_dropped, 1U);
-            diag_inc(&ctx->flush_errors);
-            (void)gfx_disp_flush_ready(disp, true);
-            return;
-        }
-        if (turn & 1u) {
-            memcpy(s_turn_scratch, outbound, count * sizeof(uint16_t));
-            mirror_src = s_turn_scratch;
-        }
-        rect = jr_upright_strip(turn, HUD_W, rect, mirror_src, outbound);
-    }
-    render_account(ctx, frame_start, (uint32_t)(esp_timer_get_time() - t0) +
-                   (frame_start && s_turn_staged ? s_turn_stage_us : 0U), (uint32_t)(t0 / 1000));
+    bool glance_time;
+    const bool private_strip = compose_strip(ctx, x1, y1, x2, y2, outbound, &glance_time);
+    render_account(ctx, frame_start, (uint32_t)(esp_timer_get_time() - t0), (uint32_t)(t0 / 1000));
     /* Wave 2 / Glass 3.7: 60 Hz V-blank TE sync right before strip 0 submission
      * on lit AWAKE/AMBIENT frames AND always while a transition is in flight
      * (fixes WHISPER 2 fps -> first-swipe tear). */
@@ -13554,8 +13256,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
         return;
     }
     diag_inc(&ctx->flush_submissions);
-    esp_err_t err = esp_lcd_panel_draw_bitmap(ctx->board.panel, rect.x1, rect.y1,
-                                             rect.x2, rect.y2, outbound);
+    esp_err_t err = esp_lcd_panel_draw_bitmap(ctx->board.panel, x1, y1, x2, y2, outbound);
     if (err != ESP_OK) {
         const uint32_t flags = __atomic_fetch_or(&tag->flags, TRANSFER_FAILED, __ATOMIC_ACQ_REL);
         transfer_discard_failed(ctx);
@@ -13568,15 +13269,14 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
         if (!(flags & TRANSFER_DONE)) { (void)gfx_disp_flush_ready(disp, true); }
         return;
     }
-    /* A prepass or failed submission cannot admit taps on a new tank. */
+    /* Only the first successful submission admits taps on a new tank. */
     if (frame_start) {
         atomic_store_explicit(&s_aq_visible, s_aq_composed, memory_order_release);
     }
     __atomic_fetch_or(&tag->flags, TRANSFER_OK, __ATOMIC_ACQ_REL);
     transfer_publish(ctx, tag);
-    /* As at zero turns, gfx cannot reuse this buffer until we return.
-     * DMA may still be reading it, so never rotate it back in place. */
-    snapshot_record_flush(ctx, x1, y1, x2, y2, mirror_src, private_strip, turn == 2);
+    /* DMA may still be reading this strip. The mirror only reads it. */
+    snapshot_record_flush(ctx, x1, y1, x2, y2, outbound, private_strip);
     if (x2 == HUD_W && y2 >= HUD_H) {
         dip_frame_done();      /* the last strip of a frame is submitted: the panel dip may end its dark */
         cine_frame_done();     /* advance IRIS/GLIDE capture -> animate at exact frame boundary */
@@ -13654,8 +13354,7 @@ static uint32_t rest_rim_key(const jr_display_ctx_t *ctx)
 
 static bool presenter_fast(void)
 {
-    return atomic_load(&s_turn_active) || transition_in_flight() ||
-        jr_display_aquarium_active() || jr_display_expression_active();
+    return transition_in_flight() || jr_display_aquarium_active() || jr_display_expression_active();
 }
 
 static bool presenter_ticks_the_glass(void)
@@ -14807,8 +14506,6 @@ static esp_err_t display_engine_init(jr_display_ctx_t *ctx)
         .h_res = ctx->board.width,
         .v_res = ctx->board.height,
         .flush_cb = panel_flush,
-        .stage_cb = panel_stage,
-        .reuse_cb = panel_reuse,
         .update_cb = NULL,
         .user_data = ctx,
         .flags = {

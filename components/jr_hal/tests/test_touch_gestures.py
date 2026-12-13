@@ -20,7 +20,7 @@ def main():
     compiler = shutil.which("cc") or shutil.which("gcc")
     if not compiler:
         raise RuntimeError("no C compiler; use scripts/host-tests.sh Docker fallback")
-    with tempfile.TemporaryDirectory(prefix="jr-touch-rotation-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="jr-touch-gestures-") as scratch:
         path = Path(scratch)
         (path / "test.c").write_text(template.replace("__PRODUCTION__", code), encoding="utf-8")
         binary = path / "test"

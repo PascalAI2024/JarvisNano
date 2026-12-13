@@ -99,7 +99,7 @@ This view shows the firmware’s pixels at 3×. Watch for the jelly’s trailing
 <details>
 <summary>Feed from the paired Command Deck</summary>
 
-Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers. Coordinates follow the upright mirror even when the case turns. Omit both coordinates for a standard feed. Voice and standard feeds work in the background without replaying pellets on the next visit.
+Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers. The paired mirror and the glass use the same pixel coordinates. Omit both coordinates for a standard feed. Voice and standard feeds work in the background without replaying pellets on the next visit.
 
 | Response | What to do |
 |---|---|
@@ -117,11 +117,8 @@ Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers
 | **Shake** (2 polls, 1.5 s cooldown) | Dismiss a ringing timer, cancel the active voice turn or stir bubbles in the open aquarium, in that order. |
 | **Lift after rest** | Weather glance (8 s) while awake/resting; wakes the ESP32-S3 from deep sleep via QMI8658 Wake-on-Motion (`INT1 → GPIO21`). |
 | **Tilt** | Scroll one page at a time in Apps. Elsewhere, tilt shifts the Home wave and rings, watch reflections, stars and aquarium scenery. |
-| **Turn the case** | Hold the screen towards you and roll the case. The picture follows continuously through diagonals. Laying it flat or shaking it holds the last reliable direction. |
 
-Swipe from the top **as you see it**. The picture holds steady during a drag and follows the case again when you lift your finger. The paired mirror stays upright.
-
-Check `display.rotation_deg` in `/api/cockpit` for the angle applied to the physical glass. A paired POST to `/api/display/test?pattern=rotation` runs a six-second display sweep and returns to the starting angle. This tests the renderer independently of the motion sensor.
+**The screen stays fixed to the case.** In both Wi-Fi and Bluetooth modes, the edge opposite the USB port is always the top of the screen.
 
 ---
 

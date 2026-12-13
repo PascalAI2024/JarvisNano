@@ -23,7 +23,6 @@
  * device-tool lane. Ownership did not move — only the line numbers did.
  */
 #include "app.h"
-#include "jr_display/glass.h"
 #include "jr_ble/jr_ble.h"
 #include "jr_tools/jr_consult.h"
 #include "jr_dsp/audio_power.h"
@@ -38,9 +37,8 @@ static const char *TAG = "jarvis_v5";
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
 /* Waveshare 1.75C schematic, sheet 2 at U3: sensor +X points to 12
- * o'clock, +Y to 9. Panel +x points right and +y down. Apply the mount
- * once, before either computing the angle or undoing it for UI effects.
- * Raw IMU coordinates (including the separate face-up Z fix) stay intact. */
+ * o'clock, +Y to 9. Panel +x points right and +y down. Only lighting and
+ * tilt effects use this mapping. Face-down privacy uses raw gravity. */
 static void imu_to_panel(int *x, int *y)
 {
     const int gx = *x;
@@ -48,21 +46,7 @@ static void imu_to_panel(int *x, int *y)
     *y = -gx;
 }
 
-/* The sensor is fixed to the case. Convert only presentation vectors to
- * logical screen coordinates. Face-down privacy always sees raw gravity. */
-static void glass_vector(int *x, int *y)
-{
-    const int px = *x, py = *y;
-    const uint16_t angle = jr_display_rotation_q16();
-    const int c = glass_cos_q15(angle), s = glass_sin_q15(angle);
-    const int u = c * px + s * py, v = c * py - s * px;
-    *x = (u + (u < 0 ? -16383 : 16383)) / 32767;
-    *y = (v + (v < 0 ? -16383 : 16383)) / 32767;
-}
-
-/* The display calls this once a frame, only while CELESTIAL is on a lit panel
- * (jr_display_set_tilt_source). jr_imu knows no display and the display no
- * sensor; this is the only place the two meet. Lock-free, no bus. */
+/* Lock-free snapshot for the renderer and launcher. */
 static bool tilt_source(int *x_mg, int *y_mg)
 {
     int gx = 0, gy = 0;
@@ -71,16 +55,6 @@ static bool tilt_source(int *x_mg, int *y_mg)
     }
     *x_mg = gx;
     *y_mg = gy;
-    imu_to_panel(x_mg, y_mg);
-    glass_vector(x_mg, y_mg);
-    return true;
-}
-
-/* Rotation needs the low-latency physical vector, before glass_vector().
- * Feeding it already rotated tilt would create a feedback loop. */
-static bool orientation_source(int *x_mg, int *y_mg)
-{
-    if (jr_hal_touch_active() || !jr_imu_rotation_read(x_mg, y_mg)) return false;
     imu_to_panel(x_mg, y_mg);
     return true;
 }
@@ -3438,7 +3412,7 @@ static void shell_commit_mute(void)
 
 /* The sampler publishes at 20–100 Hz, faster than this 10 Hz poll. A stalled
  * bus leaves the last good sample readable. Count each conversion only once. */
-bool shell_imu_fresh(bool available, const jr_imu_t *imu)
+static bool shell_imu_fresh(bool available, const jr_imu_t *imu)
 {
     static uint32_t last_seq;
     if (!available || imu->sample_seq == 0U || imu->sample_seq == last_seq ||
@@ -3447,30 +3421,11 @@ bool shell_imu_fresh(bool available, const jr_imu_t *imu)
     return true;
 }
 
-/* A smooth roll can leave |gravity| constant. The motion detector would
- * keep a parked watch at 80 MHz. Boost only the CPU during a turn and
- * bridge brief pauses across an axis without waking audio or the radio. */
-static bool shell_rotation_boost(uint32_t now_ms)
-{
-    static bool running;
-    static uint32_t last_ms;
-    if (jr_display_rotation_active()) {
-        last_ms = now_ms;
-        running = true;
-    } else if (now_ms - last_ms >= 300U) {
-        running = false;
-    }
-    return running;
-}
-
-void shell_orientation_sample(uint32_t now_ms, bool allow, const jr_imu_t *imu)
+void shell_update_light(const jr_imu_t *imu)
 {
     int x = imu ? (int)(imu->gx * 1000.0f) : 0;
     int y = imu ? (int)(imu->gy * 1000.0f) : 0;
     imu_to_panel(&x, &y);
-    jr_display_orientation_sample(now_ms, allow && imu && !imu->shake &&
-        !atomic_load(&s_ota_active) && !jr_display_update_visible(), x, y);
-    glass_vector(&x, &y);
     jr_display_set_light(x, y, imu != NULL);
 }
 
@@ -3671,13 +3626,6 @@ static bool shell_apps_tilt(bool usable, uint32_t now_ms)
     static uint32_t last_ms;
     static uint8_t settled, centred;
     static int lean;
-    static uint8_t learned_turn;
-    const uint8_t turn = jr_display_rotation();
-    if (turn != learned_turn) {
-        learned_turn = turn;
-        settled = centred = 0U;
-        lean = 0;
-    }
     const int page = jr_display_apps_page();
     if (page < 0 || shell_apps_blocked(now_ms)) {
         settled = centred = 0U;
@@ -4312,8 +4260,7 @@ static void voice_task(void *arg)
                 bat.percent, bat.charging, hud_muted,
                 have_imu ? imu.roll_deg : 0.0f,
                 have_imu ? imu.pitch_deg : 0.0f);
-            shell_orientation_sample((uint32_t)now,
-                fresh_imu && !s_hold_start_ms && !s_consent_hold_active, have_imu ? &imu : NULL);
+            shell_update_light(have_imu ? &imu : NULL);
             jr_display_power_set(
                 have_power ? bat.percent : 0xFFU,
                 have_power ? bat.millivolts : 0U,
@@ -4578,8 +4525,7 @@ static void voice_task(void *arg)
                 }
                 jr_net_set_ps_level(target_ps);
             }
-            const bool turning = shell_rotation_boost((uint32_t)now);
-            /* THE GEAR. 240 MHz when active/speaking/turning/OTA/leased/HTTP burst;
+            /* THE GEAR. 240 MHz when active/speaking/OTA/leased/HTTP burst;
              * 80 MHz DEEP_REST (80 MHz APB intact) in quiet WHISPER/DREAM or
              * muted USB Nightstand rest when realtime_power is false; 160 MHz
              * REST in resting AMBIENT. */
@@ -4588,8 +4534,6 @@ static void voice_task(void *arg)
                 int target_mhz;
                 if (forced != 0) {
                     target_mhz = forced;
-                } else if (turning) {
-                    target_mhz = CPU_MHZ_LIVE;
                 } else if (!realtime_power &&
                            (mout.mood == JR_MOOD_WHISPER ||
                             mout.mood == JR_MOOD_DREAM ||
@@ -4717,8 +4661,7 @@ static void voice_task(void *arg)
             (void)jr_display_set_brightness(s_bright_now);
             /* A touch can poke AWAKE before mood_step sees a transition.
              * The atomic setter wakes the sampler only on a rest exit. */
-            jr_imu_set_rest(!turning && (mout.mood == JR_MOOD_WHISPER ||
-                                         mout.mood == JR_MOOD_DREAM));
+            jr_imu_set_rest(mout.mood == JR_MOOD_WHISPER || mout.mood == JR_MOOD_DREAM);
             if (mout.changed) {
                 ESP_LOGI(TAG, "mood -> %s brightness=%u cap=%u voice=%d",
                          jr_mood_name(mout.mood),
@@ -7265,7 +7208,6 @@ void app_main(void)
     }
 
     /* L0 board bring-up */
-    jr_hal_touch_set_rotation_probe(jr_display_rotation_q16);
     esp_err_t hal_err = jr_hal_init();
     if (hal_err != ESP_OK) {
         ESP_LOGE(TAG, "jr_hal_init failed: %s — continuing headless", esp_err_to_name(hal_err));
@@ -7371,7 +7313,6 @@ void app_main(void)
     }
     restore_holo_enabled();
     jr_display_set_tilt_source(tilt_source);
-    jr_display_set_orientation_source(orientation_source);
     s_app.input   = jr_hal_input();
 
     /* idle face immediately (Phase-0 acceptance target) */

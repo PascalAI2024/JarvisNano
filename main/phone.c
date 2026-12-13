@@ -116,18 +116,16 @@ static bool allowed(uint32_t session)
         strcmp(imu.orientation, "face_down") != 0;
 }
 
-/* Local mode owns the voice task, so the network loop's 10 Hz orientation
- * poll never runs. Use the same fresh samples and physical axes here. Keep
- * the separate face-down check above at full rate for recording and send. */
-static void phone_orientation(uint32_t now)
+/* Local mode skips the network loop. Keep watch lighting on its usual
+ * 10 Hz cadence, independent of the full-rate mic privacy check above. */
+static void phone_update_light(uint32_t now)
 {
     static uint32_t last_ms;
     if (now - last_ms < 100U) return;
     last_ms = now;
     jr_imu_t imu = {0};
     const bool available = jr_imu_read(&imu) == ESP_OK;
-    const bool fresh = shell_imu_fresh(available, &imu);
-    shell_orientation_sample(now, fresh, available ? &imu : NULL);
+    shell_update_light(available ? &imu : NULL);
 }
 
 static void privacy(bool muted)
@@ -329,9 +327,7 @@ void phone_run(void)
             }
         }
         const bool boot_down = gpio_get_level(GPIO_NUM_0) == 0;
-        /* The renderer reads physical contact even while record() blocks.
-         * Holding BOOT has no screen coordinates to lock. */
-        phone_orientation(now);
+        phone_update_light(now);
         if (!boot_down) {
             released = true;
             held = 0;

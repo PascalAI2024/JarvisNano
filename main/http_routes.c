@@ -1069,7 +1069,7 @@ static const char *reset_reason_name(esp_reset_reason_t r)
  * the preceding sample intact. A later boot consumes both slots once. */
 typedef struct {
     uint32_t build, seq, ms, phase, imu, rx, chunks;
-    uint16_t turn;
+    uint16_t reserved;  /* Keep the RTC record layout and checksum stable. */
     uint8_t mhz, target;
     uint8_t muted, capture, playing, reef;
     uint32_t crc;
@@ -1090,7 +1090,7 @@ void crash_checkpoint(uint32_t now, jr_state_t phase, uint32_t imu_seq,
     const crash_sample_t r = {
         .build = s_sample_build, .seq = ++s_sample_seq, .ms = now,
         .phase = phase, .imu = imu_seq, .rx = s_app.rx_frames,
-        .chunks = s_app.rx_audio_chunks, .turn = jr_display_rotation_q16(),
+        .chunks = s_app.rx_audio_chunks, .reserved = 0,
         .mhz = atomic_load(&s_cpu_mhz), .target = target_mhz,
         .muted = atomic_load(&s_voice_privacy_paused), .capture = s_app.io.capturing,
         .playing = playing, .reef = jr_display_aquarium_active(),
@@ -1121,11 +1121,10 @@ void crash_note_boot(void)
     if (found) {
         snprintf(s_previous, sizeof s_previous,
             "{\"uptime_ms\":%u,\"phase\":\"%s\",\"imu_seq\":%u,\"rx_frames\":%u,"
-            "\"audio_chunks\":%u,\"rotation_deg\":%u,\"cpu_mhz\":%u,\"target_mhz\":%u,"
+            "\"audio_chunks\":%u,\"rotation_deg\":0,\"cpu_mhz\":%u,\"target_mhz\":%u,"
             "\"muted\":%u,\"capturing\":%u,\"playing\":%u,\"reef\":%u}",
             (unsigned)prior.ms, jr_state_name((jr_state_t)prior.phase),
             (unsigned)prior.imu, (unsigned)prior.rx, (unsigned)prior.chunks,
-            ((unsigned)prior.turn * 360U + 32768U) / 65536U % 360U,
             prior.mhz, prior.target, prior.muted, prior.capture, prior.playing, prior.reef);
     }
     ESP_LOGW(TAG, "boot: reset reason=%s rom=%u", reset_reason_name(s_reset_reason), s_rom_reset);
@@ -4882,7 +4881,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"actual_fps\":%u,\"render_fps_x10\":%u,\"render_frame_us\":%u,"
         "\"motion_intervals\":%u,\"motion_slow\":%u,"
         "\"flush_completions\":%u,\"flush_errors\":%u,"
-        "\"rotation_deg\":%u,\"requested_face\":%d,\"applied_face\":%d,"
+        "\"rotation_deg\":0,\"requested_face\":%d,\"applied_face\":%d,"
         "\"canvas_active\":%s,\"canvas_ttl_ms\":%u,\"expressions\":true,"
         "\"choices_active\":%s,\"space\":\"%s\",\"watch_style\":\"%s\","
         "\"hbm\":%s,\"holo\":%s,\"hud\":%s,\"glass3_mode\":\"%s\","
@@ -4970,7 +4969,6 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         (unsigned)display.motion_intervals, (unsigned)display.motion_slow,
         (unsigned)display.flush_completions,
         (unsigned)display.flush_errors,
-        ((unsigned)jr_display_rotation_q16() * 360U + 32768U) / 65536U % 360U,
         (int)display.requested_face, (int)display.applied_face,
         canvas_left ? "true" : "false", (unsigned)canvas_left,
         jr_display_choices_active() ? "true" : "false",
@@ -6784,17 +6782,8 @@ static esp_err_t display_test_handler(httpd_req_t *req)
     if (httpd_req_get_url_query_str(req, query, sizeof query) != ESP_OK ||
         httpd_query_key_value(query, "pattern", name, sizeof name) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                           "missing ?pattern=off|bars|grid|white|red|green|blue|rotation");
+                           "missing ?pattern=off|bars|grid|white|red|green|blue");
         return ESP_OK;
-    }
-    if (strcmp(name, "rotation") == 0) {
-        if (!jr_display_rotation_preview()) {
-            httpd_resp_set_status(req, "409 Conflict");
-            return httpd_resp_sendstr(req, "Display asleep or updating");
-        }
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-        return httpd_resp_sendstr(req, "{\"ok\":true,\"pattern\":\"rotation\",\"duration_ms\":6000}");
     }
     jr_display_test_pattern_t pattern;
     if (!display_pattern_parse(name, &pattern)) {

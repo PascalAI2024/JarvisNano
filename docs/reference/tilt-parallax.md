@@ -16,7 +16,7 @@
 
 **[2026-12-12] Board axes and the glass**
 
-The [1.75C schematic, sheet 2](https://files.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.75C/ESP32-S3-Touch-AMOLED-1.75C-schematic.pdf#page=2) shows +X pointing up and +Y left with USB at the bottom. The [panel transform](../../main/main.c#L44) maps the sensor pair to screen coordinates (-Y, -X) for tilt, lighting and rotation. The tilt shaper still feeds the dial independently of the rotation filter.
+The [1.75C schematic, sheet 2](https://files.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.75C/ESP32-S3-Touch-AMOLED-1.75C-schematic.pdf#page=2) shows +X pointing up and +Y left with USB at the bottom. The [`imu_to_panel` transform](../../main/main.c) maps the sensor pair to screen coordinates (-Y, -X) for tilt and lighting. The screen and touch axes stay fixed to the case.
 
 **[2026-11-10] What is drawn: a foreground of 14 stars that are not in the dial art**
 The first cut slid CELESTIAL's twinkle glints by depth and failed on the glass: the dial art carries hundreds of baked stars, so a two-pixel glint moving 1 to 6 px among them read as nothing, and a glint detached from its baked star is wrong in itself. The glints are back to being pinned to their baked stars (`hud_celestial_twinkle` is the original function). The parallax is a separate drawn layer, `hud_celestial_foreground` (`components/jr_display/src/hud_render.c:2487-2640`): 14 four-point sparkles at positions that are in no baked star, chosen from the dial art (`s_fg`, `hud_render.c:2514`): off the hub, the hour beads and the bars at 12, and clear of the constellations. The baked field is the far sky and these are the near ones; the depth is the contrast between a still background and moving foreground.

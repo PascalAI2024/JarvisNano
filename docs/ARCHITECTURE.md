@@ -134,7 +134,7 @@ sequenceDiagram
 
 ## Glass 3 display engine
 
-The firmware starts in Glass 3 Auto. A single compositor combines procedural graphics and baked assets in 12-row internal-DMA strips for the 466×466 CO5300 AMOLED. [Continuous rotation](reference/display-emote-gfx.md#2026-12-12--continuous-rotation) uses one temporary RGB565 frame in PSRAM between axes or while keeping a visible upright aquarium ready to turn. Exact quarter turns use the strip path.
+The firmware starts in Glass 3 Auto. A single compositor combines procedural graphics and baked assets in 12-row internal-DMA strips for the 466×466 CO5300 AMOLED. The [screen and touch coordinates](reference/display-emote-gfx.md#fixed-panel-coordinates) stay fixed to the case. Tilt drives navigation and visual effects.
 
 - **Spatial ring:** `JARVIS · WATCH · WEATHER · STATUS · ACTIVITY` (plus `DESK` only while a companion is live), composed within measured circular bands (focal ring `r76–96`, safe text disc `r168`, listening halo `r186–193`, battery rim `r215–220`, privacy gold ring `r221–222`, choice arcs `r223–231`).
 - **Home** draws [nine luminous strands](../components/jr_display/src/showpiece_gfx.c) that respond to touch and tilt. Voice amplitude sets the wave height and 16 frequency bands shape the strands. Privacy mute turns the wave amber and cuts its audio input.

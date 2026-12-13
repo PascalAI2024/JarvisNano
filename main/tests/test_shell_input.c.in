@@ -28,8 +28,6 @@ static _Atomic int s_voice_control_request;
 static _Atomic bool s_touch_challenge_active, s_ota_active;
 static uint32_t s_demo_start_ms, s_ask_tap_grace_ms, s_last_tap_ms;
 static bool lease, tilt_available;
-static bool touch_active;
-bool jr_hal_touch_active(void) { return touch_active; }
 static _Atomic bool s_reef_repeat;
 static _Atomic bool s_aquarium_active;
 static jr_aq_tank_t s_aquarium, stored_tank;
@@ -104,11 +102,6 @@ bool jr_imu_tilt_read(int *x, int *y)
     *x = tilt_x;
     *y = tilt_y;
     return tilt_available;
-}
-
-bool jr_imu_rotation_read(int *x, int *y)
-{
-    return jr_imu_tilt_read(x, y);
 }
 
 /* Stand-ins for the voice task, surface lock and NVS, kept off the device. */
@@ -716,84 +709,31 @@ static void test_voice_navigation_rejections(void)
     s_pairing_claim_code = 0;
 }
 
-static void test_orientation(void)
+static void test_fixed_panel_axes(void)
 {
-    /* Physical UP on the panel. Walk a full turn through the diagonals and
-     * cardinals, including the wrap from the last octant back to zero. */
-    const int up[][2] = {
-        {0, -1000}, {707, -707}, {1000, 0}, {707, 707},
-        {0, 1000}, {-707, 707}, {-1000, 0}, {-707, -707},
+    /* 1.75C U3 points +X toward twelve and +Y toward nine. Both lighting
+     * and parallax follow the case through all eight compass directions. */
+    static const struct { int sx, sy, px, py; } cases[] = {
+        {1000, 0, 0, -1000}, {500, -500, 500, -500},
+        {0, -1000, 1000, 0}, {-500, -500, 500, 500},
+        {-1000, 0, 0, 1000}, {-500, 500, -500, 500},
+        {0, 1000, -1000, 0}, {500, 500, -500, -500},
     };
-    /* Independent traces from the 1.75C U3 drawing. +X is twelve
-     * o'clock, +Y nine. Raw Z is irrelevant to the screen rotation. */
-    const int sensor[][2] = {
-        {1000, 0}, {707, -707}, {0, -1000}, {-707, -707},
-        {-1000, 0}, {-707, 707}, {0, 1000}, {707, 707},
-    };
-    uint32_t t_ms = (uint32_t)(s_fake_us / 1000);
-    jr_display_set_orientation_source(orientation_source);
-    /* A live accelerometer must respect the owner's touch lock, and a
-     * stale frame sample must override the last valid owner reading. */
-    tilt_x = 0;
-    tilt_y = -1000;
     tilt_available = true;
-    jr_display_orientation_sample(t_ms, false, 1000, 0);
-    latch_rotation(t_ms);
-    CHECK(!jr_display_rotation_q16(), "owner lock holds the display upright");
-    CHECK(!shell_rotation_boost(t_ms), "stationary glass does not request the live CPU gear");
-    t_ms += 42U;
-    tilt_available = false;
-    jr_display_orientation_sample(t_ms, true, 1000, 0);
-    CHECK(shell_rotation_boost(UINT32_MAX - 99U), "a turn requests live CPU before first scan");
-    latch_rotation(t_ms);
-    CHECK(!jr_display_rotation_q16(), "stale frame sample cannot start a turn");
-    CHECK(shell_rotation_boost(199U) && !shell_rotation_boost(200U),
-          "turn gear bridges short pauses and expires across clock wrap");
-    tilt_available = true;
-    touch_active = true;
-    int tx, ty;
-    CHECK(!orientation_source(&tx, &ty), "physical bezel contact locks rotation between owner polls");
-    touch_active = false;
-    for (unsigned step = 1; step <= 8; ++step) {
-        const unsigned octant = step % 8;
-        const int gx = up[octant][0], gy = up[octant][1];
-        tilt_x = sensor[octant][0];
-        tilt_y = sensor[octant][1];
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        tilt_x = cases[i].sx;
+        tilt_y = cases[i].sy;
         int x, y;
-        CHECK(orientation_source(&x, &y) && x == gx && y == gy,
-              "orientation stays in physical panel axes at octant %u", octant);
-        for (unsigned frame = 0; frame < 12; ++frame) {
-            t_ms += 42U;
-            const uint16_t before = jr_display_rotation_q16();
-            jr_display_orientation_sample(t_ms, true, gx, gy);
-            CHECK(jr_display_rotation_q16() == before, "no mid-frame turn");
-            latch_rotation(t_ms);
-            const uint16_t angle = jr_display_rotation_q16();
-            CHECK(jr_display_rotation() == (((angle + 8192U) >> 14) & 3U),
-                  "nearest quarter follows applied angle %u", angle);
-        }
-        const int angle = jr_display_rotation_q16();
-        if (octant & 1U) {
-            CHECK(s_turn_frame && abs(angle - (int)octant * 8192) <= 64,
-                  "diagonal %u settles without snapping to a quarter", octant);
-        } else {
-            CHECK(angle == (int)octant * 8192, "exact cardinal at octant %u", octant);
-        }
-        const int tolerance = (octant & 1U) ? 8 : 0;
-        CHECK(tilt_source(&x, &y) && abs(x) <= tolerance && abs(y + 1000) <= tolerance,
-              "physical UP stays up at octant %u", octant);
-        x = -gy;
-        y = gx;
-        glass_vector(&x, &y);
-        CHECK(abs(x - 1000) <= tolerance && abs(y) <= tolerance,
-              "perpendicular vector stays right at octant %u", octant);
+        CHECK(tilt_source(&x, &y) && x == cases[i].px && y == cases[i].py,
+              "tilt follows fixed panel axes at step %u", i);
+        const jr_imu_t imu = {.gx = tilt_x / 1000.0f, .gy = tilt_y / 1000.0f};
+        shell_update_light(&imu);
+        CHECK(s_light_word == light_word_pack(x, y, true),
+              "light and tilt agree at step %u", i);
     }
-    t_ms += 2000U;
-    latch_rotation(t_ms);
-    CHECK(!s_turn_frame && !jr_display_rotation_q16(), "release the rotation frame at rest");
-    jr_display_set_orientation_source(NULL);
-    jr_display_orientation_sample(t_ms, false, 0, 0);
     tilt_available = false;
+    shell_update_light(NULL);
+    CHECK(!(s_light_word & JR_LIGHT_VALID), "missing IMU clears directional light");
 }
 
 static uint32_t last_pellet(void)
@@ -913,7 +853,7 @@ int main(void)
     test_flip_privacy();
     test_voice_tour();
     test_voice_navigation_rejections();
-    test_orientation();
+    test_fixed_panel_axes();
     test_reef_taps();
     if (g_failures) {
         printf("%d failure(s) of %d checks\n", g_failures, g_checks);

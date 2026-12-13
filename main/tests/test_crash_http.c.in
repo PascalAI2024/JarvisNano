@@ -93,7 +93,6 @@ static struct { unsigned rx_frames, rx_audio_chunks; struct { bool capturing; } 
 static int s_cpu_mhz = 160;
 static bool s_voice_privacy_paused;
 #define atomic_load(p) (*(p))
-#define jr_display_rotation_q16() 16384
 #define jr_display_aquarium_active() true
 #define jr_state_name(p) ((p) == 4 ? "Speaking" : "Idle")
 

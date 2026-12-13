@@ -8,59 +8,19 @@
 
 ## Findings & gotchas
 
-### 2026-12-12 · Continuous rotation
+### Fixed panel coordinates
 
-Roll the case with the screen facing you. The paired [mirror](../INPUT_MAP.md)
-stays upright. Each contact keeps the angle it started with.
+The [compositor](../../components/jr_display/src/jr_display.c), [touch input](../../components/jr_hal/src/input_touch.c) and paired mirror share one 466 × 466 coordinate system. With USB at the bottom, x increases to the right and y increases downwards. [Tilt](tilt-parallax.md) moves individual elements within that layout.
 
-| Path | Work per refresh | Extra PSRAM |
-| --- | --- | ---: |
-| 0° or 180° | Native or reverse in place | 0 B |
-| 90° or 270° | Transpose a strip and its panel window | 11,184 B scratch |
-| Between axes | Gather logical rows, then sample the visible circle into the two existing DMA strips | 434,312 B frame |
+The panel receives 12-row strips directly. Removing automatic rotation on 2026-12-12 eliminated the 434,312-byte staging frame and 11,184-byte strip scratch allocation in PSRAM. The mirror and dial caches are separate. For compatibility, `/api/cockpit` still reports `display.rotation_deg` as zero.
 
-The strip scratch stays available once allocated. The frame can coexist with it
-across axis crossings. Upright Reef keeps its latest clean frame in that same
-allocation so a turn can start without a second tank render. Once the case is
-on an axis and Reef no longer needs the frame, the renderer releases it on
-the first refresh after 1.5 seconds of stability. Allocation leaves at least
-2,800 KiB of PSRAM free. A failed allocation holds the displayed angle.
+### Display reliability
 
-- [Mount](../../main/main.c#L44) follows the [1.75C schematic, sheet 2](https://files.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.75C/ESP32-S3-Touch-AMOLED-1.75C-schematic.pdf#page=2).
-  With USB at the bottom, sensor +X points up and +Y points left.
-  The display transform maps them to screen right and down once.
-- [Motion](../../components/jr_display/src/upright.h#L35) uses the
-  [existing accelerometer samples](../../components/jr_imu/src/jr_imu.c#L156).
-  Tracking starts at 0.45 g across the screen and holds down to 0.35 g.
-  Gravity gives no heading on a flat table. The gyroscope stays off.
-- [Scanout](../../components/jr_display/src/jr_display.c#L13410) samples
-  the angle once per frame, late during an ongoing turn. While moving,
-  Reef can reuse a clean tank for up to 145 ms after composition.
-  The [reuse check](../../components/jr_display/src/jr_display.c#L13339)
-  skips the engine's 39 source strips. A new tap or overlay forces a redraw.
-  [Touch](../../components/jr_hal/src/input_touch.c#L156) applies the inverse.
-- [Power](../../main/main.c#L3453) requests the live CPU and sensor rates
-  during a turn and for 300 ms after the renderer settles. This covers a
-  smooth roll that does not trigger the shake or movement detectors.
 - [DMA completion](../../scripts/patch-v5-managed.py) rechecks the pending
   transfer count after a missed wake. A timeout alone never frees a buffer.
 - [Decoder tests](../../scripts/test_gfx_stage.py) inject failed allocations
   and parser errors. The previous animation stays available and the renderer
   waits 500 ms before retrying a failed clip change during speech.
-- **Bench check** — Send a paired POST to `/api/display/test?pattern=rotation`
-  with the control header. Compare `display.rotation_deg`, `render_frames`
-  and `flush_errors` in `/api/cockpit` over six seconds. This exercises
-  scanout. Verify physical tracking separately with a slow turn past 45°,
-  then reverse direction across 0° and swipe down from the visible top.
-
-![Home and Reef renderer measurements](../evidence/rotation-preview-2026-12-12.svg)
-
-One run per scene on a muted 1.75C with USB power. Rates use the change in
-`render_frames` between the first and last Wi-Fi samples from 0.35 s to 6 s.
-Both previews returned to zero with no transfer errors. On Reef, three of
-87 frame intervals across the preview and settling period reached 200 ms.
-A separate run with fewer status requests measured 13.2 fps over 5.14 s
-in motion with no such gap. Test a hand roll separately to check the mount.
 
 **[2026-09-02] The engine renders every period whether or not a pixel changed — the target fps is the idle cost**
 

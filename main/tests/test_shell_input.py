@@ -100,8 +100,8 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
         "app_aquarium_step_biome", "app_aquarium_set_biome", "app_aquarium_sync_active"))
     helpers = "\n\n".join(extract_function(source, name) for name in (
         "shell_caption_space", "shell_vertical_navigation", "shell_dismiss",
-        "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "imu_to_panel", "glass_vector", "tilt_source",
-        "orientation_source", "shell_rotation_boost", "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
+        "shell_owner_mute", "shell_commit_mute", "shell_start_preset", "imu_to_panel", "tilt_source",
+        "shell_update_light", "shell_imu_fresh", "shell_flip_poll", "shell_apps_blocked",
         "shell_apps_swipe", "shell_apps_tap", "shell_apps_input", "shell_reef_tap",
         "shell_apps_tilt"))
     app = (root / "main/app.h").read_text(encoding="utf-8")

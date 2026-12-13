@@ -12,7 +12,6 @@
 #include "jr_hal/hal.h"
 
 #include <inttypes.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -66,6 +65,7 @@
 #define TOUCH_TAP_SLOP_PX           42
 #define TOUCH_HOLD_SLOP_PX          42
 #define TOUCH_SWIPE_MIN_TRAVEL_PX   42
+#define TOUCH_LAST_PIXEL            465
 #define TOUCH_TOP_EDGE_MAX_Y        72
 #define TOUCH_SHADE_MIN_TRAVEL_PX   70
 #define TOUCH_SHADE_DOMINANCE_PCT   135
@@ -86,89 +86,6 @@ typedef struct {
 static const char *TAG = "jr_hal_touch";
 static touch_input_ctx_t s_input;
 static portMUX_TYPE s_input_lock = portMUX_INITIALIZER_UNLOCKED;
-
-typedef uint16_t (*touch_rotation_probe_t)(void);
-static _Atomic(touch_rotation_probe_t) s_rotation_probe;
-static _Atomic bool s_touch_active;
-
-bool jr_hal_touch_active(void)
-{
-    return atomic_load(&s_touch_active);
-}
-
-void jr_hal_touch_set_rotation_probe(uint16_t (*probe)(void))
-{
-    atomic_store(&s_rotation_probe, probe);
-}
-
-enum { TOUCH_LAST_PIXEL = 465, TOUCH_QUARTER = 16384 };
-typedef struct {
-    uint16_t angle;
-    int32_t cos_q15, sin_q15;
-} touch_rotation_t;
-
-/* Quarter wave, round(32768 * sin(i * pi / 128)). Interpolate once per
- * contact to keep the IRQ-driven worker integer-only, including on a turn. */
-static int32_t touch_sin_q15(uint16_t angle)
-{
-    static const uint16_t wave[65] = {
-            0,   804,  1608,  2411,  3212,  4011,  4808,  5602,
-         6393,  7180,  7962,  8740,  9512, 10279, 11039, 11793,
-        12540, 13279, 14010, 14733, 15447, 16151, 16846, 17531,
-        18205, 18868, 19520, 20160, 20788, 21403, 22006, 22595,
-        23170, 23732, 24279, 24812, 25330, 25833, 26320, 26791,
-        27246, 27684, 28106, 28511, 28899, 29269, 29622, 29957,
-        30274, 30572, 30853, 31114, 31357, 31581, 31786, 31972,
-        32138, 32286, 32413, 32522, 32610, 32679, 32729, 32758,
-        32768,
-    };
-    int phase = angle & (TOUCH_QUARTER - 1);
-    if (angle & TOUCH_QUARTER) phase = TOUCH_QUARTER - phase;
-    const int i = phase >> 8;
-    const int frac = phase & 255;
-    int32_t value = wave[i];
-    if (frac) value += ((wave[i + 1] - value) * frac + 128) >> 8;
-    return angle & 0x8000 ? -value : value;
-}
-
-static touch_rotation_t touch_latch_rotation(void)
-{
-    touch_rotation_probe_t probe = atomic_load(&s_rotation_probe);
-    touch_rotation_t r = { .angle = probe ? probe() : 0 };
-    if (r.angle & (TOUCH_QUARTER - 1)) {
-        r.sin_q15 = touch_sin_q15(r.angle);
-        r.cos_q15 = touch_sin_q15((uint16_t)(r.angle + TOUCH_QUARTER));
-    }
-    return r;
-}
-
-static uint16_t touch_pixel(int32_t offset_q16)
-{
-    /* Restore the half-pixel centre (232.5) and round to nearest. */
-    const int32_t q16 = offset_q16 + ((TOUCH_LAST_PIXEL + 1) << 15);
-    if (q16 <= 0) return 0;
-    const int32_t px = q16 >> 16;
-    return px > TOUCH_LAST_PIXEL ? TOUCH_LAST_PIXEL : (uint16_t)px;
-}
-
-/* Undo the clockwise panel rotation after the driver's fixed board mirrors.
- * Their 466 - raw formula can yield 466 for raw zero. Bound before inversion. */
-static void touch_logical_point(const touch_rotation_t *r, uint16_t *x, uint16_t *y)
-{
-    const uint16_t last = TOUCH_LAST_PIXEL;
-    const uint16_t px = *x > last ? last : *x;
-    const uint16_t py = *y > last ? last : *y;
-    switch (r->angle) {
-    case 0:                 *x = px;        *y = py;        return;
-    case TOUCH_QUARTER:     *x = py;        *y = last - px; return;
-    case 2 * TOUCH_QUARTER: *x = last - px; *y = last - py; return;
-    case 3 * TOUCH_QUARTER: *x = last - py; *y = px;        return;
-    }
-    /* Twice the centred coordinates times Q15 coefficients give Q16 pixels. */
-    const int32_t dx = 2 * px - last, dy = 2 * py - last;
-    *x = touch_pixel(dx * r->cos_q15 + dy * r->sin_q15);
-    *y = touch_pixel(dy * r->cos_q15 - dx * r->sin_q15);
-}
 
 static uint16_t touch_abs_delta(int16_t value)
 {
@@ -469,7 +386,6 @@ static void touch_worker(void *arg)
     }
 
     bool gesture_active = false;
-    touch_rotation_t gesture_rotation = {0};
     bool gesture_confirmed = false;
     bool action_sent = false;
     bool moved_beyond_tap = false;
@@ -501,18 +417,13 @@ static void touch_worker(void *arg)
         uint16_t x = last_x;
         uint16_t y = last_y;
         bool touching = touch_read_point(touch, &x, &y);
-        if (touching) {
-            /* Keep a single coordinate system through confirmation, motion
-             * and release debounce, even if the panel turns mid-swipe. */
-            if (!gesture_active) {
-                atomic_store(&s_touch_active, true);
-                gesture_rotation = touch_latch_rotation();
-            }
-            touch_logical_point(&gesture_rotation, &x, &y);
-        }
         touch_probe_step(touch);
 
         if (touching) {
+            /* The board mirrors report 466 for a raw zero. Keep every
+             * gesture in the panel's native 0..465 coordinates. */
+            if (x > TOUCH_LAST_PIXEL) x = TOUCH_LAST_PIXEL;
+            if (y > TOUCH_LAST_PIXEL) y = TOUCH_LAST_PIXEL;
             TickType_t touch_tick = xTaskGetTickCount();
             release_samples = 0;
             if (!gesture_active) {
@@ -681,7 +592,6 @@ static void touch_worker(void *arg)
         }
 
         gesture_active = false;
-        atomic_store(&s_touch_active, false);
         gesture_confirmed = false;
         action_sent = false;
         moved_beyond_tap = false;

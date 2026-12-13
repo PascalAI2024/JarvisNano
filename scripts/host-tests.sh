@@ -201,8 +201,6 @@ run_c_suites() {
         jr_display_canvas_tests "$ROOT/components/jr_display/tests/build/jr_display_canvas_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
         jr_display_companion_tests "$ROOT/components/jr_display/tests/build/jr_display_companion_tests"
-    run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build" \
-        jr_display_upright_tests "$ROOT/components/jr_display/tests/build/jr_display_upright_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build"         jr_display_glass_tests "$ROOT/components/jr_display/tests/build/jr_display_glass_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build"         jr_display_icon_tests "$ROOT/components/jr_display/tests/build/jr_display_icon_tests"
     run_cmake_suite "$ROOT/components/jr_display/tests" "$ROOT/components/jr_display/tests/build"         jr_display_glass3_ring_tests "$ROOT/components/jr_display/tests/build/jr_display_glass3_ring_tests"
@@ -222,7 +220,7 @@ run_c_suites() {
     run_production_python_c_suite jr_voice_expression_tests main/tests/test_voice_expression.py
     run_production_python_c_suite jr_say_privacy_tests main/tests/test_say_privacy.py
     run_production_python_c_suite jr_gfx_stage_tests scripts/test_gfx_stage.py
-    run_production_python_c_suite jr_touch_rotation_tests components/jr_hal/tests/test_touch_rotation.py
+    run_production_python_c_suite jr_touch_gestures_tests components/jr_hal/tests/test_touch_gestures.py
     run_production_python_c_suite jr_board_gate_tests main/tests/test_board_gate.py
     run_production_python_c_suite jr_imu_wom_tests components/jr_imu/tests/test_wom.py
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py

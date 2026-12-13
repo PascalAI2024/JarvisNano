@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production WoM command and rotation sampler at 100 Hz ticks."""
+"""Exercise the production WoM command at 100 Hz ticks and the board pose labels."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -48,8 +48,6 @@ def main():
     if "static esp_err_t imu_wait_cmd_done(" in source:
         functions.append(function(source, "imu_wait_cmd_done"))
     functions += [function(source, "imu_ctrl9"), function(source, "jr_imu_arm_wake_on_motion")]
-    functions.append(source[source.index("#define ROTATION_INVALID"):
-                            source.index("/* Created from a C constructor")])
     functions.append(source[source.index("static const char *orientation_from_g("):
                             source.index("static void imu_task(void *arg)\n{")])
     template = Path(__file__).with_suffix(".c.in").read_text()

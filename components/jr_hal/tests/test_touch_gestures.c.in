@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "jr_ports/input.h"
+#include <inttypes.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef void *QueueHandle_t, *TaskHandle_t, *SemaphoreHandle_t;
+typedef unsigned TickType_t;
+typedef int portMUX_TYPE, esp_err_t;
+typedef struct { struct { void *user_data; } config; } panel_t;
+typedef panel_t *esp_lcd_touch_handle_t;
+static panel_t panel;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define pdTRUE 1
+#define pdMS_TO_TICKS(ms) (ms)
+#define portTICK_PERIOD_MS 1
+#define ESP_OK 0
+#define ESP_ERR_INVALID_ARG -1
+#define ESP_ERR_INVALID_STATE -2
+#define ESP_ERR_NO_MEM -3
+#define esp_err_to_name(err) "error"
+#define esp_lcd_touch_set_mirror_x(t, v) ESP_OK
+#define esp_lcd_touch_set_mirror_y(t, v) ESP_OK
+#define touch_acquire_with_retry() (&panel)
+#define touch_probe_step(t) ((void)(t))
+#define xSemaphoreTake(s, t) ((void)0)
+#define vTaskDelay(t) ((void)0)
+#define xQueueReceive(q, e, t) ((void)(e))
+static void log_stub(const char *tag, ...) { (void)tag; }
+#define ESP_LOGE log_stub
+#define ESP_LOGW log_stub
+#define ESP_LOGD log_stub
+#define ESP_LOGI log_stub
+
+typedef struct { int x, y; } sample_t;
+#define OFF {-1, -1}
+static const sample_t *samples;
+static unsigned sample_count, cursor, count, checks;
+static jr_input_event_t events[12];
+static jmp_buf done;
+#define xTaskGetTickCount() (cursor * 40u)
+#define esp_timer_get_time() (xTaskGetTickCount() * 1000u)
+static bool touch_read_point(esp_lcd_touch_handle_t t, uint16_t *x, uint16_t *y)
+{
+    (void)t;
+    if (cursor == sample_count) longjmp(done, 1);
+    sample_t point = samples[cursor++];
+    if (point.x < 0) return false;
+    *x = point.x;
+    *y = point.y;
+    return true;
+}
+static int xQueueSend(QueueHandle_t q, const jr_input_event_t *e, int wait)
+{
+    (void)q;
+    (void)wait;
+    if (count >= sizeof(events) / sizeof(events[0])) abort();
+    events[count++] = *e;
+    return pdTRUE;
+}
+
+__PRODUCTION__
+
+#define CHECK(c) do { ++checks; if (!(c)) { \
+    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); \
+} } while (0)
+#define RUN(trace) run(trace, sizeof(trace) / sizeof(trace[0]))
+static void run(const sample_t *trace, unsigned n)
+{
+    samples = trace;
+    sample_count = n;
+    count = cursor = 0;
+    if (setjmp(done) == 0) touch_worker(&s_input);
+}
+
+int main(void)
+{
+    (void)s_input_lock;
+    s_input.queue = events;
+    /* Each edge stays in the same place. Only a pull from the top
+     * requests the shade, regardless of which side is physically up. */
+    const struct {
+        sample_t trace[4];
+        jr_input_direction_t direction;
+        uint8_t flags;
+    } pulls[] = {
+        {{{232,30},  {232,130}, OFF, OFF}, JR_INPUT_DIRECTION_DOWN, JR_INPUT_FLAG_TOP_EDGE},
+        {{{435,232}, {335,232}, OFF, OFF}, JR_INPUT_DIRECTION_LEFT, 0},
+        {{{233,435}, {233,335}, OFF, OFF}, JR_INPUT_DIRECTION_UP, 0},
+        {{{30,233},  {130,233}, OFF, OFF}, JR_INPUT_DIRECTION_RIGHT, 0},
+    };
+    for (unsigned i = 0; i < sizeof pulls / sizeof pulls[0]; ++i) {
+        RUN(pulls[i].trace);
+        const sample_t *points = pulls[i].trace;
+        CHECK(count == 3);
+        CHECK(events[0].kind == JR_INPUT_PRESS_DOWN);
+        CHECK(events[0].start_x == points[0].x && events[0].start_y == points[0].y);
+        CHECK(events[1].kind == JR_INPUT_SWIPE && events[1].flags == pulls[i].flags);
+        CHECK(events[1].direction == pulls[i].direction);
+        CHECK(events[1].delta_x == points[1].x - points[0].x);
+        CHECK(events[1].delta_y == points[1].y - points[0].y);
+        CHECK(events[2].kind == JR_INPUT_PRESS_UP);
+        CHECK(events[2].x == points[1].x && events[2].y == points[1].y);
+    }
+
+    /* A single missing sample must not split a drag into two gestures. */
+    const sample_t drag[] = {
+        {130,200}, {170,208}, OFF, {329,216}, OFF, OFF,
+        {329,216}, {329,216}, OFF, OFF,
+    };
+    RUN(drag);
+    CHECK(count == 6);
+    CHECK(events[1].kind == JR_INPUT_SWIPE && events[1].direction == JR_INPUT_DIRECTION_RIGHT);
+    CHECK(events[1].start_x == 130 && events[1].start_y == 200);
+    CHECK(events[1].delta_x == 199 && events[1].delta_y == 16);
+    CHECK(events[4].kind == JR_INPUT_TAP && events[4].x == 329 && events[4].y == 216);
+
+    const sample_t rim[] = {{435,232}, {425,292}, OFF, OFF};
+    RUN(rim);
+    CHECK(count == 3 && events[1].kind == JR_INPUT_BEZEL_SCRUB);
+    CHECK(events[1].direction == JR_INPUT_DIRECTION_RIGHT && events[1].x == 425 && events[1].y == 292);
+
+    const sample_t edge[] = {
+        {466,232}, {466,232}, OFF, OFF,
+        {232,466}, {232,466}, OFF, OFF,
+        {0,232}, {0,232}, OFF, OFF,
+    };
+    RUN(edge);
+    CHECK(count == 9);
+    CHECK(events[1].kind == JR_INPUT_TAP && events[1].x == 465 && events[1].y == 232);
+    CHECK(events[4].kind == JR_INPUT_TAP && events[4].x == 232 && events[4].y == 465);
+    CHECK(events[7].kind == JR_INPUT_TAP && events[7].x == 0 && events[7].y == 232);
+
+    jr_input_event_t tap = {.kind = JR_INPUT_TAP, .x = 96, .y = 278};
+    CHECK(jr_hal_input_inject(&tap) == ESP_OK);
+    CHECK(count == 10 && events[9].flags == JR_INPUT_FLAG_SYNTHETIC);
+    CHECK(events[9].x == tap.x && events[9].y == tap.y);
+    printf("Touch gesture tests passed (%u checks)\n", checks);
+    return 0;
+}
