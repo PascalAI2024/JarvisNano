@@ -541,6 +541,7 @@ const char *desk_mode_api_name(jr_desk_mode_t m);
 const char *desk_breathe_phase_api_name(jr_breathe_phase_t p);
 bool desk_mode_parse_name(const char *s, jr_desk_mode_t *out);
 bool desk_breathe_parse_pattern(const char *s, jr_breathe_pattern_t *out);
+bool shell_set_character(uint8_t style);
 void persist_watch_style(uint8_t style);
 void persist_holo_enabled(bool enabled);
 void device_confirm_cue(void);

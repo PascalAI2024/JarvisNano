@@ -244,6 +244,46 @@ static void ex_clay(const ex_row_t *r, const ex_pose_t *p)
     if (p->caption && r->y >= 350) return;
 
 #define EX_C_ROPE(x,y,rad,ink,path) ex_c_roll(r, (x), (y), (rad), (ink), path, sizeof(path)/sizeof((path)[0]))
+    /* Keep the blue bead eyes and peach cheeks across live reactions.
+     * The standalone cards below can use the entire stage for a symbol. */
+    if (p->companion) {
+        const ex_mood_t m = p->mood;
+        for (int s = -1; s <= 1; s += 2) {
+            int x = cx + s * 81, y = cy + s * tilt - 9;
+            if (m == EX_SLEEPY) {
+                EX_C_ROPE(x,y,12,EX_C_SKY,nap);
+            } else if (m == EX_HAPPY || m == EX_LAUGHING || (m == EX_WINK && s > 0)) {
+                EX_C_ROPE(x,y,12,EX_C_SKY,arch);
+            } else if (m == EX_LOVE) {
+                ex_c_press(r,x,y,50,50,EX_C_ROSE,EX_C_HEART,s*10);
+            } else {
+                int h = m == EX_PROUD || m == EX_WORKING || m == EX_SCANNING ? 42 :
+                        m == EX_CURIOUS ? 58 + s * 11 : 72;
+                h -= ((h-9)*blink) >> 8;
+                ex_c_bead(r,x,y,47,h,EX_C_SKY);
+                if (h > 26) ex_c_bead(r,x-15+gaze,y-h/3+p->gaze_y,15,h/4,EX_C_PEARL);
+            }
+            ex_c_bead(r,cx+s*132,cy+82+s*tilt,30,20,EX_C_PEACH);
+            if (m == EX_PARTY || m == EX_SUCCESS)
+                ex_c_press(r,x+s*55,y-64+bob,21,24,EX_C_GOLD,EX_C_STAR,0);
+        }
+        if (m == EX_THINKING || m == EX_WORKING)
+            for (int i = 0; i < 3; ++i)
+                ex_c_bead(r,cx+33+i*27,cy-104-i*6+(glass_sin_q15(p->ms*55u-i*12000u)>>13),
+                          7+i,7+i,EX_C_PEARL);
+        if (m == EX_CURIOUS || m == EX_ALERT)
+            EX_C_ROPE(cx+81,cy-105,9,EX_C_SKY,raised);
+        if (p->speaking || m == EX_LAUGHING) {
+            ex_c_jaw(r,cx,cy+73,p->speaking ? 22+p->amp/10 : 46+bob);
+        } else if (m == EX_OOPS || m == EX_ALERT) {
+            ex_c_press(r,cx,cy+76,22,26,EX_C_SKY,EX_C_RING,0);
+        } else if (m == EX_PROUD || m == EX_WINK) {
+            EX_C_ROPE(cx,cy+88,9,EX_C_SKY,smirk);
+        } else {
+            EX_C_ROPE(cx,cy+88,9,EX_C_SKY,grin);
+        }
+        return;
+    }
     switch (p->mood) {
     case EX_HELLO:
     case EX_CURIOUS: {

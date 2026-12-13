@@ -162,7 +162,7 @@ static void ex_crew_eye(const ex_row_t *r, const ex_pose_t *p, const ex_paint_t 
     const bool ruby = p->style == EX_RUBY;
     const bool wide = m == EX_OOPS || m == EX_ALERT;
     const bool smile = m == EX_HAPPY || m == EX_LAUGHING;
-    const bool wink = m == EX_WINK && side == 1 && p->beat > 48;
+    const bool wink = m == EX_WINK && side == 1 && (p->companion || p->beat > 48);
     const int lift = m == EX_CURIOUS || m == EX_THINKING || m == EX_WINK ?
                      10 * side : m == EX_PROUD ? -9 * side : 0;
     const int by = v - (wide ? 44 : sharp ? 29 : 35) - lift;
@@ -223,7 +223,12 @@ static void ex_crew_lips(const ex_row_t *r, const ex_pose_t *p, int x, const ex_
     if (r->y < 23 || r->y > 103) return;
     ex_v_bow(r,x-7,31,x+6,33,3,3,c->shadow);
     ex_oval(r,x+1,28,3,2,EX_RGB(0xffecd5));
-    if (m == EX_OOPS || m == EX_SLEEPY) {
+    if (p->speaking && p->amp > 8) {
+        const int h = 3 + (p->amp >> 4);
+        ex_oval(r,x,y,25,h+3,c->lip);
+        ex_oval(r,x,y,22,h,c->ink);
+        if (h > 6) ex_oval(r,x,y+h/2,12,h/3,EX_RGB(0xff5570));
+    } else if (m == EX_OOPS || m == EX_SLEEPY) {
         int a = m == EX_OOPS ? 13 : 6;
         ex_oval(r,x,y,a,a+beat/35,c->lip);
         ex_oval(r,x,y-2,a-3,a-2+beat/35,c->ink);
@@ -286,7 +291,7 @@ static void ex_crew_accents(const ex_row_t *r, const ex_pose_t *p, int x, const 
         int v = (glass_sin_q15(p->ms*48u)*43) >> 15;
         if (abs(r->y-v) <= 1) ex_span(r,x,135*16,p->pearl);
         ex_star(r,x+p->gaze*12,v,14,0xffff);
-    } else if (m == EX_LISTENING) {
+    } else if (m == EX_LISTENING && !p->companion) {
         for (int s = -1; s <= 1; s += 2)
             for (int i = 0; i < 3; ++i) {
                 int h = 16+(glass_sin_q15(p->ms*128u+i*25170u) >> 12);
@@ -318,7 +323,7 @@ static void ex_crew(const ex_row_t *panel, const ex_pose_t *p)
 {
     const ex_paint_t *c = &ex_paints[p->style - EX_NOVA];
     const bool nova = p->style == EX_NOVA, ruby = p->style == EX_RUBY;
-    const int origin = p->caption ? 201 : 245;
+    const int origin = p->companion ? 194 : p->caption ? 201 : 245;
     const int sway = glass_sin_q15(p->ms * (ruby ? 49u : 30u)) >> 13;
     const int dy = (p->cy - (p->caption ? 195 : 222)) / (p->caption ? 4 : 2) + (ruby ? sway : 0);
     const int x = p->cx + (ruby ? sway : 0);

@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <time.h>
 #include "cJSON.h"
+#include "esp_err.h"
 #include "jr_ports/expression.h"
 #include "jr_tools/jr_tools.h"
 #include "jr_tools/jr_weather.h"
@@ -20,6 +21,7 @@ static unsigned checks;
     fprintf(stderr, "FAIL %d: %s\n", __LINE__, #cond); exit(1); } } while (0)
 #define heap_caps_calloc(n, size, flags) calloc(n, size)
 #define ESP_LOGE(...) CHECK(false)
+#define ESP_LOGW(...) ((void)0)
 static bool gateway;
 static bool device_gateway_usable(void) { return gateway; }
 static struct { struct { jr_session_t session; } orch; } s_app;
@@ -57,6 +59,53 @@ static void xSemaphoreGive(bool lock) { CHECK(lock && held); held = false; }
 #define jr_display_aquarium_active() (scene == REEF)
 #define jr_timer_any_ringing(t) (blocked == RINGING)
 #define jr_mood_poke_awake(m, now) (++pokes)
+
+/* Single-key NVS fake. Only a successful commit survives closing a handle. */
+typedef int nvs_handle_t;
+enum { NVS_READONLY = 1, NVS_READWRITE, ESP_ERR_INVALID_ARG };
+static struct {
+    bool open, exists;
+    uint8_t value, staged;
+    unsigned writes;
+    esp_err_t open_err, set_err, commit_err;
+} store;
+static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h)
+{
+    CHECK(!store.open && !strcmp(ns, "app"));
+    if (store.open_err) return store.open_err;
+    *h = mode;
+    store.open = true;
+    return ESP_OK;
+}
+static esp_err_t nvs_get_u8(nvs_handle_t h, const char *key, uint8_t *out)
+{
+    CHECK(store.open && h == NVS_READONLY && !strcmp(key, "character"));
+    if (!store.exists) return -1;
+    *out = store.value;
+    return ESP_OK;
+}
+static esp_err_t nvs_set_u8(nvs_handle_t h, const char *key, uint8_t value)
+{
+    CHECK(store.open && h == NVS_READWRITE && !strcmp(key, "character"));
+    ++store.writes;
+    if (store.set_err) return store.set_err;
+    store.staged = value;
+    return ESP_OK;
+}
+static esp_err_t nvs_commit(nvs_handle_t h)
+{
+    CHECK(store.open && h == NVS_READWRITE && !store.set_err);
+    if (store.commit_err) return store.commit_err;
+    store.value = store.staged;
+    store.exists = true;
+    return ESP_OK;
+}
+static void nvs_close(nvs_handle_t h)
+{
+    CHECK(store.open && (h == NVS_READWRITE || h == NVS_READONLY));
+    store.open = false;
+}
+
 static char received[32];
 bool jr_display_talk_react(const char *name, uint32_t now_ms, uint32_t ttl_ms)
 {
@@ -187,6 +236,54 @@ static void request(const char *json, jr_tool_status_t status, const char *expec
     cJSON_Delete(reply);
 }
 
+static void check_character_selection(void)
+{
+    CHECK(JR_CHARACTER_COUNT == JR_EX_STYLES);
+    CHECK(jr_settings_load_character() == EX_CYBER); /* clean installation */
+    jr_display_character_set(EX_IRIS);
+    for (uint8_t i = 0; i < JR_CHARACTER_COUNT; ++i) {
+        CHECK(shell_set_character(i));
+        CHECK(jr_display_character() == i && !store.open);
+        CHECK(jr_display_character_index(jr_display_character_name(i)) == i);
+        jr_display_character_set(EX_CYBER); /* Simulate a boot. */
+        jr_display_character_set(jr_settings_load_character());
+        CHECK(jr_display_character() == i && !store.open);
+        const unsigned writes = store.writes;
+        CHECK(shell_set_character(i)); /* Reselection avoids flash wear. */
+        char expected[32];
+        snprintf(expected, sizeof expected, "%swink", jr_expression_prefix((ex_style_t)i));
+        request("{\"mood\":\"wink\"}", JR_TOOL_STATUS_OK, expected);
+        request("{\"mood\":\"wink\",\"style\":\"cyber\"}", JR_TOOL_STATUS_OK, "wink");
+        request("{\"mood\":\"wink\",\"style\":\"clay\"}", JR_TOOL_STATUS_OK, "clay.wink");
+        request("{\"mood\":\"wink\",\"style\":\"reactor\"}", JR_TOOL_STATUS_OK, expected);
+        request("{\"mood\":\"wink\"}", JR_TOOL_STATUS_OK, expected);
+        CHECK(store.writes == writes && jr_settings_load_character() == i);
+    }
+    const unsigned writes = store.writes;
+    CHECK(!shell_set_character(JR_CHARACTER_COUNT));
+    CHECK(jr_settings_save_character(JR_CHARACTER_COUNT) == ESP_ERR_INVALID_ARG);
+    CHECK(jr_settings_save_character(UINT8_MAX) == ESP_ERR_INVALID_ARG);
+    CHECK(store.writes == writes && jr_settings_load_character() == EX_IRIS);
+    store.open_err = -2;
+    CHECK(jr_settings_save_character(EX_CLAY) == -2);
+    CHECK(jr_settings_load_character() == EX_CYBER);
+    store.open_err = 0;
+    store.set_err = -3;
+    CHECK(jr_settings_save_character(EX_CLAY) == -3);
+    store.set_err = 0;
+    store.commit_err = -4;
+    CHECK(!shell_set_character(EX_CLAY));
+    CHECK(jr_display_character() == EX_IRIS);
+    store.commit_err = 0;
+    CHECK(jr_settings_load_character() == EX_IRIS);
+    CHECK(shell_set_character(EX_CLAY)); /* A failed save releases the writer. */
+    store.value = JR_CHARACTER_COUNT;
+    CHECK(jr_settings_load_character() == EX_CYBER);
+    store.value = UINT8_MAX;
+    jr_display_character_set(jr_settings_load_character());
+    CHECK(jr_display_character() == EX_CYBER && !store.open);
+}
+
 static void check_voice_aliases(void)
 {
     /* The model can borrow a watch dial name for a face. The receipt
@@ -296,6 +393,7 @@ int main(void)
             request(json, JR_TOOL_STATUS_OK, expected);
         }
     }
+    check_character_selection();
     check_reactor_round_trip();
     check_voice_aliases();
     check_voice_replacement();

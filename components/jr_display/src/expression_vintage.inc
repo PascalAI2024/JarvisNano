@@ -197,7 +197,11 @@ static void ex_v_mouth(const ex_row_t *r, const ex_pose_t *p)
                           144, 216, laugh ? 31744 : 38100,
                           laugh ? 34816 : 47400, EX_V_INK, 255, r->swap);
     }
-    if (m == EX_WORKING) {
+    if (p->speaking) {
+        const int h = 6 + (p->amp >> 4);
+        ex_oval(r, x, y+18, 43, h, EX_V_INK);
+        ex_oval(r, x, y+18+h/2, 21, h/3, EX_V_ROSE);
+    } else if (m == EX_WORKING) {
         ex_oval(r, x, y+15, 40, 17, EX_V_INK);
         ex_oval(r, x, y+15, 35, 12, EX_V_WHITE);
         ex_v_bow(r, x-36, y+12, x+36, y+12, 4, 2, EX_V_INK);
@@ -387,7 +391,7 @@ static void ex_v_party(const ex_row_t *r, const ex_pose_t *p, int reach)
 static void ex_vintage(const ex_row_t *row, const ex_pose_t *p)
 {
     const int radius = p->caption ? 157 : 192;
-    const int dy = row->y - (p->caption ? 195 : 226);
+    const int dy = row->y - (p->companion ? 182 : p->caption ? 195 : 226);
     if (dy < -radius || dy >= radius) return;
     const int d = dy*16 + 8;
     const int half = surface_isqrt(radius*radius*256 - d*d);

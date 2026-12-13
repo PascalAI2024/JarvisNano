@@ -264,6 +264,14 @@ static void test_apps_navigation(void)
     const uint32_t word = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
     CHECK((word & ~(NAV_OVL_MASK | (3u << 21))) == home && ((word >> 21) & 3u) == 2u,
           "page bits 21..22 must preserve style, space, previous space, direction and serial");
+    jr_display_nav_character_preview(EX_CYBER);
+    jr_display_nav_character_step(-1);
+    CHECK(jr_display_apps_page() == JR_APPS_CHARACTER_BASE + EX_IRIS &&
+          jr_display_watch_style() == JR_WATCH_STYLE_REACTOR, "wrap to last character, leave dial alone");
+    jr_display_nav_character_step(1);
+    CHECK(jr_display_apps_page() == JR_APPS_CHARACTER_BASE, "wrap back to first character");
+    jr_display_nav_character_step(0);
+    CHECK(__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) == word, "cancel restores exact starting page");
     const unsigned wakes = s_stub_notifies;
     jr_display_nav_apps(2);
     jr_display_nav_shade(false);
@@ -272,7 +280,9 @@ static void test_apps_navigation(void)
     jr_display_nav_apps(-1);
     CHECK(__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) == home, "close clears both page bits");
     jr_display_nav_apps(1);
+    jr_display_nav_character_preview(EX_IRIS);
     jr_display_nav_up();
+    jr_display_nav_character_step(0);
     jr_display_nav_apps(-1);
     CHECK(jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_DETAIL && jr_display_apps_page() == -1,
           "a later detail sheet survives stale Apps dismissal");
@@ -8910,11 +8920,65 @@ static void test_apps_render_and_hits(void)
     jr_display_nav_apps(0);
     CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && jr_display_apps_hit(SP_CX, 226) == 1,
           "reopening starts on Weather without a stale scroll");
+    CHECK(jr_display_apps_hit(SP_CX, 63) == JR_APPS_HIT_CHARACTER, "launcher exposes Character");
+    for (int style = 0; style < JR_CHARACTER_COUNT; ++style) {
+        jr_display_nav_character_preview((uint8_t)style);
+        CHECK(jr_display_apps_hit(SP_CX, SP_CY) < 0, "unpainted preview cannot save");
+        check_apps_scan(whole, scan, false);
+        CHECK(jr_display_apps_hit(SP_CX, SP_CY) == JR_APPS_HIT_SAVE &&
+              jr_display_apps_hit(SP_CX, 397) == JR_APPS_HIT_SAVE &&
+              jr_display_character() == EX_CYBER, "only a visible preview can be selected");
+        CHECK(!style || memcmp(last, whole, bytes) != 0, "preview changes with style");
+        memcpy(last, whole, bytes);
+    }
+    jr_display_set_hud_env(74, false, false, 0, 0);
+    jr_display_talk_set(JR_TALK_READY, true, 2000);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && jr_display_talk_visible() &&
+          jr_display_apps_hit(SP_CX, 397) < 0, "Talk owns the display and blocks saving");
+    jr_display_talk_set(JR_TALK_OFF, false, 2200);
+    jr_display_set_hud_env(74, false, true, 0, 0);
+    CHECK(apply_foreground_screen(&s_display, 0, HUD_H, scan) && !memcmp(scan, last, bytes),
+          "Talk returns to the same uncommitted preview");
+    check_apps_scan(whole, scan, true);
     jr_display_nav_home();
     CHECK(!apply_foreground_screen(&s_display, 0, HUD_H, scan) && jr_display_apps_page() == -1,
           "Home tears down Apps");
     jr_display_holo_set(false);
     free(whole); free(scan); free(last);
+}
+
+static void test_saved_character(void)
+{
+    CHECK(jr_display_character_index(NULL) == -1 && jr_display_character_index("iris.wink") == -1,
+          "only exact art names can be saved");
+    for (int s = 0; s < JR_CHARACTER_COUNT; ++s) {
+        jr_display_character_set((uint8_t)s);
+        jr_display_character_set(JR_CHARACTER_COUNT);
+        CHECK(jr_display_character() == s &&
+              jr_display_character_index(jr_display_character_name((uint8_t)s)) == s,
+              "character name round-trip");
+        for (int phase = JR_TALK_READY; phase <= JR_TALK_SPEAKING; ++phase) {
+            ex_pose_t p = talk_pose((uint32_t)phase, 500, 100);
+            CHECK((int)p.style == s, "selected character %d survives phase %d", s, phase);
+        }
+        for (int mood = 0; mood < JR_EX_MOODS; ++mood) {
+            const char *key = jr_expression_mood((ex_mood_t)mood);
+            char name[32];
+            snprintf(name, sizeof name, "%s%s", jr_expression_prefix((ex_style_t)s), key);
+            CHECK(jr_display_talk_react(name, 1000, 5000), "every character supports every mood");
+            jr_display_talk_set(JR_TALK_SPEAKING, true, 1100);
+            ex_pose_t p = talk_pose(atomic_load(&s_talk_word), 1100, 100);
+            CHECK((int)p.style == s && (int)(s == EX_CYBER ? p.reaction : p.mood) == mood,
+                  "character %d keeps mood %d", s, mood);
+        }
+        CHECK(jr_display_talk_react("wink", 100, 5000), "explicit Cyber reaction");
+        jr_display_talk_set(JR_TALK_LISTENING, true, 5099);
+        CHECK(talk_pose(atomic_load(&s_talk_word), 5099, 4999).style == EX_CYBER, "override");
+        jr_display_talk_set(JR_TALK_THINKING, true, 5100);
+        CHECK((int)talk_pose(atomic_load(&s_talk_word), 5100, 0).style == s, "override expires");
+    }
+    jr_display_talk_set(JR_TALK_OFF, false, 5101);
+    jr_display_character_set(EX_CYBER);
 }
 
 static void test_talk_owns_the_frame(void)
@@ -9237,6 +9301,7 @@ int main(void)
     test_voice_motion();
     test_foreground_owns_scan();
     test_apps_render_and_hits();
+    test_saved_character();
     test_talk_owns_the_frame();
 
     if (g_failures) {

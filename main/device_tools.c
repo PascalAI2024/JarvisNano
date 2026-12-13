@@ -1369,12 +1369,13 @@ static bool voice_expression_name(const char *json, char *name, size_t cap)
         else if (!strcasecmp(mood, "excited")) mood = "party";
         else if (!strcasecmp(mood, "surprised")) mood = "alert";
         else if (!strcasecmp(mood, "laugh")) mood = "laughing";
-        /* A dial echoed from device_status is not a face style. Leave the
-         * selected dial untouched and use the default expression art. */
+        /* A watch dial echoed from device_status behaves like an omitted
+         * style. An explicit face changes only this reaction. */
         jr_watch_style_t dial;
-        const bool cyber = !style || !strcasecmp(style, "cyber") ||
-            !strcasecmp(style, "cyber-hud") || !strcasecmp(style, "cyberpunk") ||
-            device_parse_watch_style(style, &dial);
+        if (!style || device_parse_watch_style(style, &dial))
+            style = jr_display_character_name(jr_display_character());
+        const bool cyber = !strcasecmp(style, "cyber") ||
+            !strcasecmp(style, "cyber-hud") || !strcasecmp(style, "cyberpunk");
         int n = snprintf(name, cap, "%s%s%s", cyber ? "" : style, cyber ? "" : ".", mood);
         valid = n > 0 && (size_t)n < cap;
         for (int i = 0; valid && i < n; ++i) name[i] = (char)tolower((unsigned char)name[i]);
@@ -1681,7 +1682,7 @@ bool device_try_local_tool(const jr_command_t *cmd)
             "\"care_enabled\":%s,\"care_holding\":%s,\"pmic_die_c\":%s,"
             "\"eta_min\":%d,\"rate_pct_hr\":%.1f,"
             "\"wifi_rssi\":%d,\"chip_temp_c\":%d,\"volume\":%d,"
-            "\"brightness\":%u,\"watch_style\":\"%s\",\"screen\":\"%s\","
+            "\"brightness\":%u,\"watch_style\":\"%s\",\"character\":\"%s\",\"screen\":\"%s\","
             "\"desk_mode\":\"%s\",\"muted\":%s,\"hbm\":%s,\"holo\":%s,\"ui_sounds\":%s,"
             "\"uptime_s\":%u,\"active_timers\":%u,"
             "\"fps\":%u,\"render_ms\":%u,\"flush_errors\":%u,"
@@ -1700,6 +1701,7 @@ bool device_try_local_tool(const jr_command_t *cmd)
             s_out_vol,
             (unsigned)s_brightness_cap,
             jr_display_watch_style_name(jr_display_watch_style()),
+            jr_display_character_name(jr_display_character()),
             voice_glass_view(),
             desk_mode_api_name(ds.mode),
             muted ? "true" : "false",

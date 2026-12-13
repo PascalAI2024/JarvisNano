@@ -49,6 +49,8 @@
  *   set talk listening|thinking|speaking|ready [KEY]   e.g. set talk speaking wink
  *   set talk off          release Talk and cancel any reaction. Mute also cancels.
  *   set holo on|off       enable Voice wave on Home
+ *   set character NAME  choose the saved Home/Talk character for this run
+ *   set preview NAME    open Apps > Character without applying the choice
  *   set apps 0|1|2|off    open a launcher page or close the menu
  *   set space weather     navigate to the Weather screen
  *   set voice PEAK        synthetic syllables, 0..255 amplitude + 16 spectrum bands (0 stops)
@@ -782,6 +784,15 @@ int main(int argc, char **argv)
             }
             else if (!strcmp(k, "glass") && !strcmp(v, "auto")) jr_display_glass3_set(JR_GLASS3_AUTO);
             else if (!strcmp(k, "glass") && !strcmp(v, "classic")) jr_display_glass3_set(JR_GLASS3_CLASSIC);
+            else if (!strcmp(k, "character") || !strcmp(k, "preview")) {
+                const int style = jr_display_character_index(v);
+                if (style < 0) {
+                    fprintf(stderr, "%s:%d: unknown character: %s\n", script, s->line, v);
+                    return 2;
+                }
+                if (!strcmp(k, "character")) jr_display_character_set((uint8_t)style);
+                else jr_display_nav_character_preview((uint8_t)style);
+            }
             else if (!strcmp(k, "apps") && !strcmp(v, "off")) jr_display_nav_apps(-1);
             else if (!strcmp(k, "apps") && strlen(v) == 1 && v[0] >= '0' && v[0] <= '2') jr_display_nav_apps(v[0] - '0');
             else if (!strcmp(k, "space") && !strcmp(v, "weather")) jr_display_nav_set(JR_DISPLAY_SPACE_WEATHER);

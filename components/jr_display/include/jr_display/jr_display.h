@@ -267,6 +267,14 @@ void jr_display_surface_dismiss(void);
 bool jr_display_surface_is_active(void);
 bool jr_display_expression_active(void);
 
+/* The saved character is independent of watch dials and one-shot reactions.
+ * IDs are stable on flash. Publish only after a successful settings commit. */
+#define JR_CHARACTER_COUNT 7
+uint8_t jr_display_character(void);
+void jr_display_character_set(uint8_t style);
+const char *jr_display_character_name(uint8_t style);
+int jr_display_character_index(const char *name);
+
 /* Voice task owns phase and timed reactions. Input and diagnostics observe
  * the frame selected by the renderer, even if a higher priority UI intervenes. */
 void jr_display_talk_set(jr_talk_mode_t mode, bool enabled, uint32_t now_ms);
@@ -738,9 +746,21 @@ void jr_display_nav_up(void);
 void jr_display_nav_down(void);
 /* Idempotent from touch, BOOT and HTTP. Closing never changes a detail sheet. */
 void jr_display_nav_shade(bool open);
-/* Page -1 closes Apps. Nonnegative pages clamp to the last page.
- * Apps hit: 0..8 item, -1 miss or still sliding, -2 close. */
+/* Page -1 closes Apps. Nonnegative pages clamp to the last list page.
+ * Preview pages read as JR_APPS_CHARACTER_BASE + style. A negative/positive
+ * step cycles styles, zero returns to the originating list without saving.
+ * Apps hit: 0..8 item, -1 miss or still sliding, -2 close, or a hit below. */
+enum {
+    JR_APPS_CHARACTER_BASE = 3,
+    JR_APPS_HIT_CHARACTER = 9,
+    JR_APPS_HIT_SAVE,
+    JR_APPS_HIT_PREVIOUS,
+    JR_APPS_HIT_NEXT,
+    JR_APPS_HIT_CANCEL
+};
 void jr_display_nav_apps(int page);
+void jr_display_nav_character_preview(uint8_t style);
+void jr_display_nav_character_step(int direction);
 int jr_display_apps_page(void);
 bool jr_display_apps_button_hit(int x, int y);
 int jr_display_apps_hit(int x, int y);

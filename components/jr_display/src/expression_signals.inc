@@ -36,7 +36,8 @@ static void ex_signal_listen(const ex_row_t *r, const ex_pose_t *p)
  * has the full mouth area available. */
 static void ex_listen_bars(const ex_row_t *r, const ex_pose_t *p, bool compact)
 {
-    const int x = p->cx, v = p->cy + (compact ? 116 : 75);
+    const int x = p->style == EX_CYBER ? p->cx : HUD_W / 2;
+    const int v = p->style == EX_CYBER ? p->cy + (compact ? 116 : 75) : 321;
     const uint16_t a = p->light, b = p->pearl;
     const int d = abs(r->y - v);
     if (d > (compact ? 16 : 41)) return;

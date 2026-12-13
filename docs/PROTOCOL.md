@@ -53,13 +53,30 @@ Swipe down on the idle glass to restart normally. With no authenticated session,
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `/` | Open (LAN) | Embedded **Wi-Fi Command Deck** (`main/diagnostics.html`) with a live 466×466 mirror, 10 watch dials, timers, stopwatch, NVS notes, Codex Studio, board probe, crash forensics and logs |
-| `POST` | `/api/glass` | Token + Control | Accepts `screen=jarvis\|watch\|weather\|status\|activity\|desk`, `style=jarvis\|diver\|dress\|pilot\|minimal\|future\|skeleton\|celestial\|orrery\|reactor`, `hbm=0\|1` (returns `409` if thermal or battery limits prevent activation), `ui_sounds=0\|1` and `holo=0\|1` (Home character on Glass 3 Auto). Talk works with either `holo` setting. Preserves privacy and lease state. |
+| `GET` | `/` | Open (LAN) | Embedded **Wi-Fi Command Deck** (`main/diagnostics.html`) with a live 466×466 mirror, 7 characters, 10 watch dials, timers, stopwatch, NVS notes, Codex Studio, board probe, crash forensics and logs |
+| `POST` | `/api/glass` | Token + Control | [Glass controls](#glass-controls) for the saved character, dial, ring screen, sunlight mode, sounds and Home appearance |
 | `GET` | `/api/notes` | Token | Read NVS-persisted quick desk notes (`{count, max, notes:[{id, text, created_s}]}`) |
 | `POST` | `/api/notes` | Token + Control | Add a note via JSON `{"text":"..."}` (or `?text=...`), delete one (`?delete=<id>`), or clear all (`?clear=1`) |
 | `POST` | `/api/debug/timer` | Token + Control | Set/manage on-device timers: `?sec=N[&label=...]`, Pomodoro `?focus=M[&label=...]`, `?cancel=1[&label=...]`, or `?dismiss=1` |
 | `POST` | `/api/debug/stopwatch` | Token + Control | Control the 4-lap chronograph: `?action=start\|stop\|lap\|reset` |
 | `POST` | `/api/display/canvas` | Token + Control | Push a raw 466×466 RGB565 LE frame (`434,312` bytes) with `?ttl=ms` (default 30,000 ms), or clear a specific upload via `?clear=1&canvas_id=<receipt id>` (409 if stale). Unscoped `?clear=1` remains an explicit operator clear. |
+
+#### Glass controls
+
+Choose **Character** in the paired Command Deck or send `POST /api/glass?character=iris` with the token and control headers. The choice survives a restart. Sending `character` alone keeps the current screen, dial, privacy and lease state intact.
+
+| Query key | Values and effect |
+|---|---|
+| `character` | Save the Home and Talk character. Use lowercase `cyber` (factory default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. |
+| `style` | Save a watch dial. Choose `jarvis`, `diver`, `dress`, `pilot`, `minimal`, `future`, `skeleton`, `celestial`, `orrery` or `reactor`. |
+| `screen` | Open a ring screen. Choose `jarvis` (also `home`), `watch` (also `clock`), `weather`, `status`, `activity` or `desk`. To open the picker, use [Apps → Character](INPUT_MAP.md#character) or [voice navigation](#voice-navigation). |
+| `holo` | `1` enables the character on Glass 3 Auto Home. Talk works with either `0` or `1`. |
+| `ui_sounds` | `0` disables optional cues and `1` enables them. |
+| `hbm` | `0` disables sunlight mode and `1` requests it subject to battery and temperature limits. |
+
+A `200` response includes `ok`, the underlying ring `screen`, `watch_style`, saved `character`, `hbm`, `ui_sounds` and `holo`. An invalid character returns `400`. A busy or failed character save returns `500`.
+
+Nano applies `hbm` last. A `409` refusal includes `reason` and the resulting settings. Other changes in the same request can already be saved.
 
 ### Diagnostics, hardware probe & crash forensics
 
@@ -70,8 +87,9 @@ In `/api/cockpit`, `tools.declared` counts voice declarations and `tools.show_ex
 | Cockpit field | Meaning |
 | --- | --- |
 | `display.view` · `display.talk_visible` | `talk` and `true` while [Talk](TOUR.md#talk-mode) fills the screen. |
-| `display.talk_phase` · `display.talk_mood` | Conversation phase and facial expression. Outside Talk these read `off` and `none`. |
-| `display.return_view` · `display.space` | Navigation destination, including Apps, Reef and panels, and the underlying ring screen. |
+| `display.talk_phase` · `display.talk_mood` | Phase (`ready`, `listening`, `thinking`, `speaking`) and mood (e.g. `wink`). Outside Talk these read `off` and `none`. |
+| `display.return_view` · `display.space` | Navigation destination (including `character` for the picker) and underlying ring screen. |
+| `display.character` · `display.watch_style` | Saved face and watch dial. Previews and one-off reactions leave both unchanged. |
 | `display.expressions` · `display.expression_active` | Renderer support and whether a requested reaction or expression card is active. |
 
 | Method | Path | Auth | Purpose |
@@ -167,7 +185,7 @@ The [catalogue](../main/main.c) holds 32 declarations. Fast starts with 25 local
 | `clear_notes` | `target?` (`'all'`, ID, or keyword) | Remove pinned NVS desk notes |
 | `daily_briefing` | *(none)* | Live summary: date, weather, 12 h rain outlook, notes, timers, tasks, battery |
 | `set_glass` | `screen?`, `watch_style?` | [Navigate, get help, take a guided tour or choose a dial](#voice-navigation) |
-| `device_status` | *(none)* | Battery, charging, Wi-Fi, temperature, levels, screen, watch style, mute, uptime, timers and [live diagnostics](#voice-diagnostics) |
+| `device_status` | *(none)* | Battery, charging, Wi-Fi, temperature, levels, screen, saved character, watch style, mute, uptime, timers and [live diagnostics](#voice-diagnostics) |
 | `set_volume` | `level` (`10..100`) | Persist speaker volume with on-glass receipt |
 | `set_brightness` | `level` (`10..100`) | Persist mood-capped brightness ceiling with on-glass receipt |
 | `set_ui_sounds` | `enabled` (`bool`) | Toggle and persist control and expression sounds |
@@ -188,23 +206,30 @@ Use `set_glass` for one action per user turn. Its `screen` values are separate f
 | Intent | `screen` |
 |---|---|
 | Go to a view | `home`, `watch`, `weather`, `desk` (Codex), `activity` (Inbox), `status`, `reef` |
-| Open a page or panel | `apps`, `apps2`, `apps3`, `controls`, `details` |
+| Open a page or panel | `apps`, `apps2`, `apps3`, `character`, `controls`, `details` |
 | Move through views | `next`, `previous`, `back` |
 | Change watch dial | `next_dial`, `prev_dial` |
 | Get help or take the tour | `help`, `tour`, `repeat`, `stop` |
 
-`{"screen":"help"}` explains the current view. `{"screen":"tour"}` starts the [nine-step tour](TOUR.md) at Home. The response includes `screen`, `watch_style`, `step`, `steps`, `wait` and `tip`. Speak the tip, then let Talk return to the lesson and wait for the user. If the glass is busy, explain briefly and stop.
+`{"screen":"character"}` opens the [picker](INPUT_MAP.md#character). While it is open, `next` and `previous` cycle previews and `back` returns to Apps. Saving in the picker requires a physical tap on the face. Successful navigation responses report the saved `character` and the current `preview` (`""` outside the picker).
+
+`{"screen":"help"}` explains the current view. `{"screen":"tour"}` starts the [nine-step tour](TOUR.md) at Home. The response also includes `screen`, `watch_style`, `step`, `steps`, `wait` and `tip`. Speak the tip, then let Talk return to the lesson and wait for the user. If the glass is busy, explain briefly and stop.
 
 During a tour, `next` advances one lesson, `previous` or `back` goes back one, `repeat` reopens the current step and `stop` ends the tour in place. The tour expires after three minutes of inactivity. Outside a tour, `next` and `previous` move between Apps pages or ring screens.
 
-`{"watch_style":"orrery"}` opens Watch and saves the requested dial. Choices are `jarvis`, `diver`, `dress`, `pilot`, `minimal`, `future`, `skeleton`, `celestial`, `orrery` and `reactor`. Send dial changes separately from tour commands.
+`{"watch_style":"orrery"}` opens Watch and saves the [requested dial](#glass-controls). Send dial changes separately from tour commands.
 
 #### Voice expressions
 
-“Give me an Iris wink” maps to `show_expression` with `{"mood":"wink","style":"iris"}`. For “show me an expression”, the default is a Cyber wink. Each reaction changes the face within Talk and restarts the five-second timer. The conversation phase and navigation target stay intact. A tap during speech interrupts the reply.
+`show_expression` gives the Talk character a silent five-second reaction. Each accepted request restarts the timer. The saved face, conversation phase and navigation target stay intact. A tap during speech interrupts the reply.
+
+| Request | Tool arguments | Result |
+|---|---|---|
+| “Show me an expression” | `{"mood":"wink"}` | The saved character winks. |
+| “Give me an Iris wink” | `{"mood":"wink","style":"iris"}` | Iris appears for this reaction only. |
 
 - `mood` accepts `hello`, `curious`, `thinking`, `happy`, `proud`, `oops`, `sleepy`, `love`, `listening`, `scanning`, `wink`, `laughing`, `alert`, `working`, `success` or `party`.
-- `style` accepts `cyber` (default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. Omit it unless the user names an art style. All ten watch dials support every expression. A dial accidentally supplied as `style` maps to Cyber and leaves the watch unchanged. Captions and custom durations belong to the [paired surface API](CODEX.md#send-an-expression-or-a-picture).
+- `style` accepts any of the [seven character names](#glass-controls). Omit it unless the user names a character. A watch dial supplied as `style` uses the saved character and leaves the dial unchanged. For captions and custom durations, use the [paired surface API](CODEX.md#send-an-expression-or-a-picture).
 
 `{"ok":true,"accepted":true,"mood":"wink","style":"iris","ttl_ms":5000}` confirms compositor acceptance. Privacy, pairing, consent, updates, demos, ringing timers, active cards, choices and operator leases take priority. On `invalid_expression`, `screen_busy`, `display_unavailable` or `stale_session`, skip the reaction for this turn.
 
@@ -212,7 +237,9 @@ During a tour, `next` advances one lesson, `previous` or `back` goes back one, `
 
 The paired `GET /api/cockpit` exposes `tools.expression_calls` and `tools.last_expression`. The latter records `none`, `accepted`, `invalid`, `busy`, `unavailable` or `stale`. Other tool calls leave it untouched. The result records the request outcome without retaining its arguments.
 
-`device_status` reads counters without capturing a frame. `screen` identifies the navigation destination under Talk (`jarvis` for Home) and `muted` covers manual and face-down privacy. `tools` counts declarations. Here `show_expression` means the screen can accept a reaction **right now**. `fps`, `render_ms` (mean render time per frame) and `flush_errors` describe display activity. `heap` and `largest_block` give free internal RAM and its largest contiguous block in bytes.
+`device_status` reads counters without capturing a frame. `screen` identifies the destination under Talk (`jarvis` for Home or `character` for the picker). `character` gives the saved name even during a preview. `watch_style` identifies the dial. `muted` covers manual and face-down privacy.
+
+`tools` counts declarations. Here `show_expression` means the screen can accept a reaction **right now**. `fps`, `render_ms` (mean render time per frame) and `flush_errors` describe display activity. `heap` and `largest_block` give free internal RAM and its largest contiguous block in bytes.
 
 ### Auto only
 

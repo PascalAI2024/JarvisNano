@@ -270,7 +270,7 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
                 .type = JR_GEMINI_PT_STRING,
                 .description =
                     "home, watch, weather, desk (Codex), activity (Inbox), status, "
-                    "reef, apps, apps2, apps3, controls, details, next, previous, "
+                    "reef, apps, apps2, apps3, character (skin picker), controls, details, next, previous, "
                     "back, next_dial, prev_dial, help, tour, repeat, stop.",
                 .required = false,
             },
@@ -587,7 +587,7 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
         }, {
             .name = "style",
             .type = JR_GEMINI_PT_STRING,
-            .description = "Omit unless explicitly requested. Face art only. Default cyber. Never a watch dial.",
+            .description = "Omit to use the saved character. Only override on explicit request. Never a watch dial.",
             .required = false,
             .choices = (const char *const[]){"cyber", "vintage", "clay", "nova", "ruby", "vega", "iris", NULL},
         }},
@@ -1023,6 +1023,30 @@ static void restore_brightness_cap(void)
     }
 }
 
+/* Persist only the selected character. Temporary voice reactions never
+ * write this key. An absent or unknown character boots as Cyber (0). */
+static uint8_t jr_settings_load_character(void)
+{
+    nvs_handle_t h;
+    uint8_t character = 0;
+    if (nvs_open("app", NVS_READONLY, &h) != ESP_OK) return 0;
+    const esp_err_t err = nvs_get_u8(h, "character", &character);
+    nvs_close(h);
+    return err == ESP_OK && character < JR_CHARACTER_COUNT ? character : 0;
+}
+
+static esp_err_t jr_settings_save_character(uint8_t character)
+{
+    if (character >= JR_CHARACTER_COUNT) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("app", NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, "character", character);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
 /* The watch style is the owner's choice, kept the way the brightness cap is. */
 void persist_watch_style(uint8_t style)
 {
@@ -1059,6 +1083,22 @@ static void restore_briefing_day(void)
         }
         nvs_close(h);
     }
+}
+
+/* Touch and the paired deck share a single commit point. Do not let two
+ * overlapping saves publish in the opposite order to their flash writes. */
+bool shell_set_character(uint8_t style)
+{
+    static atomic_flag writing = ATOMIC_FLAG_INIT;
+    if (style >= JR_CHARACTER_COUNT || atomic_flag_test_and_set(&writing)) return false;
+    esp_err_t err = ESP_OK;
+    if (style != jr_display_character()) {
+        err = jr_settings_save_character(style);
+        if (err == ESP_OK) jr_display_character_set(style);
+        else ESP_LOGW(TAG, "character save failed: %s", esp_err_to_name(err));
+    }
+    atomic_flag_clear(&writing);
+    return err == ESP_OK;
 }
 
 static void restore_watch_style(void)
@@ -3502,7 +3542,17 @@ static bool shell_apps_blocked(uint32_t now_ms)
 static void shell_apps_swipe(jr_input_direction_t direction, bool physical)
 {
     const int page = jr_display_apps_page();
-    if (page < 0) return;
+    if (page < 0 || jr_display_talk_visible()) return;
+    if (page >= JR_APPS_CHARACTER_BASE) {
+        if (direction == JR_INPUT_DIRECTION_LEFT || direction == JR_INPUT_DIRECTION_RIGHT) {
+            jr_display_nav_character_step(direction == JR_INPUT_DIRECTION_LEFT ? 1 : -1);
+            ui_cue(JR_CUE_TICK, physical);
+        } else if (direction == JR_INPUT_DIRECTION_DOWN) {
+            jr_display_nav_character_step(0);
+            ui_cue(JR_CUE_DISMISS, physical);
+        }
+        return;
+    }
     if (direction == JR_INPUT_DIRECTION_LEFT || direction == JR_INPUT_DIRECTION_RIGHT) {
         jr_display_nav_apps(-1);
         ui_cue(JR_CUE_DISMISS, physical);
@@ -3520,6 +3570,28 @@ static void shell_apps_swipe(jr_input_direction_t direction, bool physical)
 static void shell_apps_tap(int choice, bool physical, uint32_t now_ms)
 {
     switch (choice) {
+    case JR_APPS_HIT_CHARACTER:
+        jr_display_nav_character_preview(jr_display_character());
+        ui_cue(JR_CUE_TICK, physical);
+        return;
+    case JR_APPS_HIT_PREVIOUS:
+    case JR_APPS_HIT_NEXT:
+        shell_apps_swipe(choice == JR_APPS_HIT_NEXT ? JR_INPUT_DIRECTION_LEFT :
+                                                     JR_INPUT_DIRECTION_RIGHT, physical);
+        return;
+    case JR_APPS_HIT_CANCEL:
+        shell_apps_swipe(JR_INPUT_DIRECTION_DOWN, physical);
+        return;
+    case JR_APPS_HIT_SAVE: {
+        const int page = jr_display_apps_page();
+        if (!physical || page < JR_APPS_CHARACTER_BASE || jr_display_talk_visible()) return;
+        if (!shell_set_character((uint8_t)(page - JR_APPS_CHARACTER_BASE))) {
+            ui_cue(JR_CUE_LIMIT, physical);
+            return;
+        }
+        jr_display_nav_apps(-1);
+        break;
+    }
     case -2:
         jr_display_nav_apps(-1);
         ui_cue(JR_CUE_DISMISS, physical);
@@ -3559,10 +3631,13 @@ static bool shell_apps_input(const jr_input_event_t *ev, bool physical, uint32_t
     }
     if (ev->kind != JR_INPUT_TAP) return false;
 
+    const int choice = open ? jr_display_apps_hit(ev->x, ev->y) : -1;
+    const bool arrow = choice == JR_APPS_HIT_PREVIOUS || choice == JR_APPS_HIT_NEXT;
     /* The Home button sits under the bottom row. Debounce a physical repeat
      * there or over a newly exposed control, including tap-to-exit Focus.
-     * A different tile can be selected immediately. */
-    if (physical && tap_ms != 0U && now_ms - tap_ms < 400U &&
+     * A different tile can be selected immediately. The preview arrows
+     * stay put, so let the owner quickly step through several faces. */
+    if (physical && tap_ms != 0U && now_ms - tap_ms < (arrow ? 140U : 400U) &&
         abs((int)ev->x - tap_x) <= 48 && abs((int)ev->y - tap_y) <= 48 &&
         !jr_display_choices_active() && !jr_display_surface_is_active()) {
         return true;
@@ -3574,7 +3649,6 @@ static bool shell_apps_input(const jr_input_event_t *ev, bool physical, uint32_t
         return true;
     }
     if (open) {
-        const int choice = jr_display_apps_hit(ev->x, ev->y);
         if (choice == -1) return true;
         shell_apps_tap(choice, physical, now_ms);
     } else {
@@ -3632,7 +3706,8 @@ static bool shell_apps_tilt(bool usable, uint32_t now_ms)
     static uint8_t settled, centred;
     static int lean;
     const int page = jr_display_apps_page();
-    if (page < 0 || jr_display_talk_visible() || shell_apps_blocked(now_ms)) {
+    if (page < 0 || page >= JR_APPS_CHARACTER_BASE ||
+        jr_display_talk_visible() || shell_apps_blocked(now_ms)) {
         settled = centred = 0U;
         lean = 0;
         return false;
@@ -5605,7 +5680,8 @@ static void voice_task(void *arg)
                 if (apps_scrub && jr_display_apps_page() >= 0 &&
                     !shell_apps_blocked((uint32_t)now)) {
                     const int dx = iev.delta_x, dy = iev.delta_y;
-                    if (dx || dy) {
+                    if ((dx || dy) && (jr_display_apps_page() < JR_APPS_CHARACTER_BASE ||
+                                       abs(dx) >= 42 || abs(dy) >= 42)) {
                         shell_apps_swipe(abs(dy) >= abs(dx)
                             ? (dy < 0 ? JR_INPUT_DIRECTION_UP : JR_INPUT_DIRECTION_DOWN)
                             : (dx < 0 ? JR_INPUT_DIRECTION_LEFT : JR_INPUT_DIRECTION_RIGHT),
@@ -7096,14 +7172,13 @@ static void compose_system_instruction(void)
         "television, music, other people talking to each other. When in "
         "doubt, answer briefly.\n"
         "- Never narrate that you are listening or thinking.\n\n"
-        "Your face has 16 expressions in 7 art styles (112 combinations). "
-        "When asked to show a face, emotion or example, call show_expression "
-        "immediately. Default to mood wink. Omit style unless requested. "
-        "Watch dials like Reactor never limit expressions. A question about "
-        "your expressions invites a wink unless asked to explain only. "
-        "Listening, thinking and speaking animate automatically. Keep Cyber "
-        "unless a style is explicitly requested. Only call show_expression when asked. "
-        "One face per reply. If busy, say so briefly. Never pretend it showed.\n\n";
+        "Your face has 16 expressions in 7 styles (112 combinations). "
+        "On a request for a face, emotion or example, call show_expression "
+        "immediately. Default to wink. Omit style for the saved character. "
+        "Explicit styles last five seconds. Watch dials never limit expressions. "
+        "For a permanent change use set_glass screen=character and explain "
+        "swipe left or right, tap to save. React only on request, once per reply. "
+        "Report busy or failure honestly. Talk animates automatically.\n\n";
     char when[160] = "";
     time_t tt = time(NULL);
     struct tm tmv;
@@ -7415,6 +7490,7 @@ void app_main(void)
     restore_out_vol();   /* gesture-set volume survives reboot */
     restore_ui_sounds();
     jr_audio_set_owner_mute_probe(owner_speaker_muted);
+    jr_display_character_set(jr_settings_load_character());
     restore_watch_style();
     restore_briefing_day();
     s_app.mic = jr_audio_source();

@@ -103,7 +103,7 @@ export async function checkDeck(html, offline) {
   deck.setTok("fixture");
   assert.match(nodes.cxGuide.textContent, /^Hello\b/, "resetting a draft must preserve the expression guide");
   assert.equal(document.body.dataset.locked, "true");
-  const display = { space: "jarvis", watch_style: "dress", aquarium_active: false, holo: true };
+  const display = { space: "jarvis", watch_style: "dress", character: "cyber", aquarium_active: false, holo: true };
   const state = {
     display, voice: { privacy_paused: true }, notes: { items: [] }, operator: { active: false },
   };
@@ -196,6 +196,30 @@ export async function checkDeck(html, offline) {
   assert.equal(nodes.raw.textContent, "", "hidden diagnostics must not be rewritten");
   assert.match(nodes.pBg.textContent, /MUTED/);
 
+  assert.equal(nodes.characterBox.hidden, true, "hide the picker on older firmware");
+  reply = url => url === "/api/cockpit" ? json(state) : json({});
+  await deck.poll();
+  assert.equal(nodes.characterBox.hidden, false);
+  const skins = nodes.characterPills.children;
+  assert.deepEqual([...skins].map(b => b.dataset.skin), ["cyber", "vintage", "clay", "nova", "ruby", "vega", "iris"]);
+  assert.equal(skins[0]["aria-pressed"], "true");
+  const beforeSkin = calls.length;
+  await skins[0].click();
+  assert.equal(calls.length, beforeSkin, "the saved skin needs no write");
+  reply = () => json({ ok: true, screen: "jarvis", watch_style: "dress", character: "cyber" });
+  await skins[6].click();
+  assert.match(nodes.dkMg.textContent, /not confirmed/);
+  assert.equal(skins[0]["aria-pressed"], "true");
+  reply = () => json({ ok: true, screen: "jarvis", watch_style: "dress", character: "iris" });
+  await skins[6].click();
+  assert.equal(calls.at(-1).url, "/api/glass?character=iris");
+  assert.equal(calls.at(-1).method, "POST");
+  assert.equal(calls.at(-1).headers["X-JarvisNano-Control"], "1");
+  assert.equal(skins[6]["aria-pressed"], "true");
+  assert.equal(skins[0]["aria-pressed"], "false");
+  assert.equal(nodes.characterName.textContent, "Iris");
+  assert.equal(deck.S.style, "dress", "a skin must leave the dial alone");
+  reply = () => json({ ok: true, screen: "watch", watch_style: "orrery", character: "iris" });
   nodes.openWatch.checked = false;
   await dial.click();
   assert.equal(calls.at(-1).url, "/api/glass?style=orrery");

@@ -119,6 +119,16 @@ static struct { bool active; } s_tool_consent;
 static struct { bool active, local_owned; } s_brain_surface;
 static bool s_brain_lock = true, lock_contended, lock_held;
 static unsigned style_writes;
+static unsigned character_attempts;
+static bool character_busy;
+static bool shell_set_character(uint8_t style)
+{
+    ++character_attempts;
+    CHECK(style < JR_CHARACTER_COUNT && !jr_display_talk_visible(), "save a visible preview");
+    if (character_busy) return false;
+    jr_display_character_set(style);
+    return true;
+}
 static void persist_watch_style(uint8_t style)
 {
     CHECK(!lock_held && style == jr_display_watch_style(), "persist current dial after unlock");
@@ -485,6 +495,87 @@ static bool talk_scan(jr_talk_mode_t mode, uint32_t now)
     return jr_display_talk_visible();
 }
 
+static void test_character_picker(void)
+{
+    reset_nav();
+    const uint8_t saved = jr_display_character();
+    jr_display_character_set(0);
+    jr_input_event_t button = {.kind = JR_INPUT_TAP, .x = 228, .y = 69};
+    jr_input_event_t face = {.kind = JR_INPUT_TAP, .x = SP_CX, .y = SP_CY};
+    jr_input_event_t swipe = {.kind = JR_INPUT_SWIPE, .direction = JR_INPUT_DIRECTION_RIGHT};
+    const int first = JR_APPS_CHARACTER_BASE, last = first + JR_CHARACTER_COUNT - 1;
+    jr_display_nav_apps(2);
+    talk_scan(JR_TALK_OFF, 8000);
+    CHECK(shell_apps_input(&button, true, 8010) && jr_display_apps_page() == first,
+          "Character opens on the saved face, even from the last list");
+    talk_scan(JR_TALK_OFF, 8020);
+    CHECK(jr_display_apps_hit(80, 219) == -1 && jr_display_apps_hit(SP_CX, 40) == -1,
+          "a near miss by an arrow or tap on a page dot cannot save");
+    CHECK(shell_apps_input(&button, true, 8100) && !character_attempts,
+          "a bounced opening tap never confirms the picker");
+    CHECK(shell_apps_input(&swipe, true, 8500) && jr_display_apps_page() == last,
+          "right wraps from first to last face");
+    CHECK(shell_apps_input(&face, true, 8510) && !character_attempts,
+          "a newly requested face cannot be saved before it is drawn");
+    talk_scan(JR_TALK_OFF, 8520);
+    lean_for(160, 400, true, 7);
+    CHECK(!lean_for(-160, 400, true, 6) && jr_display_apps_page() == last,
+          "leaning does not select or dismiss a face");
+    CHECK(shell_apps_input(&face, false, 8530) && !character_attempts,
+          "synthetic taps cannot persist a preview");
+    swipe.direction = JR_INPUT_DIRECTION_LEFT;
+    CHECK(shell_apps_input(&swipe, true, 8600) && jr_display_apps_page() == first,
+          "left wraps from last to first face");
+    shell_apps_input(&swipe, true, 8700);
+    swipe.direction = JR_INPUT_DIRECTION_DOWN;
+    CHECK(shell_apps_input(&swipe, true, 8800) && jr_display_apps_page() == 2 &&
+          jr_display_character() == 0 && !character_attempts, "cancel restores the exact Apps page");
+    talk_scan(JR_TALK_OFF, 8900);
+    shell_apps_input(&button, true, 9000);
+    talk_scan(JR_TALK_OFF, 9010);
+    jr_input_event_t arrow = {.kind = JR_INPUT_TAP, .x = 43, .y = 219};
+    CHECK(shell_apps_input(&arrow, true, 9100) && jr_display_apps_page() == last,
+          "left arrow previews the previous face");
+    talk_scan(JR_TALK_OFF, 9120);
+    arrow.x = 423;
+    CHECK(shell_apps_input(&arrow, true, 9200) && jr_display_apps_page() == first,
+          "right arrow previews the next face");
+    talk_scan(JR_TALK_OFF, 9210);
+    CHECK(shell_apps_input(&arrow, true, 9270) && jr_display_apps_page() == first &&
+          shell_apps_input(&arrow, true, 9400) && jr_display_apps_page() == first + 1,
+          "arrow ignores contact noise but accepts deliberate quick repeats");
+    talk_scan(JR_TALK_OFF, 9420);
+    jr_input_event_t cancel = {.kind = JR_INPUT_TAP, .x = SP_CX, .y = 423};
+    CHECK(shell_apps_input(&cancel, true, 9500) && jr_display_apps_page() == 2 &&
+          !character_attempts, "tapping the exit label cancels without saving");
+    talk_scan(JR_TALK_OFF, 9600);
+    shell_apps_input(&button, true, 9700);
+    swipe.direction = JR_INPUT_DIRECTION_LEFT;
+    shell_apps_input(&swipe, true, 9800);
+    CHECK(jr_display_apps_page() == first + 1 && jr_display_character() == 0,
+          "browsing does not change the active character");
+    s_voice_privacy_paused = false;
+    CHECK(talk_scan(JR_TALK_LISTENING, 9900) && jr_display_apps_hit(SP_CX, SP_CY) == -1,
+          "Talk withdraws preview targets");
+    talk_event(JR_INPUT_PRESS_DOWN, 0, JR_ST_LISTENING, 10000);
+    CHECK(!talk_scan(JR_TALK_OFF, 10100) && talk_event(JR_INPUT_TAP, 0, JR_ST_LISTENING, 10100) &&
+          !character_attempts && jr_display_apps_page() == first + 1,
+          "a Talk contact cannot select the resumed preview");
+    talk_event(JR_INPUT_PRESS_UP, 0, JR_ST_LISTENING, 10100);
+    s_voice_privacy_paused = true;
+    character_busy = true;
+    CHECK(shell_apps_input(&face, true, 10200) && character_attempts == 1 &&
+          jr_display_character() == 0 && jr_display_apps_page() == first + 1,
+          "failed save leaves preview open and active character unchanged");
+    character_busy = false;
+    CHECK(shell_apps_input(&face, true, 10700) && character_attempts == 2 &&
+          jr_display_character() == 1 && jr_display_apps_page() < 0 && s_voice_privacy_paused,
+          "physical tap saves the visible face and exits without changing mute");
+    jr_display_character_set(saved);
+    talk_scan(JR_TALK_OFF, 10800);
+    reset_nav();
+}
+
 static void test_talk_contacts(void)
 {
     reset_nav();
@@ -646,6 +737,14 @@ static void nav_request(const char *args, jr_tool_status_t expected, const char 
               screen && !strcmp(screen, view) && !strcmp(voice_glass_view(), view) &&
               style && !strcmp(style, jr_display_watch_style_name(jr_display_watch_style())),
               "%s: expected %s, got %s", label, view, result.response_json);
+        if (!strcmp(view, "character")) {
+            const char *active = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(out, "character"));
+            const char *preview = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(out, "preview"));
+            const int index = jr_display_apps_page() - JR_APPS_CHARACTER_BASE;
+            CHECK(active && !strcmp(active, jr_display_character_name(jr_display_character())) &&
+                  preview && index >= 0 && !strcmp(preview, jr_display_character_name((uint8_t)index)),
+                  "%s: voice distinguishes the active and preview faces", label);
+        }
         CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(out, "step")) == step &&
               cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(out, "steps")) == 9 &&
               cJSON_IsBool(wait) && cJSON_IsTrue(wait) == (step > 0 && step < 9) &&
@@ -711,6 +810,18 @@ static void test_voice_tour(void)
     NAV("next", "apps3", 0, NULL);
     INVALID(SCREEN("next"));
     NAV("previous", "apps2", 0, NULL);
+    const unsigned attempts = character_attempts;
+    const int face = jr_display_character();
+    NAV("character", "character", 0, "save");
+    NAV("help", "character", 0, "swipe");
+    NAV("next", "character", 0, NULL);
+    CHECK(jr_display_apps_page() == JR_APPS_CHARACTER_BASE + (face + 1) % JR_CHARACTER_COUNT,
+          "voice moves the preview forward");
+    NAV("previous", "character", 0, NULL);
+    CHECK(jr_display_apps_page() == JR_APPS_CHARACTER_BASE + face &&
+          character_attempts == attempts && jr_display_character() == face,
+          "voice can browse both directions without committing a preference");
+    NAV("back", "apps2", 0, NULL);
     NAV("back", "jarvis", 0, NULL);
 
     nav_now = UINT32_MAX - 1000U;
@@ -756,7 +867,8 @@ static void test_voice_navigation_rejections(void)
         "{\"screen\":\"home\",\"watch_style\":\"absent\"}",
         "{\"screen\":\"tour\",\"watch_style\":\"diver\"}",
         "{\"screen\":\"stop\",\"watch_style\":\"diver\"}",
-        "{\"screen\":\"reef\",\"watch_style\":\"diver\"}"
+        "{\"screen\":\"reef\",\"watch_style\":\"diver\"}",
+        "{\"screen\":\"character\",\"watch_style\":\"diver\"}"
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) INVALID(bad[i]);
     const char *change = "{\"watch_style\":\"diver\"}";
@@ -946,6 +1058,7 @@ int main(void)
     test_launcher();
     test_launcher_tilt();
     test_talk_contacts();
+    test_character_picker();
     test_flip_privacy();
     test_voice_tour();
     test_voice_navigation_rejections();

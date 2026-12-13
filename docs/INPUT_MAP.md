@@ -52,7 +52,7 @@ Touch thresholds (`components/jr_hal/src/input_touch.c`): tap/hold drift slop = 
 
 **[Talk](TOUR.md#talk-mode).** Tap the character during a reply to interrupt. Hold the centre to mute. Taps and swipes on the face stay with Talk, even if your finger lifts after the previous screen returns. Wait for the app to reappear before using its controls.
 
-**Apps.** On Home, tap **Apps** while muted, idle or waiting between voice turns. An active conversation, timer or stopwatch can take its place. Swipe up to advance, down to go back, or sideways to close. Tap **Close** for the same exit. Tap a row once to select it. The list ignores row taps while moving.
+**Apps.** On Home, tap **Apps** while muted, idle or waiting between voice turns. An active conversation, timer or stopwatch can take its place. Swipe up to advance, down to go back, or sideways to close. Tap **Close** for the same exit. Tap a row once to select it. The list ignores row taps while moving. [Character](#character) stays at the top of all three pages.
 
 | Page | Top | Middle | Bottom |
 |---|---|---|---|
@@ -63,6 +63,21 @@ Touch thresholds (`components/jr_hal/src/input_touch.c`): tap/hold drift slop = 
 Focus and Breathe require a physical tap. To change pages one-handed, hold the display steady for about 0.4 s, lower the right edge for the next page or the left for the previous page, then return to centre. Hold the lean for about 0.3 s. A lean can only change pages. Swipe controls work even without a motion sensor.
 
 **Glass 3 shade.** Tap the upper or lower part of the left arc to raise or lower volume by 10. The right arc does the same for brightness. Tap the microphone to toggle privacy or a blank area to dismiss. The shortcut buttons appear when the panel is clear. A physical tap on Focus starts a silent 25-minute session. Breathe starts four silent box breathing cycles. An active desk mode or ringing timer takes precedence.
+
+#### Character
+
+Tap **Apps → Character** or say “Open Character”. The picker starts on your saved face, **Cyber** by default. Nano remembers your choice across restarts. You’ll see it in Talk and on Home when the Glass 3 Auto character is enabled. The watch dial stays the same.
+
+| Gesture | Result |
+|---|---|
+| Swipe left or tap the right arrow | Preview the next face. The seven faces wrap around. |
+| Swipe right or tap the left arrow | Preview the previous face. |
+| Tap the face or **TAP TO SAVE** | Save and close Apps. **SELECTED** marks the saved face. Tapping it exits without writing again. |
+| Swipe down or tap **SWIPE DOWN TO EXIT** | Return to the Apps page without saving. |
+
+Tilt leaves the preview alone. If Talk takes over, wait for the picker to return. A tap during a spoken reply cuts the audio and leaves your choice untouched.
+
+Voice can browse with “next” and “previous”. Saving in the picker requires a physical tap. You can also save directly from **Character** in the [paired Command Deck](PROTOCOL.md#glass-controls).
 
 #### Nano Reef
 
@@ -118,7 +133,7 @@ Send `POST /api/aquarium?action=feed&x=233&y=180` with the usual control headers
 | **Flip face-down** (~600 ms sustained) | Enter flip privacy mute. Six fresh face-up readings can clear **only** a flip-origin mute. Stale, duplicate or sideways readings interrupt the count. A manual mute stays in place. |
 | **Shake** (2 polls, 1.5 s cooldown) | Dismiss a ringing timer, cancel the active voice turn or stir bubbles in the open aquarium, in that order. |
 | **Lift after rest** | Weather glance (8 s) while awake/resting; wakes the ESP32-S3 from deep sleep via QMI8658 Wake-on-Motion (`INT1 → GPIO21`). |
-| **Tilt** | Scroll one page at a time while Apps is visible. Tilt also shifts the Home ring, watch reflections, stars and aquarium scenery. |
+| **Tilt** | Scroll the Apps list one page at a time. Tilt also shifts the Home ring, watch reflections, stars and aquarium scenery. |
 
 **The screen stays fixed to the case.** In both Wi-Fi and Bluetooth modes, the edge opposite the USB port is always the top of the screen.
 
@@ -153,7 +168,7 @@ For normal use, the highest priority appears first.
 | **4** | **Active Ask / Consent / Codex card** | Owns taps and choice arcs (`r223–231`); double-tap exits Codex lease but never steals a live local ask. |
 | **5** | **Ringing Timer** | Physical tap, shake, or PWR short dismisses the ringing alarm cleanly before normal screen actions run. |
 | **6** | **Talk** | A tap cuts off a spoken reply. Hidden controls ignore touches and launcher tilt. |
-| **7** | **Apps or Nano Reef** | The visible screen owns taps and directional swipes. A physical hold still controls privacy. |
+| **7** | **Apps, Character or Nano Reef** | The visible screen owns taps and directional swipes. A physical hold still controls privacy. |
 | **8** | **Rim level arcs (`r ≥ 168`)** | Vertical slides control volume or brightness outside the top-edge pull gesture. |
 | **9** | **Ring & Shade navigation** | Spatial ring swipes, detail sheets, watch style stepping, and shade controls. |
 

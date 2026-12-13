@@ -78,9 +78,10 @@ static void home_ring_rows(uint16_t *dst, int y1, int y2, bool swap,
 }
 
 static void home_title_rows(uint16_t *dst, int y1, int y2, bool swap, jr_face_t face,
-                            const hud_env_t *env, bool playing, int strength)
+                            const hud_env_t *env, bool playing, int strength, bool portrait)
 {
-    if (y1 >= 144 || y2 <= 52) return;
+    if (y1 >= 144 || y2 <= 35) return;
+    const int lift = portrait ? 15 : 0;
     const bool muted = env->privacy_muted || face == JR_FACE_MUTED;
     const char *label = muted ? "MIC MUTED" : face == JR_FACE_LISTENING ? "READY" :
         face == JR_FACE_LINKING ? "CONNECTING" : face == JR_FACE_THINKING ? "THINKING" :
@@ -89,7 +90,7 @@ static void home_title_rows(uint16_t *dst, int y1, int y2, bool swap, jr_face_t 
     const uint16_t tint = muted ? 0xfe2b : face == JR_FACE_ERROR ? 0xfaca :
         face == JR_FACE_THINKING ? 0xcc7f : face == JR_FACE_LISTENING ? 0x4ff6 : 0x8ebf;
     sg_txt_t title, clock = {0}, battery = {0};
-    sg_txt_make(&title, GLASS_FONT_TEXT, label, (int)strlen(label), SP_CX, 97, 4, tint, strength);
+    sg_txt_make(&title, GLASS_FONT_TEXT, label, (int)strlen(label), SP_CX, 97-lift, 4, tint, strength);
     uint32_t cw = __atomic_load_n(&s_clock_word, __ATOMIC_ACQUIRE);
 #ifdef ESP_PLATFORM
     if (!(cw & (1u << 16))) cw = s_home_wall_hhmm;
@@ -97,24 +98,27 @@ static void home_title_rows(uint16_t *dst, int y1, int y2, bool swap, jr_face_t 
     char time[6], pct[6];
     if (cw & (1u << 16)) {
         dream_clock_text(time, cw);
-        sg_txt_make(&clock, GLASS_FONT_VALUE, time, 5, SP_CX, 58, 1, SP_C_INK, strength);
+        sg_txt_make(&clock, GLASS_FONT_VALUE, time, 5, SP_CX, 58-lift, 1, SP_C_INK, strength);
     }
     if (env->batt_pct <= 100) {
         int n = sp_num(pct, 0, sizeof pct, env->batt_pct);
         n = sp_str(pct, n, sizeof pct, "%");
         const uint16_t col = env->charging ? 0x77f0 : env->batt_pct < 15 ? 0xfb43 : 0xa556;
-        sg_txt_make(&battery, GLASS_FONT_LABEL, pct, n, 309, 67, 0, col, strength);
+        sg_txt_make(&battery, GLASS_FONT_LABEL, pct, n, 309, 67-lift, 0, col, strength);
     }
     const int bars = sp_wifi_bars(__atomic_load_n(&s_links_word, __ATOMIC_ACQUIRE));
     for (int y = y1; y < y2; ++y) {
         uint16_t *row = dst + (size_t)(y - y1) * HUD_W;
+        if (portrait)
+            sp_pill_row(row, y, 0, HUD_W-1, SP_CX, 71, 108, 34, 0x0823, strength,
+                        muted ? SP_C_GOLD : 0x426c, strength, swap);
         if (clock.len) {
             sg_txt_row(row, y, 0, HUD_W-1, swap, &clock);
             sg_txt_row(row, y, 0, HUD_W-1, swap, &battery);
-            sp_wifi_bars_row(row, y, 0, HUD_W-1, 153, 77, bars, 0xa556, strength, swap);
+            sp_wifi_bars_row(row, y, 0, HUD_W-1, 153, 77-lift, bars, 0xa556, strength, swap);
         } else {
             glass_icon_row(row, y, 0, HUD_W-1, muted ? GLASS_ICON_MIC_MUTED : GLASS_ICON_MIC,
-                           GLASS_ICON_SM, SP_CX-14, 57, tint, strength, swap);
+                           GLASS_ICON_SM, SP_CX-14, 57-lift, tint, strength, swap);
         }
         sg_txt_row(row, y, 0, HUD_W-1, swap, &title);
     }

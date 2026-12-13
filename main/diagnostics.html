@@ -54,6 +54,10 @@ input,select,textarea{width:100%;padding:9px 10px}input:focus,select:focus,texta
 .sp,.wg,.sg,.ms,.g2,.g3,.lab,.fm,.cs,.nl,.ev{display:grid;gap:8px}
 .sp{grid-template-columns:repeat(6,minmax(0,1fr))}.wg{grid-template-columns:repeat(5,minmax(0,1fr))}
 .sp button,.wg button{padding:8px 2px;font:600 12px var(--sa);text-transform:capitalize;display:grid;gap:6px;place-items:center}
+#characterPills{grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}
+#characterPills canvas{width:min(96%,54px);border-radius:6px}
+#characterPills button.on{border-color:var(--tone);background:color-mix(in srgb,var(--tone) 13%,#08131d);color:#fff}
+@media(max-width:680px){#characterPills{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .sp button{min-height:42px}.wg svg{width:32px;height:32px}
 .sp button.on,.wg button.on{color:#b8f3ff;background:#133240;border-color:#55dcf7;box-shadow:inset 0 0 0 1px #55dcf733}
 .open-watch{display:flex;align-items:center;gap:6px;font:500 12px var(--sa);text-transform:none;letter-spacing:0;cursor:pointer}
@@ -356,6 +360,10 @@ button.prc{border-color:#ff9f2e7a;color:#ffd099}button.prp{border-color:#b06cff8
     <div class="swl">Ring screen</div>
     <div class="sp" id="sPills" role="group" aria-label="Ring screen"></div>
   </div>
+  <div class="swb" id="characterBox" hidden>
+      <div class="swl"><span>Character · <span id="characterName"></span></span><span>Saved on Nano</span></div>
+      <div class="sp" id="characterPills" role="group" aria-label="Home and Talk character"></div>
+  </div>
   <div class="swb">
     <div class="swl"><span>Watch face · <span id="aSty">—</span></span>
       <label class="open-watch"><input id="openWatch" type="checkbox" checked>Open watch on selection</label>
@@ -453,7 +461,7 @@ const AQ_SP=[
   ['seahorse','Seahorse','#f7b955']
 ];
 const AQ_STG={fry:['FRY','fry'],juvenile:['JUVENILE','juv'],adult:['ADULT','adt'],elder:['ELDER','eld']};
-const S={tab:'deck',token:'',session:0,frameRev:0,glassRev:0,glassBusy:false,screen:'',style:'',frameReady:false,auth:0,ok:0,mB:0,st:0,sT:0,lT:0,lI:0,logs:'',logCursor:null,sh:0,bSeq:1,sId:'',aud:{},hbm:0,snd:1,hol:1,hud:1,g3:'auto',tr:'shutter',gist:0,gsK:'',dkM:'normal',nTag:'work',notes:[],nMeta:{},nSig:'',dV:0,dB:0,lv:0,swR:0,swM:0,swA:0,img:0,tT:0,lastC:null,cx:{a:0,m:'none',u:0},hasOp:0,evCur:0,evInit:0,qcMeta:{},qcId:'',taps:[],care:{en:0,hold:0,th:0,tp:0,cv:0,icc:0,die:-128,eta:-1,rate:null},dgB:0,dgTk:0,prevTk:null,lastHl:null,aq:{active:false,biome:'reef',coral_level:1,coral_xp:0,pearls:0,algae:0,total_feeds:0,fish:[]},aqInit:0,aqB:0,aqPrevAct:null};
+const S={tab:'deck',token:'',session:0,frameRev:0,glassRev:0,glassBusy:false,screen:'',style:'',character:'',frameReady:false,auth:0,ok:0,mB:0,st:0,sT:0,lT:0,lI:0,logs:'',logCursor:null,sh:0,bSeq:1,sId:'',aud:{},hbm:0,snd:1,hol:1,hud:1,g3:'auto',tr:'shutter',gist:0,gsK:'',dkM:'normal',nTag:'work',notes:[],nMeta:{},nSig:'',dV:0,dB:0,lv:0,swR:0,swM:0,swA:0,img:0,tT:0,lastC:null,cx:{a:0,m:'none',u:0},hasOp:0,evCur:0,evInit:0,qcMeta:{},qcId:'',taps:[],care:{en:0,hold:0,th:0,tp:0,cv:0,icc:0,die:-128,eta:-1,rate:null},dgB:0,dgTk:0,prevTk:null,lastHl:null,aq:{active:false,biome:'reef',coral_level:1,coral_xp:0,pearls:0,algae:0,total_feeds:0,fish:[]},aqInit:0,aqB:0,aqPrevAct:null};
 const tok=()=>S.token,hdr=()=>tok()?{'X-JarvisNano-Token':tok()}:{};
 const toast=(m,b=0)=>{T('tst',m);C('tst','tst show'+(b?' bad':''));clearTimeout(S.tT);S.tT=setTimeout(()=>C('tst','tst'),2800)};
 const show=(i,m,b=0)=>{const e=$(i);if(e){e.textContent=m;e.style.color=b?'var(--rd)':'var(--mu)'}};
@@ -515,6 +523,8 @@ function foreground(c){
   if(t?.shade_open)return 'Device shade';
   if(t?.panel_touch_challenge?.active)return 'Panel test';
   if(d?.choices_active)return 'Choice panel';
+  if(d?.view==='talk')return 'Talk';
+  if(d?.view==='character')return 'Character preview';
   if(c?.brain?.surface_active)return c.brain.surface_kind==='expression'?'Expression':'Desk surface';
   if(d?.canvas_active)return 'Image';
   if(d?.gist_active)return 'Reply gist';
@@ -629,11 +639,14 @@ function rSpec(sp){const a=Array.isArray(sp)&&sp.length===16?sp:null;let pk=0;fo
 const B=(i,t,c)=>{T(i,t);C(i,'bg'+(c?' '+c:''))};
 function rCare(p){if(p&&typeof p==='object'){const c=S.care,b=(k,v)=>{if(typeof v==='boolean')c[k]=+v};b('en',p.enabled??p.care_enabled);b('hold',p.holding);b('th',p.thermal_throttle);b('tp',p.thermal_pause);if(p.cv_mv!=null)c.cv=+p.cv_mv;if(p.icc_ma!=null)c.icc=+p.icc_ma;if(Number.isFinite(+p.pmic_die_c))c.die=+p.pmic_die_c;if(Number.isFinite(+p.eta_min))c.eta=+p.eta_min;if(Number.isFinite(+p.rate_pct_hr))c.rate=+p.rate_pct_hr}const x=S.care,bt=x.en?(x.hold?'80% DESK CARE · HOLD':'80% DESK CARE'):'100% TRAVEL',bc='pl'+(x.en?(x.hold?' onm':' on'):'');for(const i of['careBtn','careBtnD'])if($(i)){T(i,bt);C(i,bc)}B('pcHold',x.hold?'HOLD 80%':(x.en?'80% CAP':'100% MAX'),x.hold?'m':(x.en?'c':''));const et=fEta(x.eta),rt=x.rate,okR=rt!=null&&Math.abs(rt)>=.05;B('pcEta',x.hold?'CARE HOLD':(et?'ETA '+et:'ETA —'),x.hold?'m':(et?'c':''));B('pcRate',okR?`${rt>0?'+':''}${rt.toFixed(1)}%/hr`:'— %/hr',okR?(rt>0?'m':'a'):'');B('pcDie',x.die>-100?`PMIC ${x.die}°C${x.tp?' · PAUSED':(x.th?' · THROTTLE':'')}`:'PMIC —°C',x.die>-100?(x.tp?'r':((x.th||x.die>=55)?'a':'')):'')}
 function rWifiStrip(n){if(!n||typeof n!=='object')return;T('hlWf',`${n.channel!=null?'CH '+n.channel:'Wi-Fi'} · ${n.rssi!=null?n.rssi+' dBm':'—'}`);T('hlWfS',`Disc ${n.disconnects??0} · PS ${fPs(n.ps_level)}`);$('hlWfT').title=[n.ip?'IP '+n.ip:'',n.retry_count!=null?'Retries: '+n.retry_count:'',n.last_disconnect_reason?'Last: '+n.last_disconnect_reason:''].filter(Boolean).join(' · ')}
-function syncGlass(screen,style){
-  if(S.screen!==screen||S.style!==style){
+function syncGlass(screen,style,character=''){
+  if(S.screen!==screen||S.style!==style||S.character!==character){
+    S.character=character;
+    $('characterBox').hidden=!character;
+    T('characterName',cap(character));
     S.screen=screen;S.style=style;
     T('aScr',screen||'—');T('aSty',style||'—');
-    for(const [id,key,value] of [['sPills','scr',screen],['wPills','sty',style]]){
+    for(const [id,key,value] of [['sPills','scr',screen],['wPills','sty',style],['characterPills','skin',character]]){
       Q('#'+id+' button').forEach(b=>{
         const selected=b.dataset[key]===value;
         b.classList.toggle('on',selected);
@@ -680,7 +693,7 @@ function displayRate(d){
     :{label:'Engine',value:d.actual_fps??'—'};
 }
 function update(c,glassRev=S.glassRev,cxRev=cxRevision,depthRev=depthRevision){
-  const previous=foreground(S.lastC),before=S.screen,style=S.style;
+  const previous=foreground(S.lastC),before=S.screen,style=S.style,character=S.character;
   S.lastC=c;
   const v=c.voice||{},d=c.display||{},t=c.touch||{},g=c.agent||{},b=c.brain||{},m=c.tools||{},mm=c.memory||{},nt=c.network||{},pw=c.power||{},wx=c.weather||{},tm=c.timer||{},sw=c.stopwatch||{},no=c.notes||{};
   if(!depthSaving&&depthRev===depthRevision)depth=typeof v.consult?.auto==='boolean'?
@@ -710,9 +723,9 @@ function update(c,glassRev=S.glassRev,cxRev=cxRevision,depthRev=depthRevision){
   if(v.privacy_paused){C('bzl','bz rp');T('phBg','PRIVACY MUTED');C('phBg','bg g')}else if(tm.ringing){C('bzl','bz ra');T('phBg','TIMER RINGING');C('phBg','bg a')}else if(S.dkM==='on_air'){C('bzl','bz rr');T('phBg','ON AIR');C('phBg','bg r pls')}else if(S.dkM==='focus'){C('bzl','bz rv');T('phBg','FOCUS');C('phBg','bg v')}else if(S.dkM==='breathe'){C('bzl','bz rl');T('phBg','60s RESET');C('phBg','bg c')}else if(g.active||b.surface_active||(S.cx.a&&S.cx.m==='codex')){C('bzl','bz rv');T('phBg',S.cx.a&&S.cx.m==='codex'?'CODEX MODE':ph);C('phBg','bg v')}else if(ph==='SPEAKING'||ph==='LISTENING'||ph==='THINKING'||v.voice_armed){C('bzl','bz rl');T('phBg',ph);C('phBg','bg c')}else if(S.aq.active){C('bzl','bz rl');T('phBg','AQUARIUM');C('phBg','bg c')}else{C('bzl','bz');T('phBg',ph);C('phBg','bg')}
   C('fPip','pip'+(tm.ringing?' on rg':(tm.active||sw.running?' on':'')));
   const fresh=glassRev===S.glassRev&&!S.glassBusy;
-  if(fresh)syncGlass(nSp(d.space),String(d.watch_style||'').toLowerCase());
+  if(fresh)syncGlass(nSp(d.space),String(d.watch_style||'').toLowerCase(),d.character);
   else refreshMirrorUI();
-  if(S.frameReady&&(previous!==foreground(c)||before!==S.screen||(S.screen==='watch'&&style!==S.style))){
+  if(S.frameReady&&(previous!==foreground(c)||before!==S.screen||character!==S.character||(S.screen==='watch'&&style!==S.style))){
     invalidateFrame('Updating mirror…');
     if(mirrorTab())m1();
   }
@@ -767,22 +780,23 @@ async function sendGl(q,label){
   if(S.glassBusy){toast('Waiting for the previous display command');return}
   const changeScreen=q.startsWith('screen='),session=S.session;
   S.glassBusy=true;++S.glassRev;
-  for(const id of ['sPills','wPills'])$(id).setAttribute('aria-busy','true');
+  for(const id of ['sPills','wPills','characterPills'])$(id).setAttribute('aria-busy','true');
   show('dkMg','Waiting for the display…');
   await go(async()=>{
     const r=await ctrl('/api/glass?'+q,{signal:timeout(10000)});
     if(session!==S.session)return;
     if(!r.ok)throw new Error(r.reason||'Display command was not confirmed');
+    if(q.startsWith('character=')&&q!=='character='+r.character)throw new Error('Character change was not confirmed');
     syncTg(r.hbm,r.ui_sounds,r.holo);
-    syncGlass(nSp(r.screen),String(r.watch_style||'').toLowerCase());
+    syncGlass(nSp(r.screen),String(r.watch_style||'').toLowerCase(),r.character);
     const covered=foreground(S.lastC);
     const msg=changeScreen&&covered?label+' · '+covered+' may cover the ring.':label;
     toast(msg);show('dkMg',msg);
-    if(changeScreen||q.startsWith('style=')&&S.screen==='watch')invalidateFrame('Updating mirror…');
+    if(changeScreen||q.startsWith('character=')||q.startsWith('style=')&&S.screen==='watch')invalidateFrame('Updating mirror…');
     refreshAfterChange(480);
   },'dkMg');
   ++S.glassRev;S.glassBusy=false;
-  for(const id of ['sPills','wPills'])$(id).setAttribute('aria-busy','false');
+  for(const id of ['sPills','wPills','characterPills'])$(id).setAttribute('aria-busy','false');
 }
 const sendTm=(q,m,cs=0)=>go(async()=>{const sl=cs&&isSil(),qs=q+(sl?'&silent=1':''),ms=m+(sl?' (silent)':'');await ctrl('/api/debug/timer?'+qs);toast(ms);show('tmMg',ms);refreshAfterChange()},'tmMg');
 const sendSw=a=>go(async()=>{const r=await ctrl('/api/debug/stopwatch?action='+encodeURIComponent(a));rSw(r);toast(`Stopwatch: ${a}`);show('tmMg',`Stopwatch: ${a}`);if(mirrorTab())m1()},'tmMg');
@@ -1522,6 +1536,14 @@ function cxSelectMood(index,style=cxStyle){
   }
   cxSelect('expression');
 }
+$('characterPills').replaceChildren(...CX_STYLES.map((label,i)=>{
+  const b=E('button'),skin=label.toLowerCase();
+  b.dataset.skin=skin;
+  b.style.setProperty('--tone',i===1?'#ffda99':CX_INK[i-3]||CX_EYES[0][1]);
+  b.append(cxFace(cxKey(i,0)),document.createTextNode(label));
+  b.onclick=()=>skin!==S.character&&sendGl('character='+skin,label+' saved on Nano');
+  return b;
+}));
 for(const [id,count] of [['cxStyles',3],['cxCharacters',CX_STYLES.length-3],['cxEyes',8],['cxPages',2]]){
   $(id).replaceChildren(...Array.from({length:count},(_,i)=>{
     const b=E('button');

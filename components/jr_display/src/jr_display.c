@@ -1811,6 +1811,37 @@ static void surface_symbol_row(uint16_t *row, int y, int lo, int hi, bool swap,
 
 #include "expression_gfx.inc"
 
+_Static_assert(JR_CHARACTER_COUNT == JR_EX_STYLES, "missing character");
+static _Atomic uint32_t s_character;
+static const char *const character_names[JR_CHARACTER_COUNT] = {
+    [EX_CYBER] = "cyber", [EX_VINTAGE] = "vintage", [EX_CLAY] = "clay",
+    [EX_NOVA] = "nova", [EX_RUBY] = "ruby", [EX_VEGA] = "vega", [EX_IRIS] = "iris"
+};
+
+uint8_t jr_display_character(void)
+{
+    return (uint8_t)atomic_load(&s_character);
+}
+
+void jr_display_character_set(uint8_t style)
+{
+    if (style < JR_CHARACTER_COUNT) atomic_store(&s_character, style);
+}
+
+const char *jr_display_character_name(uint8_t style)
+{
+    return character_names[style < JR_CHARACTER_COUNT ? style : EX_CYBER];
+}
+
+int jr_display_character_index(const char *name)
+{
+    if (name) {
+        for (int i = 0; i < JR_CHARACTER_COUNT; ++i)
+            if (!strcmp(name, character_names[i])) return i;
+    }
+    return -1;
+}
+
 /* Single writer (jr_voice). Bits 0..7 phase, 8..15 optional expression
  * index + 1, 16..31 reaction sequence to restart even a repeated wink.
  * Only gfx_render publishes the actual owner, once per scan. */
@@ -1847,10 +1878,11 @@ static int talk_expression(uint32_t word)
 {
     const int override = (word >> 8) & 255;
     if (override) return override - 1;
+    const int base = jr_display_character() * JR_EX_MOODS;
     switch ((jr_talk_mode_t)(word & 255)) {
-    case JR_TALK_LISTENING: return EX_LISTENING;
-    case JR_TALK_THINKING: return EX_THINKING;
-    default: return EX_HELLO;
+    case JR_TALK_LISTENING: return base + EX_LISTENING;
+    case JR_TALK_THINKING: return base + EX_THINKING;
+    default: return base + EX_HELLO;
     }
 }
 
@@ -3216,7 +3248,13 @@ static void brightness_pump(void)
 /* WATCH STYLE: four bits (17..20) above the 8-bit serial, preserved by every
  * nav step, changed only by NAV_OP_STYLE. Pinned by the shell suite. */
 #define NAV_APPS_SHIFT    21
-#define NAV_APPS_MASK     (3u << NAV_APPS_SHIFT)
+#define NAV_APPS_MASK     (0xFu << NAV_APPS_SHIFT)
+/* A preview and its return page move together, even when voice and touch
+ * alternate. Leaving Apps clears both. */
+#define NAV_RETURN_SHIFT  25
+#define NAV_RETURN_MASK   (3u << NAV_RETURN_SHIFT)
+_Static_assert(JR_APPS_CHARACTER_BASE + JR_CHARACTER_COUNT <= 16,
+               "character previews exceed the nav word's Apps field");
 #define NAV_STYLE_SHIFT   17
 #define NAV_STYLE_MASK    (0xFu << NAV_STYLE_SHIFT)
 _Static_assert((uint32_t)JR_WATCH_STYLE_COUNT <= 16u,
@@ -11871,22 +11909,22 @@ static void apply_hud_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         const bool character = full_wave && s_space_black == 0 &&
             (af == JR_FACE_IDLE || af == JR_FACE_MUTED || af == JR_FACE_LISTENING);
         if (full_wave) {
+            static ex_pose_t idle;
             if (!level.word) home_ring_rows(pixels, y1, y2, ctx->board.swap_color_bytes,
                                             frame_ms, mode, energy, strength, tx, ty);
             if (character) {
-                static ex_pose_t idle;
                 if (y1 == 0) {
-                    idle = ex_pose_index(silent ? EX_SLEEPY : EX_HELLO, true, frame_ms);
-                    idle.home = true;
-                    idle.cy = 200 + (glass_sin_q15(frame_ms * 24u) >> 13);
-                    if (silent) {
+                    const int idx = jr_display_character() * JR_EX_MOODS + (silent ? EX_SLEEPY : EX_HELLO);
+                    idle = ex_character_pose(idx, frame_ms, 0, true);
+                    if (silent && idle.style == EX_CYBER) {
                         idle.light = SP_C_GOLD;
                         idle.pearl = 0xff56;
                     }
                 }
                 draw_expression(ctx, y1, y2, pixels, &idle, "");
             }
-            home_title_rows(pixels, y1, y2, ctx->board.swap_color_bytes, af, &env, playback_started, strength);
+            home_title_rows(pixels, y1, y2, ctx->board.swap_color_bytes, af, &env, playback_started,
+                            strength, character && idle.style != EX_CYBER);
         }
         if (!character) {
             jr_showpiece_wave_rows(pixels, y1 + (full_wave ? 15 : 0), nrows, ctx->board.swap_color_bytes,
@@ -13109,9 +13147,9 @@ static int apps_scroll(int page, uint32_t now)
 {
     static uint32_t began;
     static int from, pos, target = -1;
-    if (page < 0) {
+    if (page < 0 || page >= JR_APPS_CHARACTER_BASE) {
         target = -1;
-        atomic_store(&s_apps_visible, -1);
+        atomic_store(&s_apps_visible, page);
         return 0;
     }
     if (target != page * 256) {
@@ -13128,6 +13166,7 @@ static int apps_scroll(int page, uint32_t now)
 }
 
 #include "talk_gfx.inc"
+#include "character_gfx.inc"
 
 static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
 {
@@ -13139,7 +13178,8 @@ static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint1
         apply_ota_overlay(ctx, y1, y2, pixels, s_ota_frame);
         return true;
     }
-    enum { BASE, CARD, GIST, PHOTO, APPS, TALK };
+    enum { BASE, CARD, GIST, PHOTO, APPS, CHARACTER, TALK };
+    static uint8_t preview;
     static int scroll;
     static int owner;
     static bool muted;
@@ -13165,7 +13205,12 @@ static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint1
             }
         }
         atomic_store(&s_talk_frame, owner == TALK ? talk : 0);
-        scroll = apps_scroll(owner == APPS ? apps_page : -1, s_fade_prev_ms);
+        if (owner == APPS && apps_page >= JR_APPS_CHARACTER_BASE &&
+            apps_page < JR_APPS_CHARACTER_BASE + JR_CHARACTER_COUNT) {
+            preview = (uint8_t)(apps_page - JR_APPS_CHARACTER_BASE);
+            owner = CHARACTER;
+        }
+        scroll = apps_scroll(owner == APPS || owner == CHARACTER ? apps_page : -1, s_fade_prev_ms);
         if (owner != BASE) atomic_store(&s_apps_button, false);
         if (owner == CARD) atomic_store(&s_canvas_visible, false);
         else foreground_without_card(owner == PHOTO);
@@ -13177,6 +13222,10 @@ static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint1
     }
     if (owner != PHOTO || s_canvas_ease < 256) {
         memset(pixels, 0, (size_t)(y2 - y1) * HUD_W * sizeof *pixels);
+    }
+    if (owner == CHARACTER) {
+        character_rows(ctx, y1, y2, pixels, preview, muted);
+        return true;
     }
     if (owner == TALK) {
         talk_rows(ctx, y1, y2, pixels);
@@ -13454,6 +13503,7 @@ static uint32_t rest_rim_key(const jr_display_ctx_t *ctx)
 static bool presenter_fast(void)
 {
     return atomic_load(&s_talk_word) || jr_display_talk_visible() ||
+           jr_display_apps_page() >= JR_APPS_CHARACTER_BASE ||
            transition_in_flight() || jr_display_aquarium_active() || jr_display_expression_active();
 }
 
@@ -15107,6 +15157,7 @@ typedef enum {
     NAV_OP_DOWN,
     NAV_OP_SHADE,
     NAV_OP_APPS,
+    NAV_OP_CHARACTER_STEP,
     NAV_OP_HOME,
     NAV_OP_STYLE,     /* arg = jr_watch_style_t; space and overlay untouched */
     NAV_OP_SET,
@@ -15294,6 +15345,7 @@ static void nav_step(nav_op_t op, uint32_t arg)
         uint32_t fwd = cur & NAV_FORWARD_BIT;
         uint32_t style = cur & NAV_STYLE_MASK;
         uint32_t page = cur & NAV_APPS_MASK;
+        uint32_t origin = cur & NAV_RETURN_MASK;
 
         switch (op) {
         case NAV_OP_NEXT:
@@ -15348,13 +15400,24 @@ static void nav_step(nav_op_t op, uint32_t arg)
             }
             break;
         case NAV_OP_APPS:
-            if (arg < 3u) {
+            if (arg < JR_APPS_CHARACTER_BASE + JR_CHARACTER_COUNT) {
+                if ((page >> NAV_APPS_SHIFT) < JR_APPS_CHARACTER_BASE)
+                    origin = (page >> NAV_APPS_SHIFT) << NAV_RETURN_SHIFT;
                 novl = JR_DISPLAY_OVERLAY_APPS;
                 page = arg << NAV_APPS_SHIFT;
             } else if (ovl == JR_DISPLAY_OVERLAY_APPS) {
                 novl = JR_DISPLAY_OVERLAY_NONE;
             }
             break;
+        case NAV_OP_CHARACTER_STEP: {
+            const uint32_t current = page >> NAV_APPS_SHIFT;
+            if (ovl != JR_DISPLAY_OVERLAY_APPS || current < JR_APPS_CHARACTER_BASE) return;
+            const uint32_t index = current - JR_APPS_CHARACTER_BASE;
+            const uint32_t target = arg == 0u ? origin >> NAV_RETURN_SHIFT :
+                JR_APPS_CHARACTER_BASE + (index + arg) % JR_CHARACTER_COUNT;
+            page = target << NAV_APPS_SHIFT;
+            break;
+        }
         case NAV_OP_HOME:
             nspace = (uint32_t)JR_DISPLAY_SPACE_JARVIS;
             novl = (uint32_t)JR_DISPLAY_OVERLAY_NONE;
@@ -15379,7 +15442,8 @@ static void nav_step(nav_op_t op, uint32_t arg)
             serial = (serial + 1u) & 0xFFu;
         }
         if (novl != JR_DISPLAY_OVERLAY_APPS) page = 0u;
-        const uint32_t next = nspace | page | (prev << NAV_PREV_SHIFT) |
+        if ((page >> NAV_APPS_SHIFT) < JR_APPS_CHARACTER_BASE) origin = 0u;
+        const uint32_t next = nspace | page | origin | (prev << NAV_PREV_SHIFT) |
                               (novl << NAV_OVL_SHIFT) | fwd | style |
                               (serial << NAV_SERIAL_SHIFT);
         if (next == cur) {
@@ -15403,7 +15467,17 @@ void jr_display_nav_home(void) { nav_step(NAV_OP_HOME, 0u); }
 
 void jr_display_nav_apps(int page)
 {
-    nav_step(NAV_OP_APPS, page < 0 ? 3u : (page > 2 ? 2u : (uint32_t)page));
+    nav_step(NAV_OP_APPS, page < 0 ? UINT32_MAX : (page > 2 ? 2u : (uint32_t)page));
+}
+
+void jr_display_nav_character_preview(uint8_t style)
+{
+    if (style < JR_CHARACTER_COUNT) nav_step(NAV_OP_APPS, JR_APPS_CHARACTER_BASE + style);
+}
+
+void jr_display_nav_character_step(int direction)
+{
+    nav_step(NAV_OP_CHARACTER_STEP, direction < 0 ? JR_CHARACTER_COUNT - 1u : direction > 0 ? 1u : 0u);
 }
 
 int jr_display_apps_page(void)
@@ -15415,7 +15489,7 @@ int jr_display_apps_page(void)
 
 static bool apps_obscured(void)
 {
-    return jr_display_choices_active() || jr_display_surface_is_active() ||
+    return jr_display_talk_visible() || jr_display_choices_active() || jr_display_surface_is_active() ||
            jr_display_canvas_active() || jr_display_desk_mode_active() ||
            jr_display_aquarium_active() || jr_display_gist_active() ||
            ota_screen_active() || jr_display_boot_ignition_active() ||
@@ -15434,8 +15508,25 @@ int jr_display_apps_hit(int x, int y)
 {
     const int page = jr_display_apps_page();
     if (page < 0 || apps_obscured()) return -1;
+    const int visible = atomic_load(&s_apps_visible);
+    if (page >= JR_APPS_CHARACTER_BASE) {
+        if (page != visible || x < 0 || x >= HUD_W || y < 0 || y >= HUD_H) return -1;
+        if (y >= 417) return JR_APPS_HIT_CANCEL;
+        if (y >= 177 && y <= 261) {
+            if (x <= 78) return JR_APPS_HIT_PREVIOUS;
+            if (x >= 388) return JR_APPS_HIT_NEXT;
+        }
+        /* A near miss at an arrow or a tap on the page dots must not
+         * commit a preference. Only the face and its action area do. */
+        if (y < 82 || x < 92 || x > 374) return -1;
+        if (y >= 349 && (x < 136 || x > 330)) return -1;
+        return JR_APPS_HIT_SAVE;
+    }
+    if (visible >= JR_APPS_CHARACTER_BASE) return -1;
     if (y >= 384 && y <= 440 && x >= 140 && x <= 326) return -2;
-    if (x < 50 || x > 416 || y < 99 || y > 353 || page != atomic_load(&s_apps_visible)) return -1;
+    if (page != visible) return -1;
+    if (x >= 145 && x <= 311 && y >= 42 && y <= 96) return JR_APPS_HIT_CHARACTER;
+    if (x < 50 || x > 416 || y < 99 || y > 353) return -1;
     return page * 3 + (y - 99) / 85;
 }
 

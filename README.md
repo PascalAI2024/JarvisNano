@@ -33,7 +33,9 @@ The [Command Deck simulator](https://pascalai2024.github.io/JarvisNano/deck/) us
 
 ## Life on the desk
 
-**Cyber is the face of Home.** Start talking from a watch, Apps or the reef and [Talk fills the screen](docs/TOUR.md#talk-mode). Bars beneath the smile follow your voice. Cyber glances up while thinking, then speaks with a moving waveform. All 16 reactions keep the same cyan face unless you ask for a different style. Ask **“Give me a wink”** to see a reaction. Your screen returns after the conversation.
+**[Choose your character](docs/TOUR.md#choose-a-character)** in **Apps → Character**. Swipe to preview seven faces, then tap to keep one. Cyber is the default. Your choice stays on Home, in Talk and across all 16 reactions, even after a restart.
+
+Start talking from a watch, Apps or the reef and [Talk fills the screen](docs/TOUR.md#talk-mode). The bars follow your voice. Ask **“Give me a wink”** to see your character react. Your screen returns after the conversation.
 
 [![Cyber listens, thinks, speaks and winks in an offline preview](docs/evidence/talk-2026-12-12.png)](docs/reference/glass-preview.md#replaying-a-conversation)
 

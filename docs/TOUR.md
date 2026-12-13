@@ -4,20 +4,32 @@ On a Nano with Wi-Fi and Gemini Live set up, say **“Jarvis, give me a tour.”
 
 **[Try the browser walkthrough](https://pascalai2024.github.io/JarvisNano/deck/#tour)** · [Gesture map](INPUT_MAP.md) · [Explore 112 expressions](https://pascalai2024.github.io/JarvisNano/#studio)
 
+## Choose a character
+
+1. From **Home**, tap **Apps**, then **Character** at the top of any page. This works with the mic muted.
+2. Swipe left or right, or tap the arrows, to preview **Cyber**, **Vintage**, **Clay**, **Nova**, **Ruby**, **Vega** and **Iris**.
+3. Tap the face or **Tap to save** to keep it. Swipe down to exit without changing your selection.
+
+![Apps and seven character previews rendered by the Nano firmware](evidence/character-picker.png)
+
+You can also say **“Jarvis, open Character”**, then tap your choice when Talk closes. In the paired Command Deck, go to **Display & voice → Character** and click a portrait to save it directly.
+
+Your character stays with you through Home, mute, Talk and all 16 expressions. Nano remembers it after a restart. Watch dials are a separate setting.
+
 ## Talk mode
 
-Cyber greets you on Home. If you see gold, sleepy eyes, the mic is muted. Hold the centre to unmute.
+Cyber is the default character. A gold ring and **Mic muted** mean the microphone is off. Hold the centre to unmute.
 
 Open **Apps → Reef** and ask **“Jarvis, what time is it?”** Once Nano detects speech, the character fills the screen. A quiet, open microphone leaves the fish in view.
 
 | Look for | What it means |
 | --- | --- |
 | **Listening** | The bars under the smile follow your voice. |
-| **Thinking** | Cyber glances towards three moving dots. |
+| **Thinking** | Three moving dots appear below the face. |
 | **Speaking** | The smile moves with playback. Tap once to interrupt. |
 | **Ready** | You have about three seconds to follow up before the reef returns. |
 
-Ask **“Give me a wink”** for a Cyber wink. To try a different style for five seconds, ask **“Give me an Iris wink”**. You can still hold the centre to mute. A consent request or firmware update takes priority.
+Ask **“Give me a wink”** to see your saved character wink. To try a different style for five seconds, ask **“Give me an Iris wink”**. You can still hold the centre to mute. A consent request or firmware update takes priority.
 
 <details>
 <summary>See all 16 Cyber reactions</summary>
@@ -47,7 +59,7 @@ Say **next**, **previous**, **repeat** or **stop the tour**. Each step opens a r
 | 6 · Weather | Swipe down through the centre to advance one screen. |
 | 7 · Nano Reef | Tap to feed. Swipe sideways to change habitat or down to leave. |
 | 8 · Controls | Try the left arc for volume or the right for brightness. |
-| 9 · Home | Ask for a Cyber wink. Watch the expression change during Talk. |
+| 9 · Home | Ask for a wink. Watch the expression change during Talk. |
 
 The lesson pauses while you practise. It ends when you name another destination, finish, stop or leave it idle for three minutes. Stopping keeps your current view. A tutorial step never starts a Focus session or changes privacy.
 

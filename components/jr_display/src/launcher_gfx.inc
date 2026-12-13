@@ -134,9 +134,9 @@ static void launcher_rows(uint16_t *pixels, int y1, int y2, bool swap, int scrol
     const int offset = (scroll_q8 * 255 + 128) >> 8;
     const char page[] = { (char)('1' + ((scroll_q8 + 128) >> 8)), '/', '3', 0 };
     const uint16_t accent = 0x66DF;
-    sg_txt_t title, count, hint, close;
-    sg_txt_make(&title, GLASS_FONT_VALUE, "APPS", 4, SP_CX, 53, 3, SP_C_INK, 255);
-    sg_txt_make(&count, GLASS_FONT_TEXT, page, 3, 313, 58, 1, accent, 255);
+    sg_txt_t character, count, hint, close;
+    sg_txt_make(&character, GLASS_FONT_TEXT, "CHARACTER", 9, 244, 62, 0, 0x0842, 255);
+    sg_txt_make(&count, GLASS_FONT_TEXT, page, 3, 332, 62, 1, accent, 255);
     sg_txt_make(&hint, GLASS_FONT_TEXT, "SWIPE OR TILT", 13, SP_CX, 366, 2, 0xA5D9, 255);
     sg_txt_make(&close, GLASS_FONT_TEXT, "CLOSE", 5, SP_CX + 13, 403, 2, SP_C_INK, 255);
     for (int y = y1; y < y2; ++y) {
@@ -145,9 +145,14 @@ static void launcher_rows(uint16_t *pixels, int y1, int y2, bool swap, int scrol
         uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
         if (y < 99) {
             glass_icon_row(row, y, lo, hi, muted ? GLASS_ICON_MIC_MUTED : GLASS_ICON_MIC,
-                           GLASS_ICON_SM, 139, 51, muted ? 0xFBCD : accent, 255, swap);
-            sp_pill_row(row, y, lo, hi, 313, 65, 26, 15, accent, 30, accent, 72, swap);
-            sg_txt_row(row, y, lo, hi, swap, &title);
+                           GLASS_ICON_SM, 117, 55, muted ? 0xFBCD : accent, 255, swap);
+            /* The visor stays in the header on all three pages. */
+            sp_pill_row(row, y, lo, hi, 228, 69, 80, 24, accent, 255, 0xB7FF, 255, swap);
+            sp_pill_row(row, y, lo, hi, 171, 69, 14, 10, 0x0842, 255, 0x0842, 255, swap);
+            const launcher_pen_t visor = { row, 171, 69, y, lo, hi, swap };
+            launcher_bar(&visor, -5, 0, 1, 4, SP_C_INK);
+            launcher_bar(&visor, 5, 0, 1, 4, SP_C_INK);
+            sg_txt_row(row, y, lo, hi, swap, &character);
             sg_txt_row(row, y, lo, hi, swap, &count);
         } else if (y < 354) {
             /* Translate just the list, clipping both entering and leaving rows

@@ -151,6 +151,12 @@ static void ex_i_mouth(const ex_row_t *r, const ex_pose_t *p)
     const int cx = p->cx, cy = p->cy + 72, dy = r->y - cy;
     if (abs(dy) > 45) return;
     const uint16_t ice = 0xb75f;
+    if (p->speaking && p->amp > 8) {
+        const int h = 3 + (p->amp >> 4);
+        ex_oval(r, cx, cy, 32, h + 3, ice);
+        ex_oval(r, cx, cy, 29, h, 0x3812);
+        return;
+    }
     switch (p->mood) {
     case EX_THINKING: case EX_WORKING:
         for (int i = -1; i <= 1; ++i) {
@@ -159,6 +165,7 @@ static void ex_i_mouth(const ex_row_t *r, const ex_pose_t *p)
         }
         return;
     case EX_LISTENING:
+        if (p->companion) break;
         for (int i = -5; i <= 5; ++i) {
             const int amp = 5 + ((glass_sin_q15(p->ms * 100u + (uint32_t)i * 14900u) + 32768)
                                  * (23 - abs(i) * 4) >> 16);

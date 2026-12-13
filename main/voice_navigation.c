@@ -11,7 +11,7 @@ typedef struct {
 
 static const lesson_t lessons[] = {
     {"home", "Double-tap the centre to come home. Try it now, then say next."},
-    {"apps", "Watch, Weather and Reef live here. Swipe up to see the next page."},
+    {"apps", "Watch, Weather and Reef live here. Tap Character at the top to try a new face. Swipe up for more apps."},
     {"apps2", "Inbox, Codex and Status live here. Hold steady, lower the right edge, then level it to turn the page."},
     {"apps3", "Focus runs 25 minutes and Breathe runs four cycles. Swipe sideways to close Apps."},
     {"watch", "Swipe sideways to try another dial. There are ten. Ask me for Orrery by name."},
@@ -29,12 +29,11 @@ const char *voice_glass_view(void)
 {
     if (app_aquarium_is_active()) return "reef";
     switch (jr_display_nav_overlay()) {
-    case JR_DISPLAY_OVERLAY_APPS:
-        switch (jr_display_apps_page()) {
-        case 2: return "apps3";
-        case 1: return "apps2";
-        default: return "apps";
-        }
+    case JR_DISPLAY_OVERLAY_APPS: {
+        const int page = jr_display_apps_page();
+        if (page >= JR_APPS_CHARACTER_BASE) return "character";
+        return page == 2 ? "apps3" : page == 1 ? "apps2" : "apps";
+    }
     case JR_DISPLAY_OVERLAY_SHADE: return "controls";
     case JR_DISPLAY_OVERLAY_DETAIL: return "details";
     default: return device_glass_space_name(jr_display_nav_space());
@@ -53,6 +52,8 @@ static const char *screen_tip(const char *screen)
         return "Ask me for battery, Wi-Fi or display performance. Double-tap the centre for Home.";
     if (!strcmp(screen, "details"))
         return "Tap to hear the details, or swipe down to close them.";
+    if (!strcmp(screen, "character"))
+        return "After this reply, swipe left or right to preview faces. Tap the face to save or swipe down to cancel.";
     for (int i = 0; i < LESSON_COUNT; ++i)
         if (!strcmp(screen, lessons[i].screen)) return lessons[i].tip;
     return "Double-tap the centre for Home.";
@@ -84,14 +85,18 @@ static bool go_to_screen(const char *dest, const char *style)
     if (style && !ring) return false;
     const bool next = !strcasecmp(dest, "next"), prev = !strcasecmp(dest, "previous");
     const bool back = !strcasecmp(dest, "back"), reef_view = !strcasecmp(dest, "reef");
+    const bool character = !strcasecmp(dest, "character");
+    const int current = jr_display_apps_page();
+    const bool preview = current >= JR_APPS_CHARACTER_BASE;
     const bool controls = !strcasecmp(dest, "controls"), details = !strcasecmp(dest, "details");
     const int step = !strcasecmp(dest, "next_dial") ? 1 : !strcasecmp(dest, "prev_dial") ? -1 : 0;
     int page = !strcasecmp(dest, "apps") ? 0 : !strcasecmp(dest, "apps2") ? 1 :
                !strcasecmp(dest, "apps3") ? 2 : -1;
-    if (!ring && !next && !prev && !back && !reef_view && !controls && !details && !step && page < 0)
+    if (!ring && !next && !prev && !back && !reef_view && !controls && !details &&
+        !character && !step && page < 0)
         return false;
-    if ((next || prev) && jr_display_apps_page() >= 0) {
-        page = jr_display_apps_page() + (next ? 1 : -1);
+    if ((next || prev) && current >= 0 && !preview) {
+        page = current + (next ? 1 : -1);
         if (page < 0 || page > 2) return false;
     }
 
@@ -107,6 +112,11 @@ static bool go_to_screen(const char *dest, const char *style)
     } else if (step) {
         jr_display_watch_style_step(step);
         jr_display_nav_set(JR_DISPLAY_SPACE_WATCH);
+    } else if (preview && (next || prev || back)) {
+        jr_display_nav_character_step(next ? 1 : prev ? -1 : 0);
+    } else if (character) {
+        if (jr_display_nav_space() != JR_DISPLAY_SPACE_JARVIS) jr_display_nav_home();
+        if (!preview) jr_display_nav_character_preview(jr_display_character());
     } else if (page >= 0) {
         if (jr_display_nav_space() != JR_DISPLAY_SPACE_JARVIS) jr_display_nav_home();
         jr_display_nav_apps(page);
@@ -138,7 +148,7 @@ static bool navigate_request(const char *screen, const char *style, uint32_t now
     const char *dest = screen;
     int target = -1;
     if (!strcasecmp(screen, "tour")) target = 0;
-    else if (lesson >= 0) {
+    else if (lesson >= 0 && jr_display_apps_page() < JR_APPS_CHARACTER_BASE) {
         if (!strcasecmp(screen, "next")) target = lesson + 1;
         if (!strcasecmp(screen, "previous") || !strcasecmp(screen, "back"))
             target = lesson > 0 ? lesson - 1 : 0;
@@ -151,9 +161,13 @@ static bool navigate_request(const char *screen, const char *style, uint32_t now
     if (lesson >= 0) last_lesson_ms = now;
     const char *view = voice_glass_view();
     const char *tip = stop ? "Tour stopped." : target >= 0 ? lessons[target].tip : screen_tip(view);
+    const int index = jr_display_apps_page() - JR_APPS_CHARACTER_BASE;
     snprintf(out, cap, "{\"ok\":true,\"screen\":\"%s\",\"watch_style\":\"%s\","
+             "\"character\":\"%s\",\"preview\":\"%s\","
              "\"step\":%d,\"steps\":%d,\"wait\":%s,\"tip\":\"%s\"}",
              view, jr_display_watch_style_name(jr_display_watch_style()),
+             jr_display_character_name(jr_display_character()),
+             index >= 0 ? jr_display_character_name((uint8_t)index) : "",
              target >= 0 ? target + 1 : lesson + 1, LESSON_COUNT,
              lesson >= 0 ? "true" : "false", tip);
     return true;

@@ -2,7 +2,7 @@
 
 **What it is** — `espressif2022/esp_emote_gfx` is a lightweight emotion-driven graphics engine for embedded systems. It provides a widget set for animated and static baked images on the CO5300 AMOLED panel. Version is managed via the IDF component manager.
 
-**How we use it here** — `esp_emote_gfx` schedules rendering. The compositor draws Cyber directly into panel strips. The [baked fallback clips](../../components/jr_display/src/jr_display.c#L314) live in the `emote_assets` flash partition.
+**How we use it here** — `esp_emote_gfx` schedules rendering. The compositor draws the selected character directly into panel strips. The [baked fallback clips](../../components/jr_display/src/jr_display.c#L311) live in the `emote_assets` flash partition.
 
 ---
 
@@ -10,11 +10,17 @@
 
 ### Home and Talk
 
-On the default [Home](../../components/jr_display/src/jr_display.c#L11871), Cyber uses Hello at rest and Sleepy in privacy gold when muted. [Talk](../TOUR.md#talk-mode) can fill the screen with either `holo` setting. It leaves navigation intact.
+**[2026-12-12] One saved character for Home and Talk**
 
-- The [voice task](../../main/main.c#L6978) distinguishes confirmed speech from an open mic. [`jr_talk_step()`](../../components/jr_display/src/companion.c#L7) holds Thinking across a 1.2 s gap after speech, extending it while a reply is pending. Ready lasts about three seconds after playback.
-- [`talk_rows()`](../../components/jr_display/src/talk_gfx.inc#L23) samples voice and pose on the first strip. The [meter](../../components/jr_display/src/expression_signals.inc#L35) under the smile uses mic level and 16 spectrum bands. Playback energy shapes the [speaking smile](../../components/jr_display/src/expression_cyber.inc#L296).
-- [All 16 Cyber reactions](../../components/jr_display/src/talk_gfx.inc#L5) share Home’s eyes, cyan palette and animation clock. An [explicit alternate style](../../components/jr_display/src/jr_display.c#L1823) uses its own art and entrance. Either can continue across a change of speaker while the phase label updates.
+In [Apps → Character](../../components/jr_display/src/character_gfx.inc#L4), swipe sideways or tap the arrows to preview seven characters. Swipe down to cancel. [Tap the save button](../../main/main.c#L3542-L3594) to store your choice in [NVS `app/character`](../../main/main.c#L1026-L1048). A missing or invalid value defaults to Cyber.
+
+| Surface | What the compositor draws |
+|---|---|
+| [Default Home](../../components/jr_display/src/jr_display.c#L11909-L11927) | Hello at rest. Muting gives the same character a sleepy expression, a gold rim and **MIC MUTED**. |
+| [Full-screen Talk](../../components/jr_display/src/talk_gfx.inc#L10-L61) | Listening, Thinking, Speaking and Ready share the [character’s animation clock](../../components/jr_display/src/expression_gfx.inc#L165). The first strip samples voice level and 16 bands. Cyber speaks through its smile. Other characters move their lips above a single live trace. |
+| [`show_expression`](../../main/device_tools.c#L1372-L1382) | Omit `style` to use the saved character. An explicit style applies to [one five-second reaction](../../main/device_tools.c#L1424-L1429), even across a change of speaker. |
+
+The [voice task](../../main/main.c#L7043-L7055) waits for confirmed speech. [Talk](../../components/jr_display/src/jr_display.c#L13190-L13232) temporarily covers the current app with either `holo` setting. [`jr_talk_step()`](../../components/jr_display/src/companion.c#L7) holds Thinking for 1.2 s after speech, longer while a reply is pending. Ready lasts about three seconds after playback. [Preview the transitions offline](glass-preview.md#previewing-a-character).
 
 ### Fixed panel coordinates
 

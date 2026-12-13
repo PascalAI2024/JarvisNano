@@ -17,7 +17,7 @@ typedef struct {
 typedef struct {
     ex_mood_t mood;
     ex_style_t style;
-    bool caption, listening, speaking, home;
+    bool caption, listening, speaking, home, companion;
     ex_mood_t reaction; /* Cyber Talk accents. Gallery poses leave this at Hello. */
     int8_t gaze_y;
     uint8_t amp, bands[16];  /* Smoothed once per scan. Zero on standalone cards. */
@@ -158,6 +158,35 @@ static ex_pose_t ex_pose(const char *name, bool caption, uint32_t ms)
 {
     const int idx = jr_expression_index(name);
     return ex_pose_index(idx < 0 ? EX_HELLO : idx, caption, ms);
+}
+
+/* Home and Talk share one character, one blink clock and one palette.
+ * Gallery cards still have their own entrances, staging and colours. */
+static ex_pose_t ex_character_pose(int idx, uint32_t ms, uint32_t age, bool home)
+{
+    static const uint16_t lights[JR_EX_STYLES] = {
+        0x07ff, 0xff56, 0x57bf, 0x47ff, 0xfe90, 0xd49f, 0xac1f
+    };
+    const int style = idx / JR_EX_MOODS;
+    const ex_mood_t mood = (ex_mood_t)(idx % JR_EX_MOODS);
+    ex_pose_t p = ex_pose_index(style * JR_EX_MOODS + EX_HELLO, true, ms);
+    p.home = home;
+    p.companion = true;
+    p.cy = (style == EX_CYBER ? 200 : 188) + (glass_sin_q15(p.ms * 24u) >> 13);
+    if (style == EX_CYBER && !home) {
+        p.reaction = mood;
+    } else {
+        p.mood = mood;
+        p.light = lights[style];
+        p.pearl = surface_lerp565(p.light, 0xffff, 163);
+    }
+    if (mood == EX_THINKING || mood == EX_CURIOUS) {
+        const int ease = age < 200u ? fade_smoothstep((int)age * 256 / 200) : 256;
+        p.gaze += ((8 - p.gaze) * ease) >> 8;
+        p.gaze_y = -(8 * ease >> 8);
+    } else if (mood == EX_SCANNING) p.gaze = glass_sin_q15(p.ms * 32u) >> 12;
+    else if (mood == EX_PROUD) p.gaze_y = -7;
+    return p;
 }
 
 /* Anti-aliased horizontal span. A solid run takes one panel-order store

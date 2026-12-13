@@ -4,20 +4,7 @@
  */
 static ex_pose_t talk_pose(uint32_t frame, uint32_t ms, uint32_t age)
 {
-    const int idx = talk_expression(frame);
-    /* Keep Home's absolute blink, reticle and breathing clocks running.
-     * An explicit alternate style gets its own art and entrance. */
-    if (idx >= JR_EX_MOODS) return ex_pose_index(idx, true, age);
-    ex_pose_t p = ex_pose_index(EX_HELLO, true, ms);
-    p.cy = 200 + (glass_sin_q15(ms * 24u) >> 13);
-    p.reaction = (ex_mood_t)idx;
-    if (idx == EX_THINKING || idx == EX_CURIOUS) {
-        const int ease = age < 200u ? fade_smoothstep((int)age * 256 / 200) : 256;
-        p.gaze += ((8 - p.gaze) * ease) >> 8;
-        p.gaze_y = -(8 * ease >> 8);
-    } else if (idx == EX_SCANNING) p.gaze = glass_sin_q15(ms * 32u) >> 12;
-    else if (idx == EX_PROUD) p.gaze_y = -7;
-    return p;
+    return ex_character_pose(talk_expression(frame), ms, age, false);
 }
 
 static void talk_rows(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
@@ -61,6 +48,17 @@ static void talk_rows(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
     const bool swap = ctx->board.swap_color_bytes;
     home_ring_rows(pixels, y1, y2, swap, s_fade_prev_ms, ring, pose.amp, 255, s_tilt.x, s_tilt.y);
     draw_expression(ctx, y1, y2, pixels, &pose, phase);
+    /* Portraits keep their own lips. Put the live trace in the narrow
+     * space between the chin and the phase, clear of the captions. */
+    if (pose.style != EX_CYBER && (pose.listening || pose.speaking) && y1 < 339 && y2 > 303) {
+        ex_row_t r = {.px = pixels, .lo = 0, .hi = HUD_W - 1, .swap = swap};
+        for (r.y = y1; r.y < y2; ++r.y, r.px += HUD_W) {
+            sp_pill_row(r.px, r.y, 0, HUD_W-1, SP_CX, 321, 80, 17,
+                        0x0823, 255, 0x426c, 255, swap);
+            if (pose.listening) ex_listen_bars(&r, &pose, true);
+            else ex_hud_voice(&r, &pose);
+        }
+    }
     if (hold) hud_overlay_commit(pixels, y1, y2 - y1, swap, hold, 255);
     if (y2 <= 374 || y1 > 428) return;
     /* Allow only real reply text in this band. App names, ambient hints,

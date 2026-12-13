@@ -298,24 +298,26 @@ static void ex_hud_matrix(const ex_row_t *r, const ex_pose_t *p, int x, int y, i
  * settles back into a smile between words, even without an FFT frame. */
 static void ex_hud_voice(const ex_row_t *r, const ex_pose_t *p)
 {
-    const int y = p->cy + 78;
-    if (abs(r->y - y) > 38) return;
-    const int half = 29 + ((p->amp * 35 + 128) >> 8);
-    const int smile = 11 - (p->amp >> 5);
+    const bool compact = p->style != EX_CYBER;
+    const int cx = compact ? HUD_W / 2 : p->cx;
+    const int y = compact ? 321 : p->cy + 78;
+    if (abs(r->y - y) > (compact ? 16 : 38)) return;
+    const int half = compact ? 64 : 29 + ((p->amp * 35 + 128) >> 8);
+    const int smile = compact ? 0 : 11 - (p->amp >> 5);
     const int row = (r->y - y) * 16 + 8;
-    int left = p->cx - half, start = 0;
+    int left = cx - half, start = 0;
     /* Interpolate 32 short spans in sixteenths of a pixel. The parabolic
      * envelope also fixes the last point at zero, outside the 16 bands. */
     for (int k = -15; k <= 16; ++k) {
-        const int right = p->cx + ((k * half + 8) >> 4);
+        const int right = cx + ((k * half + 8) >> 4);
         int end = 0;
         if (k < 16) {
-            const int height = (p->amp * (320 + p->bands[abs(k)])) >> 9;
+            const int height = (p->amp * (320 + p->bands[abs(k)])) >> (compact ? 10 : 9);
             const int wave = (glass_sin_q15(k * 4096 - p->ms * 116u) * height) >> 15;
             end = ((smile * 16 + wave) * (256 - k*k)) >> 8;
         }
         const int step = (end - start) / (right - left);
-        const int width = 56 + abs(step) / 2;
+        const int width = (compact ? 32 : 56) + abs(step) / 2;
         for (int x = left; x < right; ++x) {
             if (x < r->lo || x > r->hi) continue;
             const int d = abs(row - start - step * (x - left) - step / 2) - width;
@@ -329,8 +331,8 @@ static void ex_hud_voice(const ex_row_t *r, const ex_pose_t *p)
         start = end;
     }
     for (int s = -1; s <= 1; s += 2) {
-        ex_oval(r, p->cx + s * half, y, 4, 4, p->light);
-        ex_oval(r, p->cx + s * half, y, 2, 2, p->pearl);
+        ex_oval(r, cx + s * half, y, 4, 4, p->light);
+        ex_oval(r, cx + s * half, y, 2, 2, p->pearl);
     }
 }
 
@@ -471,7 +473,8 @@ static void ex_cyber(const ex_row_t *r, const ex_pose_t *p)
                 ex_oval(r, u, v, 4 + lift / 2, 4 + lift / 2, lift >= 5 ? b : a);
             }
         }
-        if (p->listening || p->reaction == EX_LISTENING) ex_listen_bars(r, p, true);
+        if (p->listening || (p->reaction == EX_LISTENING && !p->speaking))
+            ex_listen_bars(r, p, true);
         if (p->speaking) {
             ex_hud_voice(r, p);
             break;

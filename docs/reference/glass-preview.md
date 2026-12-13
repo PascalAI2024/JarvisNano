@@ -43,12 +43,13 @@ One step per line; `#` starts a comment. Scripts live in `components/jr_display/
 | `swipe up\|down\|left\|right` | A centre-glass swipe, routed as `main.c` does (see below). |
 | `tap X Y` | Trigger the production tap ripple, then hit-test the glass. The privacy button toggles mute, Nano Reef opens the tank, and taps inside the tank drop food. The probe prints the action id. |
 | `set glass auto`, `set glass classic` | Select the automatic Glass 3 or classic compositor. |
-| `set holo on\|off` | Use `set glass auto` and `set holo on` for the default Cyber character on Home. On the device, [Talk](../TOUR.md#talk-mode) works with either `holo` setting. |
+| `set holo on\|off` | Use `set glass auto` and `set holo on` for the selected character on Home. [Talk](../TOUR.md#talk-mode) works with either `holo` setting. |
+| `set character NAME`, `set preview NAME` | Select a character for this run or open the picker without applying a change. Use `cyber` (default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. |
 | `set apps 0`, `set apps 1`, `set apps 2`, `set apps off` | Open a launcher page, scroll to a different one or close Apps. |
 | `set expression NAME [CAPTION]`, `set expression off` | Show an expression with an optional caption, or dismiss it. Use a bare mood for Cyber (`set expression proud All green!`) or a [style prefix](../CODEX.md#send-an-expression-or-a-picture) for the other six styles (`set expression iris.wink Nice one`). |
 | `tilt X Y`, `tilt orbit MS MG` | Supply simulated in-plane gravity in milli-g, or make one circular movement over MS milliseconds, then return to neutral. |
 | `set face idle\|listening\|thinking\|speaking\|muted\|error` | Present the requested face and clear any synthetic voice input. Use `set mute on` as well as `set face muted` to model deliberate privacy. |
-| `set talk listening\|thinking\|speaking\|ready [KEY]`, `set talk off` | Take over the current app with Cyber. Listening and Speaking supply simulated audio. Add a five-second reaction such as `set talk speaking wink`. Turn Talk off to return to the app and clear the reaction. |
+| `set talk listening\|thinking\|speaking\|ready [KEY]`, `set talk off` | Show the selected character over the current app. Listening and Speaking supply simulated audio. An optional reaction lasts five seconds. Turn Talk off to return to the app and clear the reaction. |
 | `set voice PEAK` | In unmuted listening or speaking, replay a repeating synthetic phrase with peak amplitude 1–255 and 16 spectrum bands. `set voice 0` stops the signal while keeping the current face. |
 | `set ota preflight`, `set ota receiving PCT`, `set ota verifying`, `set ota rebooting`, `set ota probation`, `set ota valid` | Publish a simulated update stage. Receiving requires a whole percentage from 0 to 100. Each stage holds until the next command. |
 | `set ota blocked`, `set ota failed [PCT]`, `set ota rollback`, `set ota idle` | Exercise refusal, failure at an optional percentage, rollback or a return to idle. |
@@ -59,6 +60,37 @@ One step per line; `#` starts a comment. Scripts live in `components/jr_display/
 | `set battery N`, `set charging on\|off`, `set mute on\|off`, `set agent N`, `set caption TEXT` | State changes at the current frame. |
 
 Steps other than `wait` take no time. Extending is adding lines; a new verb is one `else if` in `main()` of the probe.
+
+### Previewing a character
+
+**[2026-12-12] Picker and saved choice**
+
+Save this as `portrait.script`. The [probe](../../components/jr_display/tests/probe/glass_preview.c#L787-L795) previews Clay, then returns to Iris for Home and Talk. The selection lasts only for this run.
+
+```text
+scene home
+set glass auto
+set holo on
+set mute off
+set character iris
+set preview clay
+wait 1000
+set apps off
+set face listening
+wait 1000
+set talk listening
+wait 1000
+set talk speaking iris.wink
+wait 1000
+set talk off
+wait 1000
+```
+
+```bash
+python scripts/glass-preview.py --script portrait.script --fps 16 --check --contact-sheet 16 --out portrait.gif
+```
+
+The [probe passes reaction keys directly](../../components/jr_display/tests/probe/glass_preview.c#L588-L612). Use `iris.wink` for Iris or `wink` for Cyber. On the device, [`show_expression`](display-emote-gfx.md#home-and-talk) uses the saved character when you omit `style`.
 
 ### Replaying a conversation
 

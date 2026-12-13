@@ -619,7 +619,7 @@ static esp_err_t debug_stopwatch_handler(httpd_req_t *req)
 }
 
 /* POST /api/glass — Command Deck glass switcher & HBM/UI-sounds/Holo toggle.
- * Optional query params: screen, style, hbm=0|1, ui_sounds=0|1, holo=0|1.
+ * Optional query params: screen, style, character, hbm=0|1, ui_sounds=0|1, holo=0|1.
  * STRICT INVARIANT: never touches privacy/mute or operator lease state. */
 static esp_err_t glass_post_handler(httpd_req_t *req)
 {
@@ -629,11 +629,15 @@ static esp_err_t glass_post_handler(httpd_req_t *req)
     char q[160] = {0};
     if (httpd_req_get_url_query_str(req, q, sizeof q) != ESP_OK || q[0] == '\0') {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "need screen, style, hbm, ui_sounds, or holo");
+                            "need screen, style, character, hbm, ui_sounds, or holo");
         return ESP_OK;
     }
     char scr_raw[24] = {0};
     char sty_raw[24] = {0};
+    char character_raw[12] = {0};
+    const esp_err_t parsed = httpd_query_key_value(q, "character", character_raw, sizeof character_raw);
+    const bool have_character = parsed != ESP_ERR_NOT_FOUND;
+    const int character = parsed == ESP_OK ? jr_display_character_index(character_raw) : -1;
     const bool have_scr = httpd_query_key_value(q, "screen", scr_raw, sizeof scr_raw) == ESP_OK &&
                           scr_raw[0] != '\0';
     const bool have_sty = httpd_query_key_value(q, "style", sty_raw, sizeof sty_raw) == ESP_OK &&
@@ -647,17 +651,22 @@ static esp_err_t glass_post_handler(httpd_req_t *req)
 
     jr_display_space_t sp = jr_display_nav_space();
     jr_watch_style_t ws = jr_display_watch_style();
-    if ((!have_scr && !have_sty && !have_hbm && !have_ui && !have_holo) ||
+    if ((!have_scr && !have_sty && !have_character && !have_hbm && !have_ui && !have_holo) ||
+        (have_character && character < 0) ||
         (have_scr && !device_parse_glass_screen(scr_raw, &sp)) ||
         (have_sty && !device_parse_watch_style(sty_raw, &ws)) ||
         (have_hbm && hbm_v != 0 && hbm_v != 1) ||
         (have_ui && ui_v != 0 && ui_v != 1) ||
         (have_holo && holo_v != 0 && holo_v != 1)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "invalid screen/style/hbm/ui_sounds/holo parameter");
+                            "invalid screen/style/character/hbm/ui_sounds/holo parameter");
         return ESP_OK;
     }
 
+    if (have_character && !shell_set_character((uint8_t)character)) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "character was not saved");
+        return ESP_OK;
+    }
     if (have_sty) {
         jr_display_watch_style_set(ws);
         persist_watch_style((uint8_t)ws);
@@ -689,10 +698,11 @@ static esp_err_t glass_post_handler(httpd_req_t *req)
     int n = 0;
     if (ok) {
         n = snprintf(body, sizeof body,
-            "{\"ok\":true,\"screen\":\"%s\",\"watch_style\":\"%s\","
+            "{\"ok\":true,\"screen\":\"%s\",\"watch_style\":\"%s\",\"character\":\"%s\","
             "\"hbm\":%s,\"ui_sounds\":%s,\"holo\":%s}",
             device_glass_space_name(jr_display_nav_space()),
             jr_display_watch_style_name(jr_display_watch_style()),
+            jr_display_character_name(jr_display_character()),
             jr_display_get_hbm() ? "true" : "false",
             atomic_load(&s_ui_sounds) ? "true" : "false",
             jr_display_holo_get() ? "true" : "false");
@@ -700,10 +710,11 @@ static esp_err_t glass_post_handler(httpd_req_t *req)
         httpd_resp_set_status(req, "409 Conflict");
         n = snprintf(body, sizeof body,
             "{\"ok\":false,\"reason\":\"%s\",\"screen\":\"%s\","
-            "\"watch_style\":\"%s\",\"hbm\":%s,\"ui_sounds\":%s,\"holo\":%s}",
+            "\"watch_style\":\"%s\",\"character\":\"%s\",\"hbm\":%s,\"ui_sounds\":%s,\"holo\":%s}",
             reason ? reason : "refused",
             device_glass_space_name(jr_display_nav_space()),
             jr_display_watch_style_name(jr_display_watch_style()),
+            jr_display_character_name(jr_display_character()),
             jr_display_get_hbm() ? "true" : "false",
             atomic_load(&s_ui_sounds) ? "true" : "false",
             jr_display_holo_get() ? "true" : "false");
@@ -4879,7 +4890,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         "\"flush_completions\":%u,\"flush_errors\":%u,"
         "\"rotation_deg\":0,\"requested_face\":%d,\"applied_face\":%d,"
         "\"canvas_active\":%s,\"canvas_ttl_ms\":%u,\"expressions\":true,"
-        "\"choices_active\":%s,\"space\":\"%s\",\"watch_style\":\"%s\","
+        "\"choices_active\":%s,\"space\":\"%s\",\"watch_style\":\"%s\",\"character\":\"%s\","
         "\"hbm\":%s,\"holo\":%s,\"hud\":%s,\"glass3_mode\":\"%s\","
         "\"transition\":\"%s\",\"gist_active\":%s,\"aquarium_active\":%s,\"aquarium_visible\":%s,\"te_sync\":%s,\"te_waits\":%u,\"te_timeouts\":%u,"
         "\"sun_rise_min\":%d,\"sun_set_min\":%d},\"touch\":{"
@@ -4972,6 +4983,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         jr_display_choices_active() ? "true" : "false",
         device_glass_space_name(jr_display_nav_space()),
         jr_display_watch_style_name(jr_display_watch_style()),
+        jr_display_character_name(jr_display_character()),
         jr_display_get_hbm() ? "true" : "false",
         jr_display_holo_get() ? "true" : "false",
         jr_display_hud_enabled() ? "true" : "false",
