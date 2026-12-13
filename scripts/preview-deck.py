@@ -37,10 +37,12 @@ PROBE = DISPLAY / "tests" / "probe"
 INTERACTIONS = PROBE / "preview" / "interactions.script"
 WIDTH = 466
 FRAME_BYTES = WIDTH * WIDTH * 3
+CHARACTERS = ("cyber", "vintage", "clay", "nova", "ruby", "vega", "iris")
+PORTRAITS = {"home-" + skin: skin for skin in CHARACTERS[1:]}
 SCENES = (
     "home", "watch-jarvis", "watch-diver", "watch-dress", "watch-pilot",
     "watch-minimal", "watch-future", "watch-skeleton", "watch-celestial",
-    "weather", "status-74", "desk", "activity",
+    "weather", "status-74", "desk", "activity", *PORTRAITS,
 )
 # Each scene settles for 400 ms at 10 fps. The interaction sequence runs at 24 fps.
 SCENE_KEYS = {"home": "jarvis", "status-74": "status"}
@@ -51,7 +53,10 @@ def render(work):
     glass = runpy.run_path(str(ROOT / "scripts" / "glass-preview.py"))
     scenes = work / "scenes.script"
     scenes.write_text("".join(
-        f"scene {name}\nset glass auto\nset mute on\nset holo on\nset face muted\nwait 400\n" for name in SCENES
+        f"scene {'home' if name in PORTRAITS else name}\n"
+        f"set character {PORTRAITS.get(name, 'cyber')}\n"
+        "set glass auto\nset mute on\nset holo on\nset face muted\nwait 400\n"
+        for name in SCENES
     ), encoding="ascii")
     glass["prepare_backgrounds"](work)
     glass["build"](work)
@@ -107,6 +112,8 @@ def samples(work):
             x, y = (i % 5) * WIDTH, (i // 5) * WIDTH
             dial = sheet.crop((x, y, x + WIDTH, y + WIDTH))
             frames[f"watch-{name}"] = encode_frame(dial.convert("RGB"))
+    if len({frames[key] for key in ("jarvis", *PORTRAITS)}) != len(CHARACTERS):
+        raise ValueError("expected seven distinct Home character frames")
     return frames
 
 
@@ -125,7 +132,8 @@ def expression_cues(folder):
     if len(set(names)) != 16:
         raise ValueError("unexpected expression vocabulary")
     cues = {}
-    for prefix in ("", "vintage.", "clay.", "nova.", "ruby.", "vega.", "iris."):
+    for character in CHARACTERS:
+        prefix = "" if character == "cyber" else character + "."
         for mood in names:
             key = prefix + mood
             path = folder / f"cue-{key}.wav"
@@ -152,6 +160,8 @@ content="connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'no
     page = replace_once(page, "sessionStorage.getItem(TK)", "''")
     page = replace_once(page, "try{t?sessionStorage.setItem(TK,t):sessionStorage.removeItem(TK)}catch{}", "")
     page = replace_once(page, "T('lWrd','LIVE')", "T('lWrd','DEMO')")
+    page = replace_once(page, "Saved on Nano", "Preview on Jarvis")
+    page = replace_once(page, "saved on Nano", "selected in demo")
     return replace_once(page, "<header>", mock + "\n<header>")
 
 

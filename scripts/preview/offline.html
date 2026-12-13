@@ -156,7 +156,7 @@
  tour.addEventListener('close',()=>{reel.removeAttribute('src');syncReef()});
  const shots=__SHOTS__;
  const consult={auto:true,busy:false,attempts:0,successes:0,failures:0,latency_ms:0,wait_ms:0};
- let screen='watch',style='orrery',shade=false,feedUntil=0,bubbleUntil=0,seq=0;
+ let screen='watch',style='orrery',character='cyber',shade=false,feedUntil=0,bubbleUntil=0,seq=0;
  let next=1, cursor=0, until=0, leaseEnd=0, surface=null, events=[];
  let canvasFrame=null,canvasEnd=0,canvasId=0,expressionFrame=null;
  // The upload is RGB565 LE. Mirroring uses the panel's high byte first.
@@ -283,16 +283,22 @@
     const foreground=expressionFrame||(!surface&&canvasFrame);
     if(foreground)return new Response(foreground,{headers:{'X-Jarvis-Display-Frame':String(++seq)}});
     if(fish&&tank.active&&!shade)return new Response(aquariumFrame().slice(),{headers:{'X-Jarvis-Display-Frame':String(++seq)}});
-    const key=shade?'shade':tank.active?(now<feedUntil&&tank.biome==='reef'?'bite':now<bubbleUntil&&tank.biome==='reef'?'bubbles':tank.biome):screen==='watch'?'watch-'+style:screen;
+    const key=shade?'shade':tank.active?(now<feedUntil&&tank.biome==='reef'?'bite':now<bubbleUntil&&tank.biome==='reef'?'bubbles':tank.biome):screen==='watch'?'watch-'+style:
+      screen==='jarvis'&&character!=='cyber'?'home-'+character:screen;
     const bytes=Uint8Array.from(atob(shots[key]||shots.jarvis),c=>c.charCodeAt(0));
     return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')),{headers:{'X-Jarvis-Display-Frame':String(++seq)}});
   }
   if(p==='/api/voice/depth'&&post){consult.auto=q.get('mode')==='auto';return data({ok:true,auto:consult.auto});}
-  if(p==='/api/cockpit')return data({uptime_ms:987345,voice:{consult,phase:'idle',privacy_paused:true,model:'models/gemini-4-live',setups:0},display:{canvas_active:!!canvasFrame,canvas_ttl_ms:canvasFrame?canvasEnd-now:0,space:screen,watch_style:style,actual_fps:24,glass3_mode:'auto',te_sync:true,te_waits:1530,render_frame_us:8400,transition:'shutter',aquarium_active:tank.active,aquarium_visible:tank.active&&!shade&&!surface&&!canvasFrame&&desk.mode==='normal',holo:true,hud:true},operator,brain:{surface_active:!!surface,surface_kind:surface?.kind,surface_title:surface?.title,surface_ttl_ms:surface?until-now:0,event_cursor:cursor,next_inbox_seq:next},network:{rssi:-52},power:{percent:74,charging:true,usb:true,cpu_mhz:240,chip_c:41},weather:{ok:true,temp_f:72,cond:'Clear',hi_f:76,lo_f:64,rain_pct:4},memory:{free_internal:98304,largest_internal_block:40960,free_psram:4404019},touch:{shade_open:shade},desk,notes:{items:notes}});
+  if(p==='/api/cockpit')return data({uptime_ms:987345,voice:{consult,phase:'idle',privacy_paused:true,model:'models/gemini-4-live',setups:0},display:{canvas_active:!!canvasFrame,canvas_ttl_ms:canvasFrame?canvasEnd-now:0,space:screen,watch_style:style,character,actual_fps:24,glass3_mode:'auto',te_sync:true,te_waits:1530,render_frame_us:8400,transition:'shutter',aquarium_active:tank.active,aquarium_visible:tank.active&&!shade&&!surface&&!canvasFrame&&desk.mode==='normal',holo:true,hud:true},operator,brain:{surface_active:!!surface,surface_kind:surface?.kind,surface_title:surface?.title,surface_ttl_ms:surface?until-now:0,event_cursor:cursor,next_inbox_seq:next},network:{rssi:-52},power:{percent:74,charging:true,usb:true,cpu_mhz:240,chip_c:41},weather:{ok:true,temp_f:72,cond:'Clear',hi_f:76,lo_f:64,rain_pct:4},memory:{free_internal:98304,largest_internal_block:40960,free_psram:4404019},touch:{shade_open:shade},desk,notes:{items:notes}});
   if(p==='/api/glass'){
+    const skin=q.get('character');
+    if(skin!==null){
+      if(skin!=='cyber'&&!Object.hasOwn(shots,'home-'+skin))return data({ok:false,reason:'Unknown character'});
+      character=skin;
+    }
     screen=q.get('screen')||screen;style=q.get('style')||style;
     if(q.has('screen'))shade=false;
-    return data({ok:true,screen,watch_style:style});
+    return data({ok:true,screen,watch_style:style,character});
   }
   if(p==='/api/ui/shade'){shade=action==='open';return data({ok:true,shade_open:shade})}
   if(p==='/api/device/levels'){for(const k of Object.keys(levels))if(q.has(k))levels[k]=+q.get(k);return data(levels)}
@@ -318,7 +324,7 @@
 document.addEventListener('DOMContentLoaded',()=>{
  // Only navigate tabs. Keep the simulator's drafts, panel and choices untouched.
  const steps=[
-   ['deck','Deck','Try Diver or Orrery under Watch face. The round mirror shows your dial.'],
+   ['deck','Deck','Choose Jarvis under Ring screen, then tap a Character to see it on Home. Try Diver or Orrery under Watch face.'],
    ['reef','Reef','Choose Open Aquarium, then tap the tank to drop food or use Feed Fish.'],
    ['studio','Studio','In Expressions, pick a style and mood. Add a caption to the local preview.'],
    ['focus','Focus','Use Copy Markdown in Pinned Desk Notes to export a checklist.'],

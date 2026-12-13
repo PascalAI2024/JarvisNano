@@ -8,6 +8,14 @@ interactive Reef and 112 expression sounds. The deck is about 30 MB. Visitors
 only need that download when they open the demo. No Nano, pairing key or API
 account is needed.
 
+## Try the seven characters
+
+Open the [offline Command Deck](https://pascalai2024.github.io/JarvisNano/deck/).
+Under **Display & voice**, choose **Jarvis** in the **Ring screen** row.
+Tap any **Character** portrait to see its muted Home screen in the mirror.
+The demo uses recorded firmware frames. Reloading resets the selection.
+On [your own Nano](TOUR.md#choose-a-character), the selection survives restarts.
+
 ## Preview a page change
 
 From the repository root, use Python 3.10+ and a trusted HTML file made by
