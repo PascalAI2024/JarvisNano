@@ -132,6 +132,8 @@ static void ex_hud_back(const ex_row_t *r, const ex_pose_t *p)
     }
 }
 
+static void ex_v_heart(const ex_row_t *r, int x, int y, int a, int side, uint16_t c);
+
 static void ex_hud_target(const ex_row_t *r, const ex_pose_t *p, int x, int y)
 {
     const int dy = abs(r->y - y);
@@ -148,8 +150,31 @@ static void ex_hud_target(const ex_row_t *r, const ex_pose_t *p, int x, int y)
         ex_span(r, x + 51, 278, p->pearl);
     }
     if (dy >= 34 && dy <= 68) ex_span(r, x, 35, p->pearl);
-    ex_oval(r, x + p->gaze, y, 21 + p->beat / 80, 21 - p->blink / 14, p->light);
-    ex_oval(r, x + p->gaze, y, 15, 16 - p->blink / 18, p->pearl);
+    /* Expressions live inside the same lens. Keep its radius, crosshairs
+     * and rotating sectors intact even when the pupil closes. */
+    if (dy > 34) return;
+    switch (p->reaction) {
+    case EX_HAPPY: case EX_LAUGHING:
+        ex_arc(r, x, y + 10, 22, 5, 36000, 26304, p->light, p->pearl);
+        return;
+    case EX_SLEEPY:
+        ex_arc(r, x, y - 12, 23, 4, 4096, 24576, p->light, p->pearl);
+        return;
+    case EX_LOVE:
+        ex_v_heart(r, x, y, 13 + p->beat / 128, x < p->cx ? -1 : 1, p->light);
+        ex_v_heart(r, x, y, 10 + p->beat / 128, x < p->cx ? -1 : 1, p->pearl);
+        return;
+    case EX_OOPS: case EX_ALERT:
+        ex_oval(r, x, y, 12, 14, p->light);
+        ex_oval(r, x, y, 8, 10, p->pearl);
+        return;
+    case EX_PARTY:
+        ex_star(r, x, y, 15 + p->twinkle, p->pearl);
+        return;
+    default: break;
+    }
+    ex_oval(r, x + p->gaze, y + p->gaze_y, 21 + p->beat / 80, 21 - p->blink / 14, p->light);
+    ex_oval(r, x + p->gaze, y + p->gaze_y, 15, 16 - p->blink / 18, p->pearl);
 }
 
 /* A six-bladed iris. Each radial seam is the half-line starting at an
@@ -309,6 +334,62 @@ static void ex_hud_voice(const ex_row_t *r, const ex_pose_t *p)
     }
 }
 
+/* Keep requested accents above the lenses, clear of the voice trace,
+ * the level meter and the phase label. */
+static void ex_cyber_accent(const ex_row_t *r, const ex_pose_t *p)
+{
+    const int x = p->cx, y = p->cy - 101;
+    if (abs(r->y - y) > 42) return;
+    const uint16_t a = p->light, b = p->pearl;
+    const int bob = p->twinkle - 12;
+    switch (p->reaction) {
+    case EX_CURIOUS:
+        ex_arc(r, x + 88, y - 9 + bob, 13, 3, 35500, 45500, a, b);
+        if (abs(r->y - y - 8 - bob) <= 5) ex_span(r, x + 88, 48, b);
+        ex_oval(r, x + 88, y + 22 + bob, 4, 4, b);
+        break;
+    case EX_LISTENING:
+        for (int s = -1; s <= 1; s += 2)
+            ex_arc(r, x + s * 78, y + 64, 54 + p->amp / 48, 3, 43000, 12304, a, b);
+        break;
+    case EX_SUCCESS:
+        ex_em_angle(r, p, x - 5, y + 17, -17, -17, 30, -33);
+        break;
+    case EX_WORKING:
+        for (int i = 0; i < 3; ++i)
+            ex_hud_ring(r, x, y, 21, 5, (p->ms * 43u + i * 21845) & 65535, 15500, a, 255);
+        break;
+    case EX_ALERT: case EX_OOPS:
+        if (abs(r->y - y + 7) < 14) ex_span(r, x, 68, b);
+        ex_oval(r, x, y + 17, 5, 5, a);
+        break;
+    case EX_SLEEPY:
+        for (int i = 0; i < 2; ++i) {
+            const int u = x + 45 + i * 31, d = r->y - y - 9 + 21 * i - bob, h = 9 + i * 4;
+            if (abs(d) <= h) ex_span(r, abs(d) >= h - 3 ? u : u - d,
+                                      abs(d) >= h - 3 ? h * 16 : 48, b);
+        }
+        break;
+    case EX_SCANNING: {
+        const int u = x + p->gaze * 9;
+        for (int i = -4; i <= 4; ++i)
+            ex_oval(r, x + 18 * i, y, 3, abs(x + 18 * i - u) <= 10 ? 13 : 5, a);
+        break;
+    }
+    case EX_PROUD: case EX_PARTY:
+        for (int s = -1; s <= 1; s += 2) {
+            ex_star(r, x + s * 92, y + 6, 19 + s * bob, b);
+            ex_star(r, x + s * 63, y - 11, 10 - s * bob, a);
+        }
+        break;
+    case EX_LAUGHING:
+        ex_star(r, x + 81, y, 18 + bob, b);
+        ex_star(r, x - 81, y, 18 - bob, b);
+        break;
+    default: break;
+    }
+}
+
 static void ex_cyber(const ex_row_t *r, const ex_pose_t *p)
 {
     const int x = p->cx, y = p->cy;
@@ -339,7 +420,14 @@ static void ex_cyber(const ex_row_t *r, const ex_pose_t *p)
         const int u = x + s * 78, v = y + s * p->tilt;
         switch (p->mood) {
         case EX_HELLO:
-            ex_hud_target(r, p, u, v);
+            if (p->reaction == EX_WINK && s > 0) {
+                ex_halo(r, u, v, 76, 44, a, 90);
+                ex_arc(r, u, v + 39, 52, 6, 38800, 20704, a, b);
+                ex_star(r, u + 46, v - 64, 8 + p->twinkle, b);
+                ex_star(r, u + 16, v - 80, 20 - p->twinkle, a);
+            } else {
+                ex_hud_target(r, p, u, v);
+            }
             break;
         case EX_CURIOUS:
             ex_hud_shutter(r, p, u, v, s);
@@ -373,8 +461,28 @@ static void ex_cyber(const ex_row_t *r, const ex_pose_t *p)
     }
     switch (p->mood) {
     case EX_HELLO:
+        ex_cyber_accent(r, p);
+        if (p->reaction == EX_THINKING && r->y < y - 74 && r->y > y - 132) {
+            /* The gaze leads the three lights across the brow. */
+            for (int i = 0; i < 3; ++i) {
+                const int lift = (32768 + glass_sin_q15(p->ms * 53u - i * 12000u)) >> 13;
+                const int u = x + 44 + 22 * i, v = y - 92 - lift - 5 * i;
+                ex_halo(r, u, v, 16, 16, a, 48 + lift * 12);
+                ex_oval(r, u, v, 4 + lift / 2, 4 + lift / 2, lift >= 5 ? b : a);
+            }
+        }
+        if (p->listening || p->reaction == EX_LISTENING) ex_listen_bars(r, p, true);
         if (p->speaking) {
             ex_hud_voice(r, p);
+            break;
+        }
+        if (p->reaction == EX_OOPS) {
+            ex_hud_ring(r, x, y + 81, 14 + p->beat / 80, 6, 0, 65536, b, 255);
+            break;
+        }
+        if (p->reaction == EX_HAPPY || p->reaction == EX_LAUGHING || p->reaction == EX_PARTY) {
+            ex_arc(r, x, y + 38, 56, p->reaction == EX_LAUGHING ? 9 : 5,
+                   6200, 20368, a, b);
             break;
         }
         /* Both endpoints of the smile sit 30 px below its centre.

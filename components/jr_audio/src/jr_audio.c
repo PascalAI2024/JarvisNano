@@ -278,10 +278,11 @@ static _Atomic uint32_t       s_pb_underruns;
 static _Atomic uint32_t       s_pb_max_gap_ms;
 static _Atomic uint32_t       s_pb_low_water_samples;   /* UINT32_MAX = unset */
 static _Atomic uint32_t       s_pb_dac_failures;
-static _Atomic uint32_t       s_pb_gaps_ended_by_silence;
+static _Atomic uint32_t       s_pb_replies_ended;
 static jr_jitter_t            s_jitter;                 /* feeder task only */
 
 static jr_pb_gate_t           s_pb_gate;                /* s_pb_lock */
+static jr_jitter_boundary_t   s_pb_boundary;            /* s_pb_lock */
 
 /* START-OF-REPLY PRE-ROLL. The feeder used to play the first sample the
  * moment it landed, so the speaker was only ever as far ahead of the network
@@ -300,7 +301,7 @@ static jr_pb_gate_t           s_pb_gate;                /* s_pb_lock */
  * holes to 955 ms, every one at a reply START where only the pre-roll
  * applied (a 1313 ms stall minus 600 ms = the 713 ms hole measured).
  * Tune live: /api/debug/gain?preroll=&refill=. */
-#define PB_PREROLL_MS_DEFAULT    JR_JITTER_PREROLL_FLOOR_MS /* 600: first word */
+#define PB_PREROLL_MS_DEFAULT    (JR_JITTER_PREROLL_FLOOR_MS + JR_JITTER_STEP_UP_MS)
 static _Atomic uint32_t       s_pb_preroll_ms = PB_PREROLL_MS_DEFAULT;
 static _Atomic int32_t        s_pb_refill_ms  = -1;         /* automatic */
 /* ADAPTIVE PRE-ROLL. The walk (600 floor, 1500 ceiling, +300 per holey
@@ -1094,9 +1095,13 @@ static size_t pb_enqueue(const int16_t *frame, size_t samples,
 void jr_audio_playback_complete(void)
 {
     portENTER_CRITICAL(&s_pb_lock);
-    const bool wake = jr_pb_complete(&s_pb_gate, pb_count_locked());
+    const size_t avail = pb_count_locked();
+    const bool wake = jr_pb_complete(&s_pb_gate, avail);
+    /* Terminal can arrive after the feeder has already emptied the ring.
+     * An interrupted reply must not become a clean sample on late completion. */
+    if (!avail && s_pb_boundary != JR_JITTER_CANCEL) s_pb_boundary = JR_JITTER_COMPLETE;
     portEXIT_CRITICAL(&s_pb_lock);
-    if (wake && s_feeder != NULL) xTaskNotifyGive(s_feeder);
+    if ((wake || !avail) && s_feeder != NULL) xTaskNotifyGive(s_feeder);
 }
 
 /* Empty the ring. Any earcon samples in it go with it. */
@@ -1104,6 +1109,7 @@ static void pb_flush_locked(void)
 {
     s_pb_head = s_pb_tail = 0;
     s_pb_gate = (jr_pb_gate_t){0};
+    s_pb_boundary = JR_JITTER_CANCEL;
 }
 
 /* Runtime playback make-up gain in Q8 (256 == 1.0x). Tunable live so the
@@ -1202,13 +1208,15 @@ static void feeder_task(void *arg)
     jr_jitter_init(&s_jitter, atomic_load(&s_pb_preroll_ms));
     jr_spectrum_init(&s_pb_spec);
     for (;;) {
-        (void)audio_reconcile(pdMS_TO_TICKS(100));
+        const bool ready = audio_reconcile(pdMS_TO_TICKS(100));
         if (atomic_load(&s_muted) || !atomic_load(&s_dac_open) ||
             atomic_load(&s_sleeping)) {
             s_pb_prev_wrote = false;
             atomic_store(&s_pb_live_rms, 0u);
             pb_spec_clear_if_active();
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            const bool retry = !ready && !atomic_load(&s_muted) &&
+                               !atomic_load(&s_sleeping) && jr_audio_playback_pending();
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retry ? 20 : 1000));
             continue;
         }
         const int32_t req = atomic_exchange(&s_pb_preroll_req, -1);
@@ -1220,6 +1228,17 @@ static void feeder_task(void *arg)
         const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         const bool tail_active = pb_tail_active(now_ms);
         const size_t avail = pb_count_locked();
+        /* A packet can land between reconciliation and this lock. With
+         * capture running the DAC can be open while the amp is still off. */
+        if (avail && !atomic_load(&s_pa_on)) {
+            portEXIT_CRITICAL(&s_pb_lock);
+            s_pb_prev_wrote = false;
+            if (!ready) vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        const jr_jitter_boundary_t boundary = s_pb_boundary;
+        s_pb_boundary = JR_JITTER_CONTINUE;
+        const bool final = s_pb_gate.final;
         const jr_pb_pass_t pass = jr_pb_step(&s_pb_gate, now_ms, avail, PB_FEED_CHUNK,
                                              tail_active, atomic_load(&s_pb_preroll_ms),
                                              atomic_load(&s_pb_refill_ms));
@@ -1228,6 +1247,7 @@ static void feeder_task(void *arg)
             /* Publish ownership before dequeue even on the last chunk. */
             atomic_store(&s_feeder_writing, true);
             s_pb_head = jr_pb_read(chunk, s_pb, PB_RING_SAMPLES, s_pb_head, got);
+            if (final && got == avail) s_pb_boundary = JR_JITTER_COMPLETE;
         }
         portEXIT_CRITICAL(&s_pb_lock);
 
@@ -1257,7 +1277,7 @@ static void feeder_task(void *arg)
          * host tests pin exactly which passes count. */
         jr_jitter_out_t jo;
         jr_jitter_feed(&s_jitter, now_ms, (uint32_t)avail,
-                       tail_active, earcon, &jo);
+                       tail_active, earcon, boundary, &jo);
         if (jo.hole_booked) {
             atomic_fetch_add(&s_pb_underruns, 1u);
             if (jo.hole_ms > atomic_load(&s_pb_max_gap_ms)) {
@@ -1269,8 +1289,8 @@ static void feeder_task(void *arg)
         if (jo.hole_ignored) {
             atomic_fetch_add(&s_pb_holes_ignored, 1u);
         }
-        if (jo.gap_ended) {
-            atomic_fetch_add(&s_pb_gaps_ended_by_silence, 1u);
+        if (jo.reply_ended) {
+            atomic_fetch_add(&s_pb_replies_ended, 1u);
         }
         if (jo.preroll_changed) {
             atomic_store(&s_pb_preroll_ms, jo.preroll_ms);
@@ -1551,7 +1571,7 @@ void jr_audio_playback_stats(jr_audio_playback_stats_t *out)
     /* 24 kHz mono: 24 samples per millisecond. */
     out->low_water_ms = low == UINT32_MAX ? 0u : low / 24u;
     out->dac_failures = atomic_load(&s_pb_dac_failures);
-    out->replies_ended = atomic_load(&s_pb_gaps_ended_by_silence);
+    out->replies_ended = atomic_load(&s_pb_replies_ended);
     out->prerolls = atomic_load(&s_pb_prerolls);
     out->preroll_timeouts = atomic_load(&s_pb_preroll_timeouts);
     out->holes_ignored = atomic_load(&s_pb_holes_ignored);
@@ -1567,7 +1587,7 @@ void jr_audio_playback_stats_reset(void)
     atomic_store(&s_pb_max_gap_ms, 0u);
     atomic_store(&s_pb_low_water_samples, UINT32_MAX);
     atomic_store(&s_pb_dac_failures, 0u);
-    atomic_store(&s_pb_gaps_ended_by_silence, 0u);
+    atomic_store(&s_pb_replies_ended, 0u);
     atomic_store(&s_pb_prerolls, 0u);
     atomic_store(&s_pb_preroll_timeouts, 0u);
     atomic_store(&s_pb_holes_ignored, 0u);

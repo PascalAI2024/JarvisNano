@@ -36,16 +36,9 @@ float jr_dsp_rms(const int16_t *samples, size_t n);
 
 /* ---- playback jitter stepper: the feeder's reply / hole / pre-roll walk ----
  *
- * The playback feeder in jr_audio.c infers reply boundaries from ring
- * occupancy alone — nothing tells it where one Gemini reply ends and the next
- * begins. This is that inference, lifted out so it can be walked on the host:
- *
- *   data in the ring         a reply is open;
- *   dry under an audible     a GAP opens (the speaker just went quiet with
- *   DAC tail                 more expected);
- *   data back within         a HOLE — the network starved the DAC; the reply
- *   JR_JITTER_REPLY_GAP_MS   was heard to stutter;
- *   silence outlasting it    the reply ENDED; the pre-roll walks.
+ * A completed reply ends when its final samples drain. Cancellation
+ * discards partial evidence. With no terminal marker, prolonged silence
+ * still closes a reply. Only gaps within an open reply count as holes.
  *
  * ADAPTIVE PRE-ROLL. 600 ms is a second of latency won back; 1500 ms is what
  * the worst measured server stall (2.2 s) needs to stay seamless. Any reply
@@ -115,13 +108,21 @@ void jr_jitter_init(jr_jitter_t *j, uint32_t preroll_ms);
  * 0 resets to the floor and restarts it. Values above 3000 clamp. */
 void jr_jitter_pin(jr_jitter_t *j, uint32_t preroll_ms);
 
-/* One feeder iteration. avail_samples is the ring level seen this pass,
+typedef enum {
+    JR_JITTER_CONTINUE = 0,
+    JR_JITTER_COMPLETE,
+    JR_JITTER_CANCEL,
+} jr_jitter_boundary_t;
+
+/* One feeder iteration. A boundary belongs to the previous audio and is
+ * applied before processing this pass (which can already carry new PCM).
+ * avail_samples is the ring level seen this pass,
  * tail_active whether the last DAC write is still audible, earcon_outstanding
  * whether tone samples are still in the ring (or in the chunk being written).
  * Call it every pass, dry or not. */
 void jr_jitter_feed(jr_jitter_t *j, uint32_t now_ms, uint32_t avail_samples,
                     bool tail_active, bool earcon_outstanding,
-                    jr_jitter_out_t *out);
+                    jr_jitter_boundary_t boundary, jr_jitter_out_t *out);
 
 #ifdef __cplusplus
 }

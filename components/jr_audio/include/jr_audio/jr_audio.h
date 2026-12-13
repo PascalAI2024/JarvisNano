@@ -127,7 +127,7 @@ typedef struct {
     bool     low_water_valid; /* false until a reply has been fed */
     uint32_t low_water_ms;    /* emptiest the ring was when a chunk arrived */
     uint32_t dac_failures;    /* codec write errors */
-    uint32_t replies_ended;   /* ring-empty episodes followed by silence */
+    uint32_t replies_ended;   /* replies drained or closed by prolonged silence */
     uint32_t prerolls;        /* replies that started with a full pre-roll */
     uint32_t preroll_timeouts;/* replies that started short (max wait hit) */
     /* Telling a server pause from a local starve (2026-11-10). A hole is the

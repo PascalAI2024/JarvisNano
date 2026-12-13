@@ -12,9 +12,9 @@
 
 On the default [Home](../../components/jr_display/src/jr_display.c#L11871), Cyber uses Hello at rest and Sleepy in privacy gold when muted. [Talk](../TOUR.md#talk-mode) can fill the screen with either `holo` setting. It leaves navigation intact.
 
-- The [voice task](../../main/main.c#L6955) distinguishes confirmed speech from an open mic. [`jr_talk_step()`](../../components/jr_display/src/companion.c#L7) holds Thinking across a 1.2 s gap after speech, extending it while a reply is pending. Ready lasts about three seconds after playback.
-- [`talk_rows()`](../../components/jr_display/src/talk_gfx.inc#L5) samples voice and pose on the first strip. The [headset](../../components/jr_display/src/expression_signals.inc#L6) uses mic level in the centre and 16 spectrum bands around it. Playback energy shapes the [speaking smile](../../components/jr_display/src/expression_cyber.inc#L274).
-- A [requested reaction](../../components/jr_display/src/jr_display.c#L1823) has its own clock. The expression can continue through a change of speaker while the phase label updates.
+- The [voice task](../../main/main.c#L6978) distinguishes confirmed speech from an open mic. [`jr_talk_step()`](../../components/jr_display/src/companion.c#L7) holds Thinking across a 1.2 s gap after speech, extending it while a reply is pending. Ready lasts about three seconds after playback.
+- [`talk_rows()`](../../components/jr_display/src/talk_gfx.inc#L23) samples voice and pose on the first strip. The [meter](../../components/jr_display/src/expression_signals.inc#L35) under the smile uses mic level and 16 spectrum bands. Playback energy shapes the [speaking smile](../../components/jr_display/src/expression_cyber.inc#L296).
+- [All 16 Cyber reactions](../../components/jr_display/src/talk_gfx.inc#L5) share Home’s eyes, cyan palette and animation clock. An [explicit alternate style](../../components/jr_display/src/jr_display.c#L1823) uses its own art and entrance. Either can continue across a change of speaker while the phase label updates.
 
 ### Fixed panel coordinates
 

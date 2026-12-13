@@ -2786,6 +2786,10 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
         a->rx_audio_chunks++;
         a->rx_audio_samples += (uint32_t)ge->pcm_len;
         if (ge->pcm != NULL && ge->pcm_len > 0) {
+            /* Fresh speech supersedes a deferred end marker just as it
+             * supersedes the playback gate's final flag. A later dry
+             * packet must not end the new reply. */
+            a->terminal_pending = false;
             a->playback_level = jr_dsp_rms(ge->pcm, ge->pcm_len);
             a->last_playback_chunk_ms = jr_clock_now_ms(&a->clock);
             int accepted = jr_audio_sink_write(&a->spk, ge->pcm,
@@ -2836,8 +2840,8 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
                                     * finished one stays readable until the
                                     * phase leaves Speaking */
         jr_audio_playback_complete();
-        if (jr_audio_playback_pending()) {
-            a->terminal_pending = true;
+        a->terminal_pending = jr_audio_playback_pending();
+        if (a->terminal_pending) {
             e = jr_event(JR_EV_HEARTBEAT);
         } else {
             e = jr_event(JR_EV_SERVER_TURN_COMPLETE);
@@ -2848,8 +2852,8 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
         a->rx_generation_complete++;
         s_caption_acc[0] = '\0';
         jr_audio_playback_complete();
-        if (jr_audio_playback_pending()) {
-            a->terminal_pending = true;
+        a->terminal_pending = jr_audio_playback_pending();
+        if (a->terminal_pending) {
             e = jr_event(JR_EV_HEARTBEAT);
         } else {
             e = jr_event(JR_EV_SERVER_TURN_COMPLETE);
@@ -3243,6 +3247,7 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
         jr_audio_dac_unmute();
         break;
     case JR_CMD_FLUSH_PLAYBACK_RING:
+        a->terminal_pending = false;
         jr_audio_flush_playback();
         break;
     case JR_CMD_FEED_PLAYBACK:
@@ -4235,6 +4240,7 @@ static void voice_task(void *arg)
     if (s_phone_boot) phone_run();
     s_voice_task_running = true;
 
+    static jr_talk_state_t talk;
     uint32_t tick_skips_in_row = 0U;
     for (;;) {
         const int64_t iter_t0 = esp_timer_get_time();
@@ -4545,12 +4551,16 @@ static void voice_task(void *arg)
              * or an active HTTP burst (<5s); MAX in DREAM or quiet battery
              * WHISPER without recent touch/HTTP; MIN everywhere else. */
             {
+                /* Keep the radio awake across VAD end, reply wait and
+                 * playback drain. The same Talk state bounds the grace
+                 * period after the last active frame. */
                 const bool voice_active_io =
-                    mood_phase == JR_ST_SPEAKING ||
+                    playing || mood_phase == JR_ST_SPEAKING ||
                     mood_phase == JR_ST_THINKING ||
                     mood_phase == JR_ST_ASKING ||
                     mood_phase == JR_ST_CONNECTING ||
-                    (mood_phase == JR_ST_LISTENING && s_listen_speech_active);
+                    (mood_phase == JR_ST_LISTENING &&
+                     (s_listen_speech_active || (!quiet && talk.last_active != JR_TALK_OFF)));
                 const bool recent_touch =
                     (uint32_t)((uint32_t)now - s_companion_activity_ms) < 5000U;
                 jr_net_ps_level_t target_ps;
@@ -6956,7 +6966,6 @@ capture_complete:
 
         /* A connected microphone alone is not a turn. Keep navigation intact
          * while the renderer temporarily owns the glass for conversation. */
-        static jr_talk_state_t talk;
         const bool talk_enabled = !muted && !s_demo_start_ms &&
             !atomic_load(&s_ota_active) && !operator_mode_active((uint32_t)now) &&
             !atomic_load(&s_touch_challenge_active) &&
@@ -7092,8 +7101,8 @@ static void compose_system_instruction(void)
         "immediately. Default to mood wink. Omit style unless requested. "
         "Watch dials like Reactor never limit expressions. A question about "
         "your expressions invites a wink unless asked to explain only. "
-        "Listening, thinking and speaking animate automatically. Occasionally "
-        "use show_expression for a fitting reaction, like proud for a win. "
+        "Listening, thinking and speaking animate automatically. Keep Cyber "
+        "unless a style is explicitly requested. Only call show_expression when asked. "
         "One face per reply. If busy, say so briefly. Never pretend it showed.\n\n";
     char when[160] = "";
     time_t tt = time(NULL);

@@ -50,11 +50,10 @@ static void home_ring_rows(uint16_t *dst, int y1, int y2, bool swap,
 {
     const bool listening = mode == JR_WAVE_LISTEN;
     const bool speaking = mode == JR_WAVE_SPEAK;
-    const bool thinking = mode == JR_WAVE_THINK;
     const bool muted = mode == JR_WAVE_MUTED;
-    const uint16_t top = muted ? 0xff30 : thinking ? 0xa37f : listening ? 0x0ffc : 0x2eff;
-    const uint16_t base = muted ? 0xfb00 : thinking ? 0xf9d3 : listening ? 0x029f :
-                          speaking ? 0xe1bf : 0x393f;
+    /* One cyan signature throughout the turn. Only privacy changes hue. */
+    const uint16_t top = muted ? 0xff30 : 0x2eff;
+    const uint16_t base = muted ? 0xfb00 : 0x393f;
     const int pulse = (32768 + glass_sin_q15(ms * 13u)) >> 8;
     const int energy = (speaking || listening) ? amp : 0;
     /* Opposing parallax in the two rims, from the same stabilised

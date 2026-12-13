@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
- * Signal reactions. Only the live headset uses the voice snapshot.
+ * Signal reactions. Live meters use the frame's voice snapshot.
  */
 
 static void ex_signal_listen(const ex_row_t *r, const ex_pose_t *p)
@@ -30,9 +30,18 @@ static void ex_signal_listen(const ex_row_t *r, const ex_pose_t *p)
         ex_oval(r, u + p->gaze, v, 12, h*3/4, b);
         ex_oval(r, u + p->gaze - 4, v - h/3, 5, h/5, 0xffff);
     }
-    const int v = y + 75;
-    if (abs(r->y - v) > 41) return;
-    ex_halo(r, x, v, 98, 40, a, p->listening ? 34 + (p->amp >> 2) : 73);
+}
+
+/* A compact meter fits below the live smile. An explicit headset card
+ * has the full mouth area available. */
+static void ex_listen_bars(const ex_row_t *r, const ex_pose_t *p, bool compact)
+{
+    const int x = p->cx, v = p->cy + (compact ? 116 : 75);
+    const uint16_t a = p->light, b = p->pearl;
+    const int d = abs(r->y - v);
+    if (d > (compact ? 16 : 41)) return;
+    ex_halo(r, x, v, compact ? 76 : 98, compact ? 16 : 40,
+            a, p->listening ? 34 + (p->amp >> 2) : 73);
     for (int i = -8; i <= 8; ++i) {
         int h;
         if (p->listening) {
@@ -47,10 +56,10 @@ static void ex_signal_listen(const ex_row_t *r, const ex_pose_t *p)
                               glass_sin_q15(p->ms*69u + i*3500u);
             h = 3 + ((abs(phase) * (9-abs(i))) >> 14);
         }
-        const int d = abs(r->y - v);
+        if (compact) h = 1 + h / 3;
         if (d > h + 2) continue;
-        const int u = x + i*11;
-        const uint16_t c = surface_lerp565(a, b, h*7);
+        const int u = x + i * (compact ? 8 : 11);
+        const uint16_t c = surface_lerp565(a, b, h * (compact ? 19 : 7));
         if (d < h) ex_span(r, u, 48, c);
         else ex_oval(r, u, v + (r->y < v ? -h : h), 3, 3, c);
     }
@@ -164,7 +173,10 @@ static void ex_signal_work(const ex_row_t *r, const ex_pose_t *p)
 static void ex_signals(const ex_row_t *r, const ex_pose_t *p)
 {
     switch (p->mood) {
-    case EX_LISTENING: ex_signal_listen(r, p); break;
+    case EX_LISTENING:
+        ex_signal_listen(r, p);
+        ex_listen_bars(r, p, false);
+        break;
     case EX_SCANNING:  ex_signal_scan(r, p); break;
     case EX_ALERT:     ex_signal_alert(r, p); break;
     case EX_WORKING:   ex_signal_work(r, p); break;

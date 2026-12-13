@@ -12,12 +12,26 @@ Open **Apps → Reef** and ask **“Jarvis, what time is it?”** Once Nano dete
 
 | Look for | What it means |
 | --- | --- |
-| **Listening** | The headset bars follow your voice. |
-| **Thinking** | Nano is waiting for the reply. |
+| **Listening** | The bars under the smile follow your voice. |
+| **Thinking** | Cyber glances towards three moving dots. |
 | **Speaking** | The smile moves with playback. Tap once to interrupt. |
 | **Ready** | You have about three seconds to follow up before the reef returns. |
 
-Ask **“Give me an Iris wink”** to change the expression for five seconds. You can still hold the centre to mute. A consent request or firmware update takes priority.
+Ask **“Give me a wink”** for a Cyber wink. To try a different style for five seconds, ask **“Give me an Iris wink”**. You can still hold the centre to mute. A consent request or firmware update takes priority.
+
+<details>
+<summary>See all 16 Cyber reactions</summary>
+
+![Cyber Talk reactions rendered by the offline firmware preview](evidence/cyber-talk-reactions.png)
+
+| | | | |
+| --- | --- | --- | --- |
+| Hello | Curious | Thinking | Happy |
+| Proud | Oops | Sleepy | Love |
+| Listening | Scanning | Wink | Laughing |
+| Alert | Working | Success | Party |
+
+</details>
 
 ## At your pace
 

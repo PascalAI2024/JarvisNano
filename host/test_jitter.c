@@ -37,7 +37,7 @@ static void tick(sim_t *s, uint32_t avail, bool earcon)
 {
     const bool tail = (int32_t)(s->tail_until - s->now) > 0;
     jr_jitter_out_t o;
-    jr_jitter_feed(&s->j, s->now, avail, tail, earcon, &o);
+    jr_jitter_feed(&s->j, s->now, avail, tail, earcon, JR_JITTER_CONTINUE, &o);
     s->holes += o.hole_booked;
     s->ignored += o.hole_ignored;
     s->gaps_opened += o.gap_opened;
@@ -346,7 +346,7 @@ static void test_playback_refill_wakes_at_target_or_completion_and_retries_power
     feed(&g, 1000, 0, true);
     TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, 0, 96, true));
     TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1500, 96, false).take);
-    const size_t target = 400 * 24;
+    const size_t target = 875 * 24; /* 500 ms outage */
     TEST_ASSERT_FALSE(jr_pb_needs_wake(&g, 96, target - 97, true));
     TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, target - 1, 1, true));
     TEST_ASSERT_FALSE(jr_pb_needs_wake(&g, target, 1, true));
@@ -382,8 +382,8 @@ static void test_playback_real_gap_rebuilds_lead_and_respects_pins(void)
 {
     jr_pb_gate_t g = {.phase = PB_PLAYING};
     feed(&g, 1000, 0, true);
-    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1794, 384*24-1, false).take);
-    jr_pb_pass_t p = feed(&g, 1810, 384*24, false);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1794, 900*24-1, false).take);
+    jr_pb_pass_t p = feed(&g, 1810, 900*24, false);
     TEST_ASSERT_TRUE(p.full);
     TEST_ASSERT_EQUAL_UINT32(16, p.refill_held_ms);
     feed(&g, 2000, 0, true);
@@ -397,6 +397,46 @@ static void test_playback_real_gap_rebuilds_lead_and_respects_pins(void)
     feed(&g, 3800, 0, true);
     TEST_ASSERT_EQUAL_UINT(0, feed(&g, 6400, 599*24, false).take);
     TEST_ASSERT_TRUE(feed(&g, 6420, 600*24, false).full);
+}
+
+/* Replay the dry intervals of two Gemini replies. The 2134 ms silence
+ * between them must start a new lead even inside the 2500 ms fallback. */
+static void test_playback_repeat_holes_adapt_only_within_the_reply(void)
+{
+    jr_pb_gate_t g = {.phase = PB_PLAYING};
+    const uint32_t gaps[] = {615, 301, 637, 475, 220};
+    const uint32_t leads[] = {900, 1125, 900, 1168, 1105};
+    uint32_t now = 1000;
+    for (unsigned i = 0; i < 5; ++i) {
+        feed(&g, now, 0, true);
+        if (i == 2) {
+            TEST_ASSERT_FALSE(jr_pb_complete(&g, 0));
+            now += 2134;
+            TEST_ASSERT_TRUE(feed(&g, now, 600*24, false).full);
+            now += 600;
+            feed(&g, now, 0, true);
+        }
+        now += gaps[i];
+        const size_t target = leads[i] * 24;
+        TEST_ASSERT_EQUAL_UINT(0, feed(&g, now, target - 1, false).take);
+        TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, target - 1, 1, true));
+        TEST_ASSERT_TRUE(feed(&g, now + 10, target, false).full);
+        now += 10 + leads[i];
+    }
+    /* A missing end marker falls back to silence. Neither a bridged tail
+     * nor a near miss may escalate the next genuine outage. */
+    feed(&g, now, 0, true);
+    now += JR_JITTER_REPLY_GAP_MS + 1;
+    TEST_ASSERT_TRUE(feed(&g, now, 600*24, false).full);
+    feed(&g, now + 600, 0, true);
+    TEST_ASSERT_EQUAL_UINT(768, feed(&g, now + 620, 768, true).take);
+    feed(&g, now + 652, 0, true);
+    TEST_ASSERT_TRUE(feed(&g, now + 760, 900*24, false).full);
+    feed(&g, now + 1660, 0, true);
+    TEST_ASSERT_TRUE(feed(&g, now + 2260, 900*24, false).full);
+    feed(&g, now + 3160, 0, true);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, now + 3760, 1200*24 - 1, false).take);
+    TEST_ASSERT_TRUE(feed(&g, now + 3770, 1200*24, false).full);
 }
 
 static void test_playback_terminal_drains_once_and_never_primes_next_reply(void)
@@ -480,12 +520,44 @@ static void test_playback_ring_copy_preserves_order_across_every_split(void)
 }
 
 /* ---- registration (called from test_core.c main, inside UNITY_BEGIN/END) ---- */
+static void test_jitter_terminal_closes_reply_before_next_turn(void)
+{
+    jr_jitter_t j;
+    jr_jitter_out_t o;
+    jr_jitter_init(&j, 600u);
+    jr_jitter_feed(&j, 0, 480, false, false, JR_JITTER_CONTINUE, &o);
+    jr_jitter_feed(&j, 20, 0, true, false, JR_JITTER_CONTINUE, &o);
+    jr_jitter_feed(&j, 635, 480, false, false, JR_JITTER_CONTINUE, &o);
+    TEST_ASSERT_TRUE(o.hole_booked);
+    jr_jitter_feed(&j, 655, 0, true, false, JR_JITTER_COMPLETE, &o);
+    TEST_ASSERT_TRUE(o.reply_ended);
+    TEST_ASSERT_EQUAL_UINT32(1u, o.reply_holes);
+    TEST_ASSERT_EQUAL_UINT32(900u, o.preroll_ms);
+    TEST_ASSERT_FALSE(o.gap_opened);
+    jr_jitter_feed(&j, 656, 0, true, false, JR_JITTER_COMPLETE, &o);
+    TEST_ASSERT_FALSE(o.reply_ended);
+    jr_jitter_feed(&j, 655 + 2134, 480, false, false, JR_JITTER_CONTINUE, &o);
+    TEST_ASSERT_FALSE(o.hole_booked);
+    TEST_ASSERT_TRUE(j.reply_open);
+    jr_jitter_feed(&j, 2810, 0, true, false, JR_JITTER_CONTINUE, &o);
+    jr_jitter_feed(&j, 3100, 480, false, false, JR_JITTER_CANCEL, &o);
+    TEST_ASSERT_FALSE(o.reply_ended);
+    TEST_ASSERT_FALSE(o.hole_booked);
+    TEST_ASSERT_TRUE(j.reply_open);
+    TEST_ASSERT_EQUAL_UINT32(0u, j.clean_replies);
+    jr_jitter_feed(&j, 3200, 480, false, false, JR_JITTER_COMPLETE, &o);
+    TEST_ASSERT_TRUE(o.reply_ended);
+    TEST_ASSERT_TRUE(j.reply_open);
+    TEST_ASSERT_EQUAL_UINT32(1u, j.clean_replies);
+}
+
 void jitter_tests_run(void)
 {
     RUN_TEST(test_playback_burst_wakes_on_first_write_and_preroll_only);
     RUN_TEST(test_playback_refill_wakes_at_target_or_completion_and_retries_power);
     RUN_TEST(test_playback_bridges_only_a_live_dac_tail);
     RUN_TEST(test_playback_real_gap_rebuilds_lead_and_respects_pins);
+    RUN_TEST(test_playback_repeat_holes_adapt_only_within_the_reply);
     RUN_TEST(test_playback_terminal_drains_once_and_never_primes_next_reply);
     RUN_TEST(test_playback_earcon_cannot_drain_or_prime_speech_behind_it);
     RUN_TEST(test_playback_timeout_and_gap_survive_clock_wrap);
@@ -501,4 +573,5 @@ void jitter_tests_run(void)
     RUN_TEST(test_jitter_ceiling_holds_at_1500);
     RUN_TEST(test_jitter_floor_holds_at_600);
     RUN_TEST(test_jitter_pinned_preroll_never_moves);
+    RUN_TEST(test_jitter_terminal_closes_reply_before_next_turn);
 }

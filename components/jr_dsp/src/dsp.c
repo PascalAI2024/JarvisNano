@@ -67,11 +67,27 @@ static void jitter_adapt(jr_jitter_t *j, jr_jitter_out_t *out)
     }
 }
 
+static void jitter_end(jr_jitter_t *j, bool completed, jr_jitter_out_t *out)
+{
+    if (completed && j->reply_open) {
+        out->reply_ended = true;
+        out->reply_holes = j->reply_holes;
+        jitter_adapt(j, out);
+    }
+    j->reply_open = false;
+    j->reply_holes = 0u;
+    j->in_gap = false;
+    j->empty = false;
+}
+
 void jr_jitter_feed(jr_jitter_t *j, uint32_t now_ms, uint32_t avail_samples,
                     bool tail_active, bool earcon_outstanding,
-                    jr_jitter_out_t *out)
+                    jr_jitter_boundary_t boundary, jr_jitter_out_t *out)
 {
     memset(out, 0, sizeof *out);
+    if (boundary != JR_JITTER_CONTINUE) {
+        jitter_end(j, boundary == JR_JITTER_COMPLETE, out);
+    }
 
     /* An earcon owns the ring. Its own starvation holes and its own DAC tail
      * are not evidence about the network, so nothing below may see them. The
@@ -110,7 +126,7 @@ void jr_jitter_feed(jr_jitter_t *j, uint32_t now_ms, uint32_t avail_samples,
             }
         }
     } else {
-        if (!j->in_gap && tail_active) {
+        if (j->reply_open && !j->in_gap && tail_active) {
             /* The ring ran dry while the tail of the last write was still
              * audible: a hole. Whatever arrives next must rebuild a bigger
              * lead before playing, so the NEXT hole is absorbed. */
@@ -129,13 +145,7 @@ void jr_jitter_feed(jr_jitter_t *j, uint32_t now_ms, uint32_t avail_samples,
             j->empty_since_ms = now_ms;
         } else if (now_ms - j->empty_since_ms > JR_JITTER_REPLY_GAP_MS) {
             out->idle = true;
-            if (j->reply_open) {        /* once, as the reply ends */
-                j->reply_open = false;
-                out->reply_ended = true;
-                out->reply_holes = j->reply_holes;
-                jitter_adapt(j, out);
-                j->reply_holes = 0u;
-            }
+            if (j->reply_open) jitter_end(j, true, out);
         }
     }
     out->preroll_ms = j->preroll_ms;

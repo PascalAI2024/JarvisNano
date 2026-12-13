@@ -18,6 +18,8 @@ typedef struct {
     ex_mood_t mood;
     ex_style_t style;
     bool caption, listening, speaking, home;
+    ex_mood_t reaction; /* Cyber Talk accents. Gallery poses leave this at Hello. */
+    int8_t gaze_y;
     uint8_t amp, bands[16];  /* Smoothed once per scan. Zero on standalone cards. */
     uint16_t light, shade, pearl;
     int cx, cy, gaze, tilt, blink, spring, beat, twinkle;

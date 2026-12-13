@@ -2,6 +2,24 @@
  * A whole-screen turn, drawn directly into the same DMA strips as Home.
  * The renderer owns all state below. Only the first strip samples voice.
  */
+static ex_pose_t talk_pose(uint32_t frame, uint32_t ms, uint32_t age)
+{
+    const int idx = talk_expression(frame);
+    /* Keep Home's absolute blink, reticle and breathing clocks running.
+     * An explicit alternate style gets its own art and entrance. */
+    if (idx >= JR_EX_MOODS) return ex_pose_index(idx, true, age);
+    ex_pose_t p = ex_pose_index(EX_HELLO, true, ms);
+    p.cy = 200 + (glass_sin_q15(ms * 24u) >> 13);
+    p.reaction = (ex_mood_t)idx;
+    if (idx == EX_THINKING || idx == EX_CURIOUS) {
+        const int ease = age < 200u ? fade_smoothstep((int)age * 256 / 200) : 256;
+        p.gaze += ((8 - p.gaze) * ease) >> 8;
+        p.gaze_y = -(8 * ease >> 8);
+    } else if (idx == EX_SCANNING) p.gaze = glass_sin_q15(ms * 32u) >> 12;
+    else if (idx == EX_PROUD) p.gaze_y = -7;
+    return p;
+}
+
 static void talk_rows(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
 {
     static wave_voice_t voice;
@@ -27,7 +45,7 @@ static void talk_rows(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
         uint8_t bands[16];
         spectrum_load(bands);
         wave_voice_tick(&voice, ms, live ? lane : JR_FACE_IDLE, cmd & JR_DISPLAY_CMD_AMP_MASK, bands);
-        pose = ex_pose_index(talk_expression(frame), true, ms - start);
+        pose = talk_pose(frame, ms, ms - start);
         pose.speaking = speaking;
         pose.listening = listening;
         pose.amp = voice.amp;

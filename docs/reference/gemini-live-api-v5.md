@@ -55,6 +55,32 @@ reasoning modes requiring `NON_BLOCKING` function declarations. The firmware
 leaves `behavior` unset. Recheck provider availability and requirements
 before changing the model pin.
 
+### Playback and reply boundaries
+
+The [voice task](../../main/main.c#L4547) keeps Wi-Fi power saving off
+while waiting for Gemini to answer. The [playback gate](../../components/jr_audio/src/playback_gate.h#L62)
+buffers incoming speech to absorb uneven delivery.
+
+| Event | Automatic playback |
+| --- | --- |
+| First word | Start with [900 ms of audio](../../components/jr_audio/src/jr_audio.c#L303). Add 300 ms after a reply with underruns. Subtract 200 ms after three clean replies. Stay within 600–1,500 ms. |
+| Audio returns inside the active 80 ms DAC tail | Resume immediately. |
+| First mid-reply refill | Rebuild 750–900 ms of audio, adding a quarter of the gap to the 750 ms minimum. |
+| Further gaps of at least 130 ms in the same reply | Add 300 ms to the refill target, up to 1,200 ms. |
+| [`generationComplete` or `turnComplete`](../../main/main.c#L2831) | Release any buffered speech immediately. Close the reply once it drains. |
+| Missing completion | Limit each buffering wait to 2 s. Close the reply after more than 2.5 s with an empty ring. |
+
+The [jitter tracker](../../components/jr_dsp/src/dsp.c#L45) leaves the lead
+unchanged on cancellation. The [two-reply regression test](../../host/test_jitter.c#L402)
+replays five mid-reply gaps from December 12. The **2,134 ms** pause
+between turns had previously counted as a sixth underrun.
+
+Compare `playback.underruns` and `playback.refill_hold_total_ms` in
+[`GET /api/device/health`](../../main/http_routes.c#L1738) across similar
+replies. Fewer interruptions can mean a longer wait to resume. For controlled
+tests, [`/api/debug/gain?preroll=&refill=`](../../main/http_routes.c#L889)
+can pin either lead.
+
 ## Historical API research
 
 <details>
@@ -393,20 +419,8 @@ power save off), the device's receive counters (`/api/device/health` →
 Output transcription paused for 1.75 s between consecutive words during one
 playback gap. The speaker needs a lead to absorb bursts. A receive queue of
 24 frames overflowed in that test. The current queue holds 96.
-
-| When | What the Nano does |
-| --- | --- |
-| First word | Buffer 600–1,500 ms, adapting to recent underruns. |
-| Next packet arrives within the active 80 ms DAC tail | Resume immediately. |
-| Audio runs dry mid-reply | Rebuild 900 ms minus the elapsed gap, with a 384 ms floor. |
-| Gemini finishes generating or closes the turn | Drain queued speech immediately, even for a short reply. |
-| No completion arrives | Stop waiting after 2 s of buffering. |
-
-See `components/jr_audio/src/playback_gate.h`. The bench route
-`/api/debug/gain?preroll=&refill=` can pin a lead. Compare `underruns` and
-`refill_hold_total_ms` across similar replies using `GET /api/device/health`.
-These counters measure different parts of a pause. Neither measures the
-listener's exact time in silence.
+See [playback and reply boundaries](#playback-and-reply-boundaries) for
+the current buffering policy.
 
 ## Open questions from the July review
 

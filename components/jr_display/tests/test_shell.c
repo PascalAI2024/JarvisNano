@@ -3541,9 +3541,8 @@ static void test_activity_fit_ends_on_a_sentence_or_an_ellipsis(void)
     CHECK(strcmp(s_act_row[0], "FORGIVE ME, SIR.") == 0, "the row ends the sentence: '%s'", s_act_row[0]);
     jr_display_activity_push("SAID", "I'M NOT QUITE SURE WHAT YOU MEAN");
     sp_compose_activity();
-    CHECK(strcmp(s_act_row[0], "I'M NOT QUITE SURE WHAT...") != 0 &&
-              strcmp(s_act_row[0] + strlen(s_act_row[0]) - 3, "...") == 0,
-          "the row ends on three dots: '%s'", s_act_row[0]);
+    CHECK(strcmp(s_act_row[0], "I'M NOT QUITE SURE...") == 0,
+          "the row ends on a whole word and three dots: '%s'", s_act_row[0]);
 }
 
 /* The orbit rail spanned r184-196 against a measured free band of r185-194,
@@ -8941,7 +8940,7 @@ static void test_talk_owns_the_frame(void)
     const char *phase, *mood;
     jr_display_talk_status(&phase, &mood);
     CHECK(phase && mood && !strcmp(phase, "listening") && !strcmp(mood, "listening"),
-          "default headset without a model tool call");
+          "listening without a model tool call");
 
     /* Start from an unrelated app with nonblack pixels. Change the voice
      * and FFT mid-scan. The result must match a clean scan pixel for pixel. */
@@ -9015,12 +9014,54 @@ static void test_talk_owns_the_frame(void)
           jr_display_aquarium_active(), "mute cancels the reaction without closing Reef");
     jr_display_aquarium_set(NULL);
 
+    /* Compare the open eye with Home at the same point in its breathing
+     * cycle. Gaze may move the pupil, never the cyan reticle itself. */
+    const uint32_t now = 2100;
+    ex_pose_t home = ex_pose_index(EX_HELLO, true, now);
+    home.cy = 200 + (glass_sin_q15(now * 24u) >> 13);
+    memset(whole, 0, bytes);
+    draw_expression(&s_display, 0, HUD_H, whole, &home, "");
+    for (int idx = 0; idx < JR_EX_COUNT; ++idx) {
+        const uint32_t frame = JR_TALK_READY | ((idx + 1) << 8);
+        const ex_pose_t requested = talk_pose(frame, now, 350);
+        if (idx < JR_EX_MOODS) {
+            CHECK(requested.style == EX_CYBER && requested.mood == EX_HELLO &&
+                  (int)requested.reaction == idx && requested.light == home.light &&
+                  requested.cy == home.cy && requested.ms == now, "Cyber reaction preserves identity");
+            memset(scan, 0, bytes);
+            draw_expression(&s_display, 0, HUD_H, scan, &requested, "");
+            CHECK((memcmp(whole, scan, bytes) != 0) == (idx != EX_HELLO),
+                  "every requested Cyber emotion changes the resting face");
+        } else {
+            CHECK((int)requested.style == idx / JR_EX_MOODS &&
+                  (int)requested.mood == idx % JR_EX_MOODS, "preserve explicit alternate art");
+        }
+    }
+    const uint32_t frames[] = {JR_TALK_READY, JR_TALK_LISTENING, JR_TALK_THINKING,
+                               JR_TALK_SPEAKING, JR_TALK_SPEAKING | ((EX_WINK + 1) << 8)};
+    for (unsigned i = 0; i < sizeof frames / sizeof frames[0]; ++i) {
+        ex_pose_t pose = talk_pose(frames[i], now, 350);
+        CHECK(pose.cx == home.cx && pose.cy == home.cy && pose.tilt == home.tilt &&
+              pose.light == home.light && pose.pearl == home.pearl && pose.ms == home.ms,
+              "one face, palette and clock through the turn");
+        memset(scan, 0, bytes);
+        draw_expression(&s_display, 0, HUD_H, scan, &pose, "");
+        bool match = true;
+        for (int dy = -65; dy <= 65 && match; ++dy)
+            for (int dx = -65; dx <= 65; ++dx) {
+                if (abs(dx) <= 34 && abs(dy) <= 34) continue;
+                const int px = (home.cy - home.tilt + dy) * HUD_W + home.cx - 78 + dx;
+                if (whole[px] != scan[px]) { match = false; break; }
+            }
+        CHECK(match, "left reticle stays identical to Home, including during a voice wink");
+    }
+
     /* Freeze the pose. Only signal energy may move these pixels. */
     for (int speech = 0; speech <= 1; ++speech) {
-        ex_pose_t p = ex_pose_index(speech ? EX_HELLO : EX_LISTENING, true, 600);
+        ex_pose_t p = talk_pose(speech ? JR_TALK_SPEAKING : JR_TALK_LISTENING, 600, 600);
         p.speaking = speech;
         p.listening = !speech;
-        const int y = p.cy + 35, rows = 84;
+        const int y = p.cy + 35, rows = 98;
         const size_t band_bytes = rows * HUD_W * sizeof *scan;
         memset(whole, 0, band_bytes);
         memset(scan, 0, band_bytes);
@@ -9029,7 +9070,7 @@ static void test_talk_owns_the_frame(void)
         memset(p.bands, 210, sizeof p.bands);
         draw_expression(&s_display, y, y + rows, scan, &p, "");
         CHECK(memcmp(whole, scan, band_bytes) != 0,
-              speech ? "playback moves the mouth" : "mic input moves the headset bars");
+              speech ? "playback moves the mouth" : "mic input moves the listening bars");
     }
     free(whole); free(scan);
 }

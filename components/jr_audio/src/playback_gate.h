@@ -11,7 +11,7 @@
 #include <string.h>
 
 #define PB_REFILL_MS_DEFAULT  900u
-#define PB_REFILL_MS_MIN      384u  /* twelve full 32 ms writes */
+#define PB_REFILL_MS_MIN      750u
 #define PB_PRIME_MAX_WAIT_MS 2000u
 
 typedef struct {
@@ -20,6 +20,7 @@ typedef struct {
     uint32_t target;
     size_t tone;
     bool final;
+    bool had_hole;
 } jr_pb_gate_t;
 
 typedef struct {
@@ -58,14 +59,15 @@ static inline bool jr_pb_complete(jr_pb_gate_t *g, size_t avail)
     return g->final;
 }
 
-/* A negative refill selects the default. Spend less time rebuilding the
- * lead after an already audible pause, but keep enough for a packet burst.
+/* Rebuild 750–900 ms of lead. A longer outage suggests the next burst may
+ * also be late. A zero gap asks for the nominal lead (health reporting).
  * A bench override always selects its exact lead, including zero. */
 static inline uint32_t jr_pb_refill_target(uint32_t gap_ms, int32_t refill_ms)
 {
     if (refill_ms >= 0) return (uint32_t)refill_ms;
-    return gap_ms >= PB_REFILL_MS_DEFAULT - PB_REFILL_MS_MIN
-               ? PB_REFILL_MS_MIN : PB_REFILL_MS_DEFAULT - gap_ms;
+    if (!gap_ms || gap_ms >= JR_JITTER_PREROLL_FLOOR_MS) return PB_REFILL_MS_DEFAULT;
+    return PB_REFILL_MS_MIN + gap_ms * (PB_REFILL_MS_DEFAULT - PB_REFILL_MS_MIN)
+                              / JR_JITTER_PREROLL_FLOOR_MS;
 }
 
 static inline jr_pb_pass_t jr_pb_step(jr_pb_gate_t *g, uint32_t now_ms,
@@ -97,8 +99,19 @@ static inline jr_pb_pass_t jr_pb_step(jr_pb_gate_t *g, uint32_t now_ms,
         } else {
             g->phase = refill ? PB_REFILL_WAIT : PB_START_WAIT;
             g->since_ms = now_ms;
-            g->target = (refill ? jr_pb_refill_target(gap, refill_ms)
-                                : preroll_ms) * 24u;
+            uint32_t lead = preroll_ms;
+            if (refill) {
+                lead = jr_pb_refill_target(gap, refill_ms);
+                /* Escalate once per reply, on a second audible hole.
+                 * Freeze this target until release so wakeups stay exact. */
+                if (gap >= JR_JITTER_HOLE_MIN_MS && refill_ms < 0) {
+                    if (g->had_hole) lead += JR_JITTER_STEP_UP_MS;
+                    g->had_hole = true;
+                }
+            } else {
+                g->had_hole = false;
+            }
+            g->target = lead * 24u;
         }
     }
     if (g->phase != PB_PLAYING) {
