@@ -22,6 +22,7 @@
 #define RTC_DATA_ATTR
 #define ESP_LOGW(...) ((void)0)
 #define BOARD_SAY_CAP 256U
+#define configASSERT CHECK
 #define CHECK(c) do { ++g_checks; if (!(c)) { \
     fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); \
 } } while (0)
@@ -38,7 +39,7 @@ static struct { _Atomic bool worker_ready; } s_tool_diag;
 static _Atomic uint8_t s_mood_id;
 static _Atomic bool s_ota_active;
 static unsigned g_checks, g_submits, g_reports, g_queued_text, g_flash_writes;
-static bool g_configured, g_wifi, g_lit, g_text_pending;
+static bool g_configured, g_wifi, g_lit, g_text_pending, g_showing;
 static uint32_t g_visible_since, g_poll_ms;
 static const char *g_project;
 static char g_args[64], g_spoken[BOARD_SAY_CAP];
@@ -60,11 +61,13 @@ static bool board_try_say(const char *line)
 bool jr_display_panel_is_on(void) { return g_lit; }
 bool jr_display_update_visible(void) { return false; }
 uint32_t jr_display_result_visible_since(void) { return g_lit ? g_visible_since : 0; }
-void jr_display_surface_dismiss(void) { g_visible_since = 0U; }
+bool jr_display_surface_is_active(void) { return g_showing; }
+void jr_display_surface_dismiss(void) { g_visible_since = 0U; g_showing = false; }
 esp_err_t jr_display_surface_present(const jr_display_surface_t *surface)
 {
     CHECK(surface->kind == JR_DISPLAY_SURFACE_RESULT);
     g_visible_since = 0U;
+    g_showing = true;
     return ESP_OK;
 }
 void jr_display_activity_push(const char *kind, const char *summary)
@@ -103,6 +106,7 @@ esp_err_t jr_tools_submit(const jr_tool_job_t *job)
     return ESP_OK;
 }
 static uint32_t device_gateway_poll_ms(void) { return g_poll_ms; }
+void brain_surface_dismiss_locked(void);
 
 __PRODUCTION_HELPERS__
 
@@ -121,6 +125,7 @@ static void start_device(bool from_deep_sleep)
     s_tool_diag.worker_ready = true;
     s_mood_id = JR_MOOD_AWAKE;
     g_lit = true;
+    g_showing = false;
     g_visible_since = 0;
     g_text_pending = false;
     g_args[0] = 0;
@@ -160,9 +165,7 @@ static void seed(void)
 static void dismiss(void)
 {
     CHECK(s_brain_surface.active && g_visible_since != 0);
-    board_notice_dismissed();
-    jr_display_surface_dismiss();
-    s_brain_surface.active = false;
+    brain_surface_dismiss_locked();
     board_notice_tick(140000, false);
 }
 

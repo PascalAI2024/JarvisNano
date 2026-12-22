@@ -36,6 +36,8 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
     source = (root / "main/device_tools.c").read_text(encoding="utf-8")
     helper = source[source.index("/* ---- THE BOARD:"):source.index("/* ---- ACTIVITY:")]
     helper += extract_function(source, "static bool device_show_job_notice_locked(const char *title, const char *body,\n                                          uint32_t expires_ms)\n{")
+    routes = (root / "main/http_routes.c").read_text(encoding="utf-8")
+    helper += "\n" + extract_function(routes, "void brain_surface_dismiss_locked(")
     if mutation == "drop-gate":
         before = "!atomic_load(&s_tool_diag.worker_ready) || !jr_tools_is_configured()"
         assert helper.count(before) == 1, "the gate moved; update the mutation"

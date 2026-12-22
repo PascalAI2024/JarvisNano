@@ -26,6 +26,9 @@ __TYPES__
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 #define HTTPD_400_BAD_REQUEST 400
+#define NVS_READONLY 1
+#define NVS_READWRITE 2
+#define RTC_DATA_ATTR
 #define xSemaphoreTake(lock, ticks) (1)
 #define xSemaphoreGive(lock) ((void)0)
 #define ESP_LOGI(...) ((void)0)
@@ -49,6 +52,7 @@ static _Atomic bool s_ota_active, s_touch_challenge_start_requested, s_glass_pok
 static _Atomic bool s_voice_privacy_paused, s_flip_muted;
 typedef struct { jr_session_t session; jr_state_t phase; } fixture_orch_t;
 typedef struct { fixture_orch_t orch; } jr_app_t;
+static jr_app_t s_app;
 static jr_state_t jr_orch_phase(const fixture_orch_t *orch) { return orch->phase; }
 static const char *said;
 static void handle_say(const char *line) { said = line; }
@@ -58,6 +62,14 @@ static device_tool_diag_t s_tool_diag;
 static jr_mood_state_t s_mood;
 static int s_timers;
 static void *s_brain_lock = &s_brain_surface;
+static _Atomic uint32_t s_pairing_claim_code, s_pairing_claim_until_ms;
+static uint32_t s_demo_start_ms, s_watch_peek_until_ms, s_hold_start_ms;
+enum { JR_DESK_NORMAL };
+typedef struct { int mode; } desk_mode_req_t;
+static desk_mode_req_t s_desk_mode;
+static unsigned checkpoints;
+static unsigned char flash_checkpoint[128];
+static size_t flash_length;
 
 #define CHECK(c) do { ++checks; if (!(c)) { \
     fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); \
@@ -89,7 +101,54 @@ esp_err_t jr_display_set_test_pattern(jr_display_test_pattern_t pattern)
 bool jr_display_update_visible(void) { return false; }
 bool jr_display_panel_is_on(void) { return true; }
 uint32_t jr_display_result_visible_since(void) { return scan_ms; }
-static void board_notice_dismissed(void) {}
+bool jr_display_is_ready(void) { return true; }
+bool jr_display_boot_ignition_active(void) { return false; }
+bool jr_display_desk_mode_active(void) { return false; }
+jr_display_test_pattern_t jr_display_get_test_pattern(void) { return JR_DISPLAY_TEST_OFF; }
+void jr_display_canvas_clear(void) {}
+void jr_display_dismiss_choices(void) {}
+void jr_display_gist_dismiss(void) {}
+void jr_display_surface_hold_set(uint8_t pct) { (void)pct; }
+void jr_display_desk_mode_set(uint8_t mode, uint32_t rem, uint8_t pct, uint8_t phase,
+                             uint8_t sec, uint8_t done, uint8_t total, bool warn, const char *label)
+{
+    (void)mode; (void)rem; (void)pct; (void)phase; (void)sec;
+    (void)done; (void)total; (void)warn; (void)label;
+}
+void jr_display_nav_home(void) {}
+void jr_display_commit_ring(uint8_t pct) { (void)pct; }
+static void demo_stop(void) {}
+static void app_aquarium_set_active(bool active) { (void)active; }
+static void desk_mode_request_async(const desk_mode_req_t *request) { (void)request; }
+static bool operator_mode_active(uint32_t now) { (void)now; return false; }
+static bool board_text_pending(void) { return false; }
+static bool board_try_say(const char *line) { (void)line; return false; }
+void jr_tools_copy_board_project(char out[JR_TOOLS_BOARD_PROJECT_CAP])
+{ strcpy(out, "fixture-board"); }
+void jr_display_activity_push(const char *kind, const char *summary)
+{ (void)kind; (void)summary; }
+
+typedef int nvs_handle_t;
+static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h)
+{ CHECK(!strcmp(ns, "app")); *h = mode; return ESP_OK; }
+static esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *size)
+{
+    CHECK(h == NVS_READONLY && !strcmp(key, "board_seen_v1"));
+    if (!flash_length || *size != flash_length) return ESP_ERR_INVALID_SIZE;
+    memcpy(out, flash_checkpoint, flash_length);
+    return ESP_OK;
+}
+static esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *src, size_t size)
+{
+    CHECK(h == NVS_READWRITE && !strcmp(key, "board_seen_v1") && size <= sizeof flash_checkpoint);
+    memcpy(flash_checkpoint, src, size);
+    flash_length = size;
+    return ESP_OK;
+}
+static esp_err_t nvs_commit(nvs_handle_t h) { CHECK(h == NVS_READWRITE); ++checkpoints; return ESP_OK; }
+static void nvs_close(nvs_handle_t h) { (void)h; }
+static void *heap_caps_calloc(size_t n, size_t size, unsigned caps)
+{ (void)caps; return calloc(n, size); }
 bool jr_display_canvas_active(void) { return false; }
 bool jr_display_choices_active(void) { return false; }
 bool jr_display_expression_valid(const char *name) { (void)name; return false; }
@@ -140,7 +199,7 @@ esp_err_t jr_tools_submit_spoken_job(const jr_tool_job_t *job, const char *goal,
     return ESP_OK;
 }
 
-typedef struct { const char *body; int content_len, status; size_t read; } httpd_req_t;
+typedef struct { const char *body; int content_len, status; size_t read; const char *reply; } httpd_req_t;
 static bool agent_require_auth(httpd_req_t *req) { (void)req; return true; }
 static bool control_intent_required(httpd_req_t *req) { (void)req; return true; }
 static bool json_depth_within(const char *raw, size_t len, unsigned depth)
@@ -161,11 +220,11 @@ static void httpd_resp_set_status(httpd_req_t *req, const char *status)
 static void httpd_resp_set_type(httpd_req_t *req, const char *s) { (void)req; (void)s; }
 static void httpd_resp_set_hdr(httpd_req_t *req, const char *key, const char *s)
 { (void)req; (void)key; (void)s; }
-static void httpd_resp_sendstr(httpd_req_t *req, const char *s) { (void)req; (void)s; }
+static void httpd_resp_sendstr(httpd_req_t *req, const char *s) { req->reply = s; }
 static void httpd_resp_send(httpd_req_t *req, const char *s, int len)
 { (void)req; (void)s; (void)len; }
 static bool brain_surface_kind_parse(const char *kind, jr_display_surface_kind_t *out)
-{ *out = JR_DISPLAY_SURFACE_CONSENT; return !strcmp(kind, "consent"); }
+{ *out = JR_DISPLAY_SURFACE_NOTICE; return !strcmp(kind, "notice"); }
 
 __PRODUCTION__
 
@@ -193,6 +252,13 @@ static void reset(void)
     s_tool_diag.worker_ready = true;
     s_job_submit_failed_gen = 0;
     s_job_notice = NULL;
+    s_brain_inbox_seq_hwm = 0;
+    board_clear_delivery();
+    s_board_checkpoint = (board_checkpoint_t){0};
+    s_board_sleep_checkpoint = (board_checkpoint_t){0};
+    s_board_inflight = s_board_seeded = s_board_checkpoint_loaded = s_board_waking = false;
+    s_board_last_poll_ms = 0;
+    atomic_store(&s_board_dismissed, false);
     showing = false;
     time_ms = 1000;
     scan_ms = epoch = 0;
@@ -216,8 +282,164 @@ static void offer(void)
 static bool start(uint32_t now, bool physical, uint32_t press)
 { return brain_surface_handle_tap(310, 327, now, physical, press); }
 
-int main(void)
+static const jr_command_t remember = {
+    .tool_name = "remember", .tool_args = "{\"note\":\"Mock tea order\"}",
+    .call_id_text = "remember-1", .session_gen = 5,
+};
+
+static void board_receipt(void)
 {
+    reset();
+    checkpoints = 0;
+    flash_length = 0;
+    board_load_checkpoint();
+    jr_tools_copy_board_project(s_board_checkpoint.project);
+    const jr_tool_result_t seed = {
+        .status = JR_TOOL_STATUS_OK,
+        .response_json = "{\"p\":\"fixture-board\",\"q\":1,\"m\":900,\"c\":0,\"d\":0}",
+    };
+    board_apply_result(&seed);
+    const jr_tool_result_t finished = {
+        .status = JR_TOOL_STATUS_OK,
+        .response_json = "{\"p\":\"fixture-board\",\"q\":2,\"m\":1000,\"c\":1,\"d\":1,"
+                         "\"s\":\"completed\",\"n\":\"Fixture job\",\"r\":\"Fixture result\"}",
+    };
+    board_apply_result(&finished);
+    board_notice_tick(time_ms, false);
+    CHECK(showing && !strcmp(displayed, "Fixture result") && checkpoints == 0);
+}
+
+static httpd_req_t paired_surface(bool dismiss, unsigned seq)
+{
+    char body[256];
+    snprintf(body, sizeof body,
+        "{\"v\":1,\"type\":\"surface.%s\",\"seq\":%u,\"session\":\"fixture-desk\","
+        "\"id\":\"fixture-card\",\"ttl_ms\":1000,\"payload\":%s}",
+        dismiss ? "dismiss" : "present", seq,
+        dismiss ? "{}" : "{\"kind\":\"notice\",\"title\":\"DESK\",\"body\":\"Fixture desk card\",\"actions\":[]}");
+    httpd_req_t req = {.body = body, .content_len = (int)strlen(body)};
+    CHECK(brain_inbox_handler(&req) == ESP_OK);
+    req.body = NULL;
+    return req;
+}
+
+static void cancel_approval(void)
+{
+    draw(time_ms + 1U);
+    CHECK(brain_surface_handle_tap(155, 327, time_ms + 5U, true, time_ms + 2U));
+    CHECK(!showing);
+    time_ms += 6U;
+}
+
+static void next_tools_and_desk(void)
+{
+    CHECK(!showing);
+    offer();
+    CHECK(showing && s_tool_consent.active && s_tool_consent.spoken_job);
+    cancel_approval();
+    CHECK(device_tool_present_consent(&remember, time_ms));
+    CHECK(showing && s_tool_consent.active && !s_tool_consent.spoken_job);
+    cancel_approval();
+    CHECK(!navigation_busy(time_ms));
+    CHECK(!s_brain_surface.active && !s_brain_surface.local_owned && !s_brain_surface.board_notice);
+    CHECK(paired_surface(false, 1).status == 202 && showing);
+    CHECK(paired_surface(true, 2).status == 202 && !showing);
+    CHECK(submissions == 0);
+}
+
+static void test_notice_case(const char *name)
+{
+    board_receipt();
+    if (!strcmp(name, "preempt")) {
+        /* An approval can borrow the glass before the first result scan. */
+        time_ms = 1030;
+        CHECK(device_tool_present_consent(&remember, time_ms));
+        CHECK(s_tool_consent.active && !strcmp(displayed, "Mock tea order"));
+        CHECK(paired_surface(false, 1).status == 409);
+        offer();
+        board_notice_tick(1035, false);
+        CHECK(s_tool_consent.active && !strcmp(displayed, "Mock tea order") && checkpoints == 0);
+        cancel_approval();
+        board_notice_tick(time_ms, false);
+        CHECK(showing && !strcmp(displayed, "Fixture result") && checkpoints == 0);
+        draw(time_ms + 1U);
+        board_notice_tick(time_ms + 2U, false);
+        CHECK(checkpoints == 1);
+    } else if (!strcmp(name, "seen")) {
+        /* The DMA finished, but the voice loop hasn't sampled it yet. */
+        draw(1010);
+        time_ms = 1030;
+        offer();
+        CHECK(s_tool_consent.active && s_tool_consent.spoken_job);
+        board_notice_tick(1031, false);
+        CHECK(checkpoints == 1 && !s_board_delivery);
+        reset(); /* cold restart: only the fake flash checkpoint survives */
+        board_load_checkpoint();
+        CHECK(s_board_seeded && s_board_checkpoint.sequence == 2U && checkpoints == 1);
+        board_notice_tick(time_ms, false);
+        CHECK(!showing && checkpoints == 1);
+    } else if (!strcmp(name, "paired")) {
+        draw(1010);
+        httpd_req_t present = paired_surface(false, 1);
+        httpd_req_t dismiss = paired_surface(true, 1);
+        CHECK(present.status == 409 && present.reply && strstr(present.reply, "owns panel"));
+        CHECK(dismiss.status == 409 && dismiss.reply && strstr(dismiss.reply, "owns panel"));
+        CHECK(showing && !strcmp(displayed, "Fixture result"));
+        CHECK(start(1020, true, 1015));
+        CHECK(paired_surface(false, 1).status == 202 && showing);
+    } else if (!strcmp(name, "start")) {
+        draw(1010);
+        const uint32_t held_since = 1015; /* finger is down on the old notice */
+        time_ms = 1030;
+        offer();
+        CHECK(s_tool_consent.active && s_tool_consent.spoken_job);
+        CHECK(start(1040, true, held_since) && submissions == 0);
+        draw(1050);
+        CHECK(start(1060, true, held_since) && submissions == 0 && showing);
+        CHECK(start(1065, true, 1045) && submissions == 0 && showing);
+        CHECK(start(1080, true, 1070) && submissions == 1 && !showing);
+    } else {
+        draw(1010);
+        time_ms = 1020;
+        if (!strcmp(name, "tap")) {
+            CHECK(start(time_ms, true, 1015));
+        } else if (!strcmp(name, "panic")) {
+            panic_home_clear_glass();
+        } else if (!strcmp(name, "expiry")) {
+            brain_surface_expire(2000); /* A board receipt does not wall-clock expire. */
+            CHECK(showing && !strcmp(displayed, "Fixture result"));
+            offer();
+            CHECK(s_tool_consent.active);
+            time_ms += SPOKEN_JOB_APPROVAL_MS;
+            brain_surface_expire(time_ms);
+            CHECK(!showing);
+            offer();
+            CHECK(s_tool_consent.active);
+            time_ms += SPOKEN_JOB_APPROVAL_MS;
+            CHECK(start(time_ms, true, time_ms - 10U)); /* expiry at tap dispatch */
+        } else {
+            CHECK(!strcmp(name, "lit"));
+            board_notice_tick(time_ms, false);
+            time_ms = 61009;
+            board_notice_tick(time_ms, false);
+            CHECK(showing);
+            ++time_ms;
+            board_notice_tick(time_ms, false);
+        }
+        board_notice_tick(time_ms, false);
+        CHECK(!showing && checkpoints == 1);
+        next_tools_and_desk();
+    }
+    printf("Notice %s passed (%u checks)\n", name, checks);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2) {
+        test_notice_case(argv[1]);
+        reset();
+        return 0;
+    }
     reset();
     offer();
     CHECK(showing && submissions == 0);
@@ -301,10 +523,6 @@ int main(void)
     reset(); /* reboot loses all pending touch authority */
     CHECK(!start(1020, true, 1019) && submissions == 0);
 
-    const jr_command_t remember = {
-        .tool_name = "remember", .tool_args = "{\"note\":\"Mock tea order\"}",
-        .call_id_text = "remember-1", .session_gen = 5,
-    };
     reset();
     CHECK(device_tool_present_consent(&remember, 1000) && showing);
     draw(1010);
@@ -362,6 +580,9 @@ int main(void)
         CHECK(showing && !strcmp(s_brain_surface.view.body, unavailable[i].glass));
         CHECK(said && strstr(said, unavailable[i].voice));
     }
-    printf("Spoken jobs consent tests passed (%u checks)\n", checks);
+    const char *cases[] = {"tap", "panic", "expiry", "lit", "preempt", "seen", "paired", "start"};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) test_notice_case(cases[i]);
+    reset();
+    printf("Spoken jobs consent and notice tests passed (%u checks)\n", checks);
     return 0;
 }

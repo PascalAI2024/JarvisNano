@@ -18,6 +18,7 @@ import tempfile
 
 
 ADMIT = "static esp_err_t ota_admit_upload("
+DISMISS = "void brain_surface_dismiss_locked("
 EXPIRE = "static void brain_surface_expire_locked("
 REJECTION = "static void ota_admission_error("
 RESTORE = "static void ota_restore_control_state("
@@ -158,7 +159,7 @@ def snapshot(root):
 
 def run(root, out, mutation, raw, hashes, wiring_checks):
     source = raw["main/http_routes.c"].decode("utf-8").replace("\r\n", "\n")
-    helpers = {decl: function(source, decl) for decl in (EXPIRE, ADMIT, REJECTION, RESTORE)}
+    helpers = {decl: function(source, decl) for decl in (DISMISS, EXPIRE, ADMIT, REJECTION, RESTORE)}
     if mutation:
         decl, before, after = MUTATIONS[mutation]
         helpers[decl] = mutate(helpers[decl], before, after)

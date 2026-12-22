@@ -3818,6 +3818,18 @@ static const char *brain_surface_kind_name(jr_display_surface_kind_t kind)
     }
 }
 
+void brain_surface_dismiss_locked(void)
+{
+    /* Observe the last lit scan before dismiss invalidates its token. Unseen
+     * results stay in the board delivery lane, not in the card state. */
+    if (s_brain_surface.board_notice && jr_display_result_visible_since() != 0U) {
+        board_notice_dismissed();
+    }
+    jr_display_surface_dismiss();
+    s_brain_surface = (brain_surface_state_t){0};
+    configASSERT(!jr_display_surface_is_active());
+}
+
 /* Called with s_brain_lock held, including during OTA admission. */
 static void brain_surface_expire_locked(uint32_t now)
 {
@@ -3829,12 +3841,7 @@ static void brain_surface_expire_locked(uint32_t now)
         device_tool_resolve_consent_locked(TOOL_CONSENT_TIMEOUT);
         return;
     }
-    /* Brain state and the glass compositor are one transaction. Keep
-     * the lock order brain -> display everywhere so a newer present
-     * cannot be erased by an older deferred dismiss. */
-    jr_display_surface_dismiss();
-    s_brain_surface.active = false;
-    configASSERT(!jr_display_surface_is_active());
+    brain_surface_dismiss_locked();
 }
 
 void brain_surface_expire(uint32_t now)
@@ -3902,9 +3909,7 @@ bool brain_surface_commit_consent_allow(uint32_t now, uint32_t emitted_ms, uint3
                         sizeof event->session);
                 strlcpy(event->id, s_brain_surface.id, sizeof event->id);
                 strlcpy(event->action_id, action_id, sizeof event->action_id);
-                jr_display_surface_dismiss();
-                s_brain_surface.active = false;
-                configASSERT(!jr_display_surface_is_active());
+                brain_surface_dismiss_locked();
                 committed = true;
             }
         }
@@ -3952,9 +3957,8 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
             if (physical && (!board || (shown && (int32_t)(emitted_ms - shown) >= 0))) {
                 tapped_action = true;
                 tapped_dismiss = true;
-                if (board) board_notice_dismissed();
-                jr_display_surface_dismiss();
-                s_brain_surface.active = false;
+                if (board) board_notice_dismissed(); /* this tap saw the lit scan */
+                brain_surface_dismiss_locked();
             }
         } else if (s_brain_surface.local_owned) {
             if (!physical || (int32_t)(emitted_ms - s_tool_consent.presented_ms) < 0) {
@@ -4003,9 +4007,7 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
                         sizeof event->session);
                 strlcpy(event->id, s_brain_surface.id, sizeof event->id);
                 strlcpy(event->action_id, action_id, sizeof event->action_id);
-                jr_display_surface_dismiss();
-                s_brain_surface.active = false;
-                configASSERT(!jr_display_surface_is_active());
+                brain_surface_dismiss_locked();
             }
         }
     } else if (s_brain_surface.active) {
@@ -4016,14 +4018,11 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
         if (s_brain_surface.local_owned && s_tool_consent.active) {
             device_tool_resolve_consent_locked(TOOL_CONSENT_TIMEOUT);
         } else {
-            jr_display_surface_dismiss();
-            s_brain_surface.active = false;
+            brain_surface_dismiss_locked();
         }
-        configASSERT(!jr_display_surface_is_active());
     } else if (glass_owned) {
         /* Defensive repair for any pre-existing state/glass skew. */
-        jr_display_surface_dismiss();
-        configASSERT(!jr_display_surface_is_active());
+        brain_surface_dismiss_locked();
     }
     xSemaphoreGive(s_brain_lock);
     if (tapped_action) {
@@ -4050,11 +4049,9 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
  * pushed canvas — plus the touch challenge, which consumes taps before
  * cards. A panic-home under any of those visibly did nothing.
  *
- * It also dismissed the brain surface without s_brain_lock and without
- * clearing s_brain_surface.active, the one invariant every other dismiss
- * site keeps (brain state and glass are one transaction, lock order brain ->
- * display). A local consent prompt is resolved as a timeout, i.e. denial —
- * a panic gesture must never count as approval. */
+ * Take the Brain lock before closing its card: clearing just the panel
+ * would strand its owner. A local consent prompt is resolved as a timeout,
+ * i.e. denial — a panic gesture must never count as approval. */
 void panic_home_clear_glass(void)
 {
     demo_stop();
@@ -4064,24 +4061,14 @@ void panic_home_clear_glass(void)
     atomic_store(&s_touch_challenge_restore_ms, 0U);
     (void)jr_display_set_test_pattern(JR_DISPLAY_TEST_OFF);
     jr_display_canvas_clear();
-    if (s_brain_lock != NULL &&
-        xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (s_brain_lock == NULL ||
+        xSemaphoreTake(s_brain_lock, portMAX_DELAY) == pdTRUE) {
         if (s_brain_surface.local_owned && s_tool_consent.active) {
             device_tool_resolve_consent_locked(TOOL_CONSENT_TIMEOUT);
         } else {
-            if (s_brain_surface.board_notice && jr_display_result_visible_since() != 0U) {
-                board_notice_dismissed();
-            }
-            jr_display_surface_dismiss();
-            s_brain_surface.active = false;
+            brain_surface_dismiss_locked();
         }
-        configASSERT(!jr_display_surface_is_active());
-        xSemaphoreGive(s_brain_lock);
-    } else {
-        /* The glass must clear even if the brain is busy; the state skew is
-         * repaired by the next brain_surface_expire() pass. */
-        jr_display_surface_dismiss();
-        ESP_LOGW(TAG, "ui: panic-home cleared glass without brain lock");
+        if (s_brain_lock != NULL) xSemaphoreGive(s_brain_lock);
     }
     jr_display_dismiss_choices();
     jr_display_gist_dismiss();
@@ -4136,8 +4123,7 @@ bool operator_mode_release(uint32_t now, const char *reason,
     atomic_store(&s_companion_audio_last_end, false);
     jr_display_canvas_clear();
     if (s_brain_surface.active && !s_brain_surface.local_owned) {
-        jr_display_surface_dismiss();
-        s_brain_surface.active = false;
+        brain_surface_dismiss_locked();
     }
     const bool privacy_held =
         atomic_load(&s_voice_privacy_paused) || s_flip_muted;
@@ -4653,13 +4639,15 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
         return ESP_OK;
     }
     if (s_brain_surface.local_owned) {
-        /* A paired network client is still not a finger on this panel. Local
-         * write consent cannot be replaced, updated, or dismissed remotely. */
+        /* A paired client cannot replace, update or dismiss a local approval
+         * or board notice. Only the local approval path may take a notice. */
+        const char *reply = s_brain_surface.board_notice
+            ? "{\"ok\":false,\"error\":\"board notice owns panel\"}"
+            : "{\"ok\":false,\"error\":\"physical consent owns panel\"}";
         xSemaphoreGive(s_brain_lock);
         httpd_resp_set_status(req, "409 Conflict");
         httpd_resp_set_type(req, "application/json");
-        httpd_resp_sendstr(req,
-            "{\"ok\":false,\"error\":\"physical consent owns panel\"}");
+        httpd_resp_sendstr(req, reply);
         return ESP_OK;
     }
     /* Reactions are decorative. Even a sequence-valid present must not
@@ -4706,7 +4694,7 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
     if (present) {
         surface_err = jr_display_surface_present(&next.view);
     } else {
-        jr_display_surface_dismiss();
+        brain_surface_dismiss_locked();
     }
     if (surface_err != ESP_OK) {
         xSemaphoreGive(s_brain_lock);
@@ -4723,8 +4711,6 @@ static esp_err_t brain_inbox_handler(httpd_req_t *req)
          strcmp(s_brain_surface.view.title, next.view.title) != 0);
     if (present) {
         s_brain_surface = next;
-    } else {
-        s_brain_surface.active = false;
     }
     configASSERT(s_brain_surface.active == jr_display_surface_is_active());
     uint32_t next_seq = s_brain_inbox_seq_hwm + 1U;
@@ -4773,9 +4759,7 @@ static esp_err_t brain_outbox_handler(httpd_req_t *req)
     s_brain_last_seen_ms = now;
     if (s_brain_surface.active && !s_brain_surface.local_owned &&
         (int32_t)(now - s_brain_surface.expires_ms) >= 0) {
-        jr_display_surface_dismiss();
-        s_brain_surface.active = false;
-        configASSERT(!jr_display_surface_is_active());
+        brain_surface_dismiss_locked();
     }
     surface = s_brain_surface;
     latest = s_brain_event_seq;
@@ -4887,9 +4871,7 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
         xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         if (s_brain_surface.active && !s_brain_surface.local_owned &&
             (int32_t)(now - s_brain_surface.expires_ms) >= 0) {
-            jr_display_surface_dismiss();
-            s_brain_surface.active = false;
-            configASSERT(!jr_display_surface_is_active());
+            brain_surface_dismiss_locked();
         }
         brain_surface = s_brain_surface;
         brain_inbox_next = s_brain_inbox_seq_hwm + 1U;

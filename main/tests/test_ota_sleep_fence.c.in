@@ -25,7 +25,8 @@ static _Atomic bool s_ota_active, s_voice_privacy_paused;
 static _Atomic uint32_t s_operator_lease_until_ms;
 static _Atomic int s_voice_control_request;
 static unsigned checks, failures;
-static struct { bool active, local_owned, board_notice; uint32_t expires_ms; } s_brain_surface;
+typedef struct { bool active, local_owned, board_notice; uint32_t expires_ms; } brain_surface_state_t;
+static brain_surface_state_t s_brain_surface;
 static struct { bool active; } s_tool_consent;
 typedef struct { const char *status, *type, *body; } httpd_req_t;
 #define CHECK(expression) do { ++checks; if (!(expression)) { ++failures; \
@@ -135,6 +136,8 @@ static int64_t esp_timer_get_time(void)
 #define configASSERT CHECK
 static bool jr_display_surface_is_active(void) { return fake.card; }
 static bool jr_display_choices_active(void) { return fake.ask; }
+static uint32_t jr_display_result_visible_since(void) { return 0; }
+static void board_notice_dismissed(void) { CHECK(false); }
 static void jr_display_surface_dismiss(void)
 {
     CHECK(fake.holder == HOLDER_HELPER);

@@ -547,6 +547,7 @@ static void board_clear_delivery(void)
 {
     free(s_board_delivery);
     s_board_delivery = NULL;
+    atomic_store(&s_board_dismissed, false);
     s_board_visible_since = s_board_sample_ms = s_board_lit_ms = 0U;
 }
 
@@ -570,13 +571,14 @@ static void board_notice_tick(uint32_t now, bool resting)
 {
     board_delivery_t *delivery = s_board_delivery;
     if (delivery == NULL || board_text_pending()) return;
-    if (atomic_exchange(&s_board_dismissed, false)) {
-        board_delivered();  /* dismissal required a completed lit scan */
+    if (s_brain_lock == NULL || xSemaphoreTake(s_brain_lock, 0) != pdTRUE) return;
+    const bool owns = s_brain_surface.active && s_brain_surface.board_notice;
+    if (!owns && (delivery->announced || atomic_load(&s_board_dismissed))) {
+        xSemaphoreGive(s_brain_lock);
+        board_delivered(); /* the lit scan was sampled here or by the close */
         board_clear_delivery();
         return;
     }
-    if (s_brain_lock == NULL || xSemaphoreTake(s_brain_lock, 0) != pdTRUE) return;
-    const bool owns = s_brain_surface.active && s_brain_surface.board_notice;
     if (owns) {
         const uint32_t started = jr_display_result_visible_since();
         const uint32_t visible = (int32_t)(now - started) >= 0 ? started : 0U;
@@ -587,10 +589,7 @@ static void board_notice_tick(uint32_t now, bool resting)
         }
         s_board_visible_since = visible;
         const bool expired = s_board_lit_ms >= BOARD_LIT_RECEIPT_MS;
-        if (expired) {
-            jr_display_surface_dismiss();
-            s_brain_surface.active = false;
-        }
+        if (expired) brain_surface_dismiss_locked();
         xSemaphoreGive(s_brain_lock);
         if (visible != 0U) board_delivered();
         if (expired) board_clear_delivery();
@@ -2841,12 +2840,9 @@ void device_tool_resolve_consent_locked(tool_consent_outcome_t outcome)
         atomic_fetch_add(&s_tool_diag.consent_cancelled, 1U);
     }
 
-    jr_display_surface_dismiss();
-    s_brain_surface.active = false;
-    s_brain_surface.local_owned = false;
+    brain_surface_dismiss_locked();
     secure_zero(&s_tool_consent, sizeof(s_tool_consent));
     atomic_store(&s_tool_diag.consent_active, false);
-    configASSERT(!jr_display_surface_is_active());
 }
 
 /* cJSON exposes decoded strings as NUL-terminated bytes. Reject an embedded
@@ -2900,7 +2896,8 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
     }
     const bool updating = atomic_load(&s_ota_active) ||
                           (spoken && jr_display_update_visible());
-    if (updating || s_tool_consent.active || s_brain_surface.local_owned) {
+    if (updating || s_tool_consent.active ||
+        (s_brain_surface.local_owned && !s_brain_surface.board_notice)) {
         xSemaphoreGive(s_brain_lock);
         device_tool_queue_error(
             cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
@@ -2929,11 +2926,10 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
         return true;
     }
 
-    /* Security prompts outrank optional Desk cards. Preemption is atomic under
-     * the same Brain -> display lock order used by remote present/dismiss. */
+    /* Approvals outrank Desk cards and board notices. Close the old scan under
+     * the same lock before publishing a fresh approval and its touch token. */
     if (s_brain_surface.active || jr_display_surface_is_active()) {
-        jr_display_surface_dismiss();
-        s_brain_surface.active = false;
+        brain_surface_dismiss_locked();
     }
     brain_surface_state_t surface = {0};
     surface.active = true;

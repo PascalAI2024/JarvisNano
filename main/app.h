@@ -590,6 +590,8 @@ int touch_sector_from_point(uint16_t x, uint16_t y);
 void secure_zero(void *ptr, size_t size);
 bool brain_render_text_safe(const char *value, size_t capacity,
                                    bool allow_space);
+/* Retire the compositor and the Brain card together with s_brain_lock held. */
+void brain_surface_dismiss_locked(void);
 void brain_surface_expire(uint32_t now);
 bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
                                      bool physical, uint32_t emitted_ms);
