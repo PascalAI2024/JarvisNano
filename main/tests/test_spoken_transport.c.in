@@ -1,0 +1,155 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cJSON.h"
+#include "jr_tools/jr_tools.h"
+
+#define ESP_OK 0
+#define HTTP_METHOD_POST 1
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+#define JR_CFG_MCP_URL_CAP 256
+#define JR_CFG_MCP_KEY_CAP 256
+#define JR_TOOLS_HTTP_TIMEOUT_MS 35000
+#define JR_TOOLS_HTTP_BODY_CAP  32768U
+#define JR_TOOLS_HTTP_BODY_CAP_FALLBACK 8192U
+#define ESP_LOGI(...) ((void)0)
+#define esp_crt_bundle_attach NULL
+
+typedef struct {
+    const char *url;
+    int method;
+    void *crt_bundle_attach;
+    int timeout_ms, disable_auto_redirect, keep_alive_enable, keep_alive_idle;
+    int keep_alive_interval, keep_alive_count, buffer_size, buffer_size_tx;
+} esp_http_client_config_t;
+typedef int *esp_http_client_handle_t;
+__OWNED_JOB__
+
+static unsigned checks, attempts, timeouts;
+static size_t written;
+static bool typed, done;
+static int socket_fixture;
+static esp_http_client_handle_t s_mcp_client;
+static uint32_t s_mcp_client_gen;
+static int64_t s_mcp_client_last_used_us;
+static const char *response, *endpoint;
+static char requests[2][4096];
+
+#define CHECK(c) do { ++checks; if (!(c)) { \
+    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); \
+} } while (0)
+static void secure_zero(void *p, size_t len) { memset(p, 0, len); }
+static int64_t esp_timer_get_time(void) { return 1; }
+static void mcp_client_maybe_expire(void) {}
+static void mcp_client_close(void) { s_mcp_client = NULL; }
+static void *heap_caps_malloc(size_t n, unsigned flags) { (void)flags; return malloc(n); }
+static void note_oversize(const char *tool, const char *args, int64_t h, size_t n,
+                          size_t cap, jr_tool_result_t *r)
+{ (void)tool; (void)args; (void)h; (void)n; (void)cap; (void)r; CHECK(false); }
+static bool response_from_mcp(const char *body, jr_tool_result_t *r)
+{ (void)body; (void)r; CHECK(false); return false; }
+static bool snapshot_config(char *url, size_t url_cap, char *key, size_t key_cap, uint32_t *gen)
+{
+    strlcpy(url, endpoint, url_cap);
+    strlcpy(key, "test-only", key_cap);
+    *gen = 7;
+    return true;
+}
+static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *cfg)
+{
+    CHECK(!typed && !strcmp(cfg->url, endpoint) && cfg->disable_auto_redirect);
+    return &socket_fixture;
+}
+static esp_err_t esp_http_client_set_header(esp_http_client_handle_t h, const char *key, const char *value)
+{ (void)h; (void)key; (void)value; return ESP_OK; }
+static esp_err_t esp_http_client_open(esp_http_client_handle_t h, int n)
+{
+    (void)h;
+    CHECK(attempts < 2 && n > 0 && n < (int)sizeof requests[0]);
+    ++attempts;
+    written = 0;
+    done = false;
+    return ESP_OK;
+}
+static int esp_http_client_write(esp_http_client_handle_t h, const char *body, int n)
+{
+    (void)h;
+    memcpy(requests[attempts - 1] + written, body, (size_t)n);
+    written += (size_t)n;
+    requests[attempts - 1][written] = '\0';
+    return n;
+}
+static int64_t esp_http_client_fetch_headers(esp_http_client_handle_t h)
+{
+    (void)h;
+    CHECK(written > 0); /* Timeout happens after the complete request was sent. */
+    return attempts <= timeouts ? -1 : (int64_t)strlen(response);
+}
+static int esp_http_client_get_status_code(esp_http_client_handle_t h)
+{ (void)h; return attempts <= timeouts ? 0 : 200; }
+static int esp_http_client_read(esp_http_client_handle_t h, char *out, size_t cap)
+{
+    (void)h;
+    const size_t len = strlen(response);
+    CHECK(!done && cap >= len);
+    memcpy(out, response, len);
+    done = true;
+    return (int)len;
+}
+static bool esp_http_client_is_complete_data_received(esp_http_client_handle_t h)
+{ (void)h; return done; }
+
+__PRODUCTION__
+
+int main(void)
+{
+    static const owned_job_t job = {
+        .name = "delegate_task", .spoken_approved = true,
+        .spoken = { .goal = "Compare two fixture plans.", .work_item_id = "nano-test-1",
+                    .project_id = "fixture-board", .config_gen = 7 },
+    };
+    char code[4096];
+    jr_tool_result_t result = {0};
+    endpoint = "https://gateway.example/act";
+    response = "{\"result\":{\"id\":\"nano-test-1\",\"status\":\"queued\"}}";
+    timeouts = 1;
+    CHECK(post_tool(&job, code, sizeof code, NULL, &result) == JR_TOOL_STATUS_OK);
+    CHECK(attempts == 2 && strcmp(requests[0], requests[1]) == 0);
+    cJSON *request = cJSON_Parse(requests[0]);
+    const cJSON *program = cJSON_GetObjectItemCaseSensitive(request, "code");
+    CHECK(cJSON_IsString(program) && strstr(program->valuestring, "nano-test-1") &&
+          strstr(program->valuestring, "workItemId:id"));
+    cJSON_Delete(request);
+    CHECK(strstr(result.response_json, "nano-test-1"));
+
+    attempts = 0;
+    timeouts = 2;
+    CHECK(post_tool(&job, code, sizeof code, NULL, &result) == JR_TOOL_STATUS_NETWORK_ERROR);
+    CHECK(attempts == 2);
+
+    const struct { const char *body; jr_tool_status_t status; } replies[] = {
+        {"{\"state\":\"unknown_project\"}", JR_TOOL_STATUS_BOARD_NOT_FOUND},
+        {"{\"result\":{\"state\":\"archived_project\"}}", JR_TOOL_STATUS_BOARD_ARCHIVED},
+        {"{\"result\":{\"state\":\"unreachable\"}}", JR_TOOL_STATUS_BOARD_UNREACHABLE},
+        {"{\"result\":{\"id\":\"other\",\"status\":\"queued\"}}", JR_TOOL_STATUS_BAD_RESPONSE},
+    };
+    timeouts = 0;
+    for (unsigned i = 0; i < sizeof replies / sizeof replies[0]; ++i) {
+        attempts = 0;
+        response = replies[i].body;
+        CHECK(post_tool(&job, code, sizeof code, NULL, &result) == replies[i].status);
+        CHECK(attempts == 1);
+    }
+    endpoint = "https://gateway.example/device/v1/invoke";
+    typed = true;
+    attempts = 0;
+    CHECK(post_tool(&job, code, sizeof code, NULL, &result) == JR_TOOL_STATUS_UNAVAILABLE);
+    const owned_job_t poll = { .name = "board_poll", .args_json = "{\"cursor\":\"seed\"}" };
+    CHECK(post_tool(&poll, code, sizeof code, NULL, &result) == JR_TOOL_STATUS_UNAVAILABLE);
+    CHECK(attempts == 0);
+    printf("Spoken job transport passed (%u checks)\n", checks);
+    return 0;
+}

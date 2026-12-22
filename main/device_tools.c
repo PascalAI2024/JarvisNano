@@ -353,11 +353,14 @@ static void device_gateway_note_result(jr_tool_status_t status)
 {
     switch (status) {
     case JR_TOOL_STATUS_NETWORK_ERROR:
+    case JR_TOOL_STATUS_BOARD_UNREACHABLE:
         jr_gateway_note(&s_gateway, false);
         break;
     case JR_TOOL_STATUS_OK:
     case JR_TOOL_STATUS_HTTP_ERROR:
     case JR_TOOL_STATUS_BAD_RESPONSE:
+    case JR_TOOL_STATUS_BOARD_NOT_FOUND:
+    case JR_TOOL_STATUS_BOARD_ARCHIVED:
         jr_gateway_note(&s_gateway, true);
         break;
     default:
@@ -2573,6 +2576,18 @@ static const spoken_job_notice_t kJobOffline = {
     "JOB FAILED", "BOARD UNREACHABLE",
     "Tell Sir the board could not be reached."
 };
+static const spoken_job_notice_t kJobUnknownProject = {
+    "JOB FAILED", "BOARD PROJECT NOT FOUND",
+    "Tell Sir the configured board project does not exist."
+};
+static const spoken_job_notice_t kJobArchivedProject = {
+    "JOB FAILED", "BOARD PROJECT ARCHIVED",
+    "Tell Sir the configured board project is archived."
+};
+static const spoken_job_notice_t kJobNoRoute = {
+    "JOB FAILED", "BOARD ROUTE UNSUPPORTED",
+    "Tell Sir this gateway route does not support creating spoken jobs."
+};
 static const spoken_job_notice_t kJobCancelled = { "JOB CANCELLED", "NOT SENT", NULL };
 static const spoken_job_notice_t kJobTimedOut = { "START TIMED OUT", "JOB NOT SENT", NULL };
 static const spoken_job_notice_t kJobUpdating = { "JOB NOT SENT", "UPDATE IN PROGRESS", NULL };
@@ -2630,8 +2645,15 @@ static void device_spoken_job_result(jr_app_t *a, const jr_tool_result_t *result
         if (cJSON_IsString(id) && id->valuestring[0] != '\0') notice = &kJobQueued;
         cJSON_Delete(root);
     } else if (result->status == JR_TOOL_STATUS_NETWORK_ERROR ||
-               result->status == JR_TOOL_STATUS_NOT_CONFIGURED) {
+               result->status == JR_TOOL_STATUS_NOT_CONFIGURED ||
+               result->status == JR_TOOL_STATUS_BOARD_UNREACHABLE) {
         notice = &kJobOffline;
+    } else if (result->status == JR_TOOL_STATUS_BOARD_NOT_FOUND) {
+        notice = &kJobUnknownProject;
+    } else if (result->status == JR_TOOL_STATUS_BOARD_ARCHIVED) {
+        notice = &kJobArchivedProject;
+    } else if (result->status == JR_TOOL_STATUS_UNAVAILABLE) {
+        notice = &kJobNoRoute;
     }
     atomic_store(&s_job_notice, notice);
     if (device_job_voice_open(a) &&

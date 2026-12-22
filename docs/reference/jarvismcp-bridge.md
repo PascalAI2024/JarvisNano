@@ -45,12 +45,16 @@ by `components/jr_tools/host/test_templates.c`), as of 2026-09-02:
 - `remember` — one append-only capture event, 200 characters
 - `current_time` — the owner's zone unless one is given
 - `search_tools` — eight compact matches with the three basics pinned
-- `execute_tool` — one allowlisted `service.method` with JSON args; the
-  device refuses `delete*/remove*/destroy*/purge*/wipe*/archive*` names
-- `delegate_task` — one work item on the paired board; returns `{id, title,
-  status}`
-- `delegated_tasks` — six items, newest first, 60 of title, 120 of result
-- device-owned, never declared to the model: `weather_glance`, `board_poll`.
+- `execute_tool` — one allowlisted `service.method` with JSON args; board
+  access is restricted to eight exact read methods.
+- `delegate_task` — displays up to 120 characters and waits for a physical
+  START tap. The approved request uses a device-generated work item ID
+  that stays the same across a transport retry. Queue creation and
+  bounded outcome polling use the fixed program on a provisioned `/act`
+  endpoint; the typed route fails closed for those operations.
+- `delegated_tasks` — six items, newest first, 60 of title, 120 of result.
+- Device-owned, never declared to the model: `weather_glance`, `board_poll`.
+  The latter reads completed and blocked outcomes, never changes the board.
   Since 2026-11-09 `weather_glance` bypasses the gateway: the worker GETs
   Open-Meteo directly (`jr_weather.h`, no key) and projects the body on the
   device; its gateway template in `jr_tools_templates.c` is now unused by the

@@ -46,7 +46,7 @@ knowledge on demand rather than carrying the company vault on-device.
 4. **Self-heal loop** — future: diagnose from counters/log receipts, apply a
    bounded config repair, or schedule a signed OTA.
 
-## Hands elsewhere: the delegation loop (2026-09-02)
+## Hands elsewhere: spoken jobs
 
 The Nano drafts a job only when asked for background work. It shows the exact
 job on the glass. The model gets “waiting for your tap,” not a queue receipt.

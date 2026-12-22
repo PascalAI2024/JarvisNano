@@ -234,6 +234,12 @@ static void set_error_json(jr_tool_result_t *result, jr_tool_status_t status)
         break;
     case JR_TOOL_STATUS_RATE_LIMITED:
         code = "rate_limited"; message = "Tool is cooling down"; break;
+    case JR_TOOL_STATUS_BOARD_UNREACHABLE:
+        code = "board_unreachable"; message = "The board could not be reached"; break;
+    case JR_TOOL_STATUS_BOARD_NOT_FOUND:
+        code = "board_not_found"; message = "The configured board project does not exist"; break;
+    case JR_TOOL_STATUS_BOARD_ARCHIVED:
+        code = "board_archived"; message = "The configured board project is archived"; break;
     case JR_TOOL_STATUS_INTERNAL_ERROR:
     case JR_TOOL_STATUS_OK:
     default:
@@ -431,13 +437,20 @@ static jr_tool_status_t receive_mcp_body(char *raw, size_t len,
     if (payload == NULL) payload = root;
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(payload, "id");
     const cJSON *status = cJSON_GetObjectItemCaseSensitive(payload, "status");
-    const bool queued = cJSON_IsString(id) && strcmp(id->valuestring, work_item_id) == 0 &&
-        cJSON_IsString(status) && strcmp(status->valuestring, "queued") == 0 &&
-        !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "ok")) &&
+    const cJSON *state = cJSON_GetObjectItemCaseSensitive(payload, "state");
+    const bool valid = !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "ok")) &&
         !cJSON_GetObjectItemCaseSensitive(root, "error") &&
         !cJSON_GetObjectItemCaseSensitive(payload, "error");
+    const bool queued = valid && cJSON_IsString(id) && strcmp(id->valuestring, work_item_id) == 0 &&
+        cJSON_IsString(status) && strcmp(status->valuestring, "queued") == 0;
+    jr_tool_status_t failure = JR_TOOL_STATUS_BAD_RESPONSE;
+    if (valid && cJSON_IsString(state)) {
+        if (strcmp(state->valuestring, "unreachable") == 0) failure = JR_TOOL_STATUS_BOARD_UNREACHABLE;
+        else if (strcmp(state->valuestring, "unknown_project") == 0) failure = JR_TOOL_STATUS_BOARD_NOT_FOUND;
+        else if (strcmp(state->valuestring, "archived_project") == 0) failure = JR_TOOL_STATUS_BOARD_ARCHIVED;
+    }
     cJSON_Delete(root);
-    if (!queued) return JR_TOOL_STATUS_BAD_RESPONSE;
+    if (!queued) return failure;
     (void)snprintf(result->response_json, sizeof result->response_json,
                    "{\"result\":{\"id\":\"%s\",\"status\":\"queued\"}}", work_item_id);
     return JR_TOOL_STATUS_OK;
@@ -1349,6 +1362,9 @@ const char *jr_tools_status_name(jr_tool_status_t status)
         [JR_TOOL_STATUS_INTERNAL_ERROR] = "internal_error",
         [JR_TOOL_STATUS_UNAVAILABLE] = "unavailable",
         [JR_TOOL_STATUS_RATE_LIMITED] = "rate_limited",
+        [JR_TOOL_STATUS_BOARD_UNREACHABLE] = "board_unreachable",
+        [JR_TOOL_STATUS_BOARD_NOT_FOUND] = "board_not_found",
+        [JR_TOOL_STATUS_BOARD_ARCHIVED] = "board_archived",
     };
     return status >= 0 && (size_t)status < sizeof(names) / sizeof(names[0]) &&
            names[status] != NULL ? names[status] : "unknown";

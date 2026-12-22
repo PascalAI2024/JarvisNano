@@ -338,6 +338,19 @@ int main(void)
     device_job_notice_tick(1200);
     CHECK(said && strstr(said, "could not be reached"));
     CHECK(showing && !strcmp(s_brain_surface.view.title, "JOB FAILED"));
+    const struct { jr_tool_status_t status; const char *glass, *voice; } unavailable[] = {
+        { JR_TOOL_STATUS_BOARD_NOT_FOUND, "BOARD PROJECT NOT FOUND", "does not exist" },
+        { JR_TOOL_STATUS_BOARD_ARCHIVED, "BOARD PROJECT ARCHIVED", "is archived" },
+        { JR_TOOL_STATUS_BOARD_UNREACHABLE, "BOARD UNREACHABLE", "could not be reached" },
+    };
+    for (size_t i = 0; i < sizeof unavailable / sizeof unavailable[0]; ++i) {
+        reset();
+        const jr_tool_result_t result = { .status = unavailable[i].status, .session_gen = 5 };
+        device_spoken_job_result(&app, &result);
+        device_job_notice_tick(1200);
+        CHECK(showing && !strcmp(s_brain_surface.view.body, unavailable[i].glass));
+        CHECK(said && strstr(said, unavailable[i].voice));
+    }
     printf("Spoken jobs consent tests passed (%u checks)\n", checks);
     return 0;
 }

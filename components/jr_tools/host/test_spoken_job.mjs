@@ -29,7 +29,11 @@ try {
 
   const calls = [];
   const items = new Map();
-  const jarvis = { coordination: { async createWorkItem(input) {
+  const active = [{ id: projectId, archivedAt: null, lifecycleState: "active" }];
+  function gateway(createWorkItem, listProjects = () => active) {
+    return { coordination: { createWorkItem, listProjects } };
+  }
+  const jarvis = gateway(async input => {
     calls.push(structuredClone(input));
     const { requestId, workItemId, title, description } = input;
     assert.equal(requestId, id);
@@ -38,11 +42,16 @@ try {
     assert.equal(title, Array.from(goal).slice(0, 80).join(""));
     assert.equal(description, goal + footer);
     if (items.has(workItemId)) return items.get(workItemId);
-    items.set(workItemId, { id: workItemId, status: "open" });
-    throw new Error("timed out after committing");
-  } } };
+    const item = { id: workItemId, status: "open" };
+    items.set(workItemId, item);
+    return item;
+  });
   const approved = build(goal);
-  await assert.rejects(approved(jarvis), /timed out after committing/);
+  const requestWithLostResponse = async () => {
+    await approved(jarvis);
+    throw new Error("timed out after committing");
+  };
+  await assert.rejects(requestWithLostResponse(), /timed out after committing/);
   assert.deepEqual(await approved(jarvis), { id, status: "queued" });
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0], calls[1]);
@@ -50,18 +59,40 @@ try {
 
   // An HTTP 200 with a gateway error or no matching id cannot confirm a job.
   for (const bad of [undefined, { error: "rejected" }, { status: "open" }, { id: "other" }]) {
-    const response = await approved({ coordination: { createWorkItem: () => bad } });
+    const response = await approved(gateway(() => bad));
     assert.equal(response.status, undefined);
     assert.equal(response.id, undefined);
   }
 
+  for (const [state, projects] of [
+    ["unknown_project", [{ id: "other-fixture" }]],
+    ["archived_project", [{ id: projectId, archivedAt: "2026-01-01T00:00:00Z" }]],
+    ["unreachable", null],
+  ]) {
+    let writes = 0;
+    const noWrite = gateway(() => { ++writes; }, () => projects);
+    assert.deepEqual(await approved(noWrite), { state });
+    assert.equal(writes, 0, "no create on an unavailable project");
+  }
+
+  // The project could be removed or archived between checking and creating.
+  // Cover both a gateway exception and an error-shaped return using stubs only.
+  let states = 0;
+  const disappeared = gateway(() => { throw new Error("project does not exist"); },
+    () => states++ === 0 ? active : []);
+  assert.deepEqual(await approved(disappeared), { state: "unknown_project" });
+  states = 0;
+  const archived = gateway(() => ({ error: { code: "project_archived" } }),
+    () => states++ === 0 ? active : [{ id: projectId, lifecycleState: "archived" }]);
+  assert.deepEqual(await approved(archived), { state: "archived_project" });
+
   // The builder's first-80 operation is by code point, not UTF-16 unit.
   // The glass independently rejects unsupported (including astral) glyphs.
   const astral = "x".repeat(79) + "😀" + "trailing";
-  await build(astral)({ coordination: { createWorkItem(input) {
+  await build(astral)(gateway(input => {
     assert.equal(input.title, "x".repeat(79) + "😀");
     return { id };
-  } } });
+  }));
   console.log("spoken job program preserves the approved text and retry input");
 } finally {
   rmSync(scratch, { recursive: true, force: true });

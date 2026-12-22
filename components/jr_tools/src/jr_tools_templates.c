@@ -300,14 +300,21 @@ jr_tool_template_status_t jr_tools_build_spoken_job_code(const char *project_id,
     /* The input, including the identity tuple, stays the same even if a
      * retry crosses midnight. Both ids are fixed before the first POST. */
     const int n = snprintf(out, out_cap,
-        "const g=%s,id=\"%s\";"
-        "const r=await jarvis.coordination.createWorkItem({projectId:\"%s\","
+        "const g=%s,id=\"%s\",projectId=\"%s\",C=jarvis.coordination;"
+        "const unavailable=async()=>{try{"
+        "const a=await C.listProjects({includeArchived:true});"
+        "if(!Array.isArray(a))return \"unreachable\";"
+        "const p=a.find(x=>x.id===projectId);"
+        "return !p?\"unknown_project\":p.archivedAt||p.lifecycleState===\"archived\"?\"archived_project\":\"\";"
+        "}catch(e){return \"unreachable\"}};"
+        "const state=await unavailable();if(state)return {state};"
+        "let r;try{r=await C.createWorkItem({projectId,"
         "title:g.match(/^.{1,80}/su)[0],"
         "description:g+\"\\n\\nAsked by voice on the JarvisNano and started by a tap on the device.\","
         "priority:\"normal\",workItemId:id,requestId:id,"
-        "identity:{runtime:\"pi\",agentId:\"jarvisnano\",hostId:\"jarvisnano\",sessionId:id}});"
+        "identity:{runtime:\"pi\",agentId:\"jarvisnano\",hostId:\"jarvisnano\",sessionId:id}})}catch(e){}"
         "return r&&!r.error&&(r.id===id||r.workItemId===id)"
-        "?{id,status:\"queued\"}:{error:\"Work item was not acknowledged\"};",
+        "?{id,status:\"queued\"}:{state:(await unavailable())||\"not_confirmed\"};",
         goal_json, work_item_id, project_id);
     free(goal_json);
     if (n < 0 || (size_t)n >= out_cap) {
