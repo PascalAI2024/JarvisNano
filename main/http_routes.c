@@ -3858,6 +3858,7 @@ bool brain_surface_is_consent_active(void)
     const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     const bool active = s_brain_surface.active &&
         (int32_t)(now - s_brain_surface.expires_ms) < 0 &&
+        !(s_brain_surface.local_owned && s_tool_consent.spoken_job) &&
         s_brain_surface.view.kind == JR_DISPLAY_SURFACE_CONSENT &&
         s_brain_surface.view.action_count == 2U;
     xSemaphoreGive(s_brain_lock);
@@ -3876,6 +3877,7 @@ bool brain_surface_commit_consent_allow(uint32_t now, uint32_t emitted_ms, uint3
     bool committed = false;
     if (token && token == jr_display_consent_token(emitted_ms) &&
         s_brain_surface.active &&
+        !(s_brain_surface.local_owned && s_tool_consent.spoken_job) &&
         (int32_t)(now - s_brain_surface.expires_ms) < 0 &&
         s_brain_surface.view.kind == JR_DISPLAY_SURFACE_CONSENT &&
         s_brain_surface.view.action_count == 2U) {
@@ -3943,7 +3945,14 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
             xSemaphoreGive(s_brain_lock);
             return true;
         }
-        if (s_brain_surface.local_owned) {
+        if (s_brain_surface.local_notice) {
+            if (physical) {
+                tapped_action = true;
+                tapped_dismiss = true;
+                jr_display_surface_dismiss();
+                s_brain_surface.active = false;
+            }
+        } else if (s_brain_surface.local_owned) {
             if (!physical || (int32_t)(emitted_ms - s_tool_consent.presented_ms) < 0) {
                 ESP_LOGW(TAG, "consent ignored non-physical/stale tap");
                 xSemaphoreGive(s_brain_lock);
@@ -3954,8 +3963,13 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
                 tapped_dismiss = true;
                 device_tool_resolve_consent_locked(TOOL_CONSENT_DENY);
             } else if (action_index == 1) {
-                /* Glass 3.7: destructive ALLOW requires a 0.8s deliberate hold. */
-                consent_hold_hint = true;
+                if (s_tool_consent.spoken_job) {
+                    tapped_action = true;
+                    device_tool_resolve_consent_locked(TOOL_CONSENT_ALLOW);
+                } else {
+                    /* Destructive memory ALLOW still requires a 0.8 s hold. */
+                    consent_hold_hint = true;
+                }
             }
         } else {
             uint8_t count = s_brain_surface.view.action_count;

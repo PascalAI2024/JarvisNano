@@ -130,10 +130,9 @@ const glass_glyph_t *glass_font_glyph(glass_font_id_t font, uint32_t cp)
         return NULL;
     }
     const glass_font_t *f = &glass_fonts[font];
-    if (cp >= 'a' && cp <= 'z') {
-        cp -= 'a' - 'A';
-    } else if (cp == '*') {
-        cp = GLASS_DEGREE_CP;
+    if (font != GLASS_FONT_JOB) {
+        if (cp >= 'a' && cp <= 'z') cp -= 'a' - 'A';
+        else if (cp == '*') cp = GLASS_DEGREE_CP;
     }
     if (cp - GLYPH_LUT_FIRST < GLYPH_LUT_N) {
 #ifdef ESP_PLATFORM

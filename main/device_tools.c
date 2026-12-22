@@ -10,6 +10,8 @@
 #include "app.h"
 #include "jr_ports/expression.h"
 
+#include <inttypes.h>
+
 static const char *TAG = "jarvis_v5";
 
 
@@ -2418,6 +2420,93 @@ void device_tool_queue_local_error(const jr_command_t *cmd,
                             cmd->session_gen, status, code, message);
 }
 
+typedef struct {
+    const char *title;
+    const char *body;
+    const char *say;
+} spoken_job_notice_t;
+
+static const spoken_job_notice_t kJobQueued = {
+    "JOB QUEUED", "AN AGENT CAN PICK IT UP",
+    "Tell Sir the job is queued, but an agent has not started it yet."
+};
+static const spoken_job_notice_t kJobFailed = {
+    "JOB FAILED", "BOARD DID NOT CONFIRM",
+    "Tell Sir the board did not confirm the job was queued."
+};
+static const spoken_job_notice_t kJobOffline = {
+    "JOB FAILED", "BOARD UNREACHABLE",
+    "Tell Sir the board could not be reached."
+};
+static const spoken_job_notice_t kJobCancelled = { "JOB CANCELLED", "NOT SENT", NULL };
+static const spoken_job_notice_t kJobTimedOut = { "START TIMED OUT", "JOB NOT SENT", NULL };
+static const spoken_job_notice_t kJobUpdating = { "JOB NOT SENT", "UPDATE IN PROGRESS", NULL };
+static _Atomic(const spoken_job_notice_t *) s_job_notice;
+static uint32_t s_job_submit_failed_gen; /* set only by the voice task's physical START */
+
+static bool device_job_voice_open(jr_app_t *a)
+{
+    const jr_state_t p = jr_orch_phase(&a->orch);
+    return !atomic_load(&s_voice_privacy_paused) && !atomic_load(&s_flip_muted) &&
+        (p == JR_ST_LISTENING || p == JR_ST_THINKING ||
+         p == JR_ST_SPEAKING || p == JR_ST_ASKING);
+}
+
+/* Caller owns the Brain mutex. A local receipt is never a remote outbox action. */
+static bool device_show_job_notice_locked(const char *title, const char *body,
+                                          uint32_t expires_ms)
+{
+    brain_surface_state_t surface = {
+        .active = true,
+        .local_notice = true,
+        .expires_ms = expires_ms,
+        .view.kind = JR_DISPLAY_SURFACE_RESULT,
+    };
+    strlcpy(surface.view.title, title, sizeof surface.view.title);
+    strlcpy(surface.view.body, body, sizeof surface.view.body);
+    if (jr_display_surface_present(&surface.view) != ESP_OK) {
+        return false;
+    }
+    s_brain_surface = surface;
+    return true;
+}
+
+static void device_job_notice_tick(uint32_t now)
+{
+    const spoken_job_notice_t *notice = atomic_load(&s_job_notice);
+    if (notice == NULL || s_brain_lock == NULL ||
+        xSemaphoreTake(s_brain_lock, 0) != pdTRUE) return;
+    if (!s_brain_surface.active && !atomic_load(&s_ota_active) &&
+        jr_display_panel_is_on() &&
+        device_show_job_notice_locked(notice->title, notice->body, now + 15000U)) {
+        (void)atomic_compare_exchange_strong(&s_job_notice, &notice, NULL);
+    }
+    xSemaphoreGive(s_brain_lock);
+}
+
+static void device_spoken_job_result(jr_app_t *a, const jr_tool_result_t *result)
+{
+    const spoken_job_notice_t *notice = &kJobFailed;
+    if (result->status == JR_TOOL_STATUS_OK) {
+        cJSON *root = cJSON_Parse(result->response_json);
+        const cJSON *body = cJSON_GetObjectItemCaseSensitive(root, "result");
+        if (body == NULL) body = root;
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(body, "id");
+        if (cJSON_IsString(id) && id->valuestring[0] != '\0') notice = &kJobQueued;
+        cJSON_Delete(root);
+    } else if (result->status == JR_TOOL_STATUS_NETWORK_ERROR ||
+               result->status == JR_TOOL_STATUS_NOT_CONFIGURED) {
+        notice = &kJobOffline;
+    }
+    atomic_store(&s_job_notice, notice);
+    if (device_job_voice_open(a) &&
+        result->session_gen == a->orch.session.session_gen) {
+        /* The original tool call already got waiting_for_tap. This is a
+         * separate device notification, not a second response to its call ID. */
+        handle_say(notice->say);
+    }
+}
+
 /* Runs only on the single voice owner task, after the orchestrator has
  * completed its current fixpoint. This avoids recursively injecting a result
  * while DispatchToolCall's command list is still being executed. */
@@ -2448,10 +2537,13 @@ void device_tool_drain_results(jr_app_t *a, uint64_t now)
         memset(&result, 0, sizeof(result));
     }
 
-    if (s_tool_poll_result == NULL) {
-        return;
+    if (s_job_submit_failed_gen != 0U) {
+        if (s_job_submit_failed_gen == a->orch.session.session_gen && device_job_voice_open(a)) {
+            handle_say("Tell Sir the job could not be sent.");
+        }
+        s_job_submit_failed_gen = 0U;
     }
-    while (jr_tools_poll(s_tool_poll_result)) {
+    while (s_tool_poll_result != NULL && jr_tools_poll(s_tool_poll_result)) {
         jr_tool_result_t *result = s_tool_poll_result;
         if (result->call_id == LOCAL_WEATHER_CALL_ID) {
             weather_apply_result(result, (uint32_t)now);
@@ -2468,6 +2560,11 @@ void device_tool_drain_results(jr_app_t *a, uint64_t now)
                                   result->http_status);
         if (strcmp(result->name, "second_opinion") != 0) {
             device_gateway_note_result(result->status);
+        }
+        if (strcmp(result->name, "delegate_task") == 0) {
+            device_spoken_job_result(a, result);
+            memset(result, 0, sizeof(*result));
+            continue;
         }
         if (result->status == JR_TOOL_STATUS_CANCELLED) {
             atomic_fetch_add(&s_tool_diag.cancelled, 1U);
@@ -2493,6 +2590,7 @@ void device_tool_drain_results(jr_app_t *a, uint64_t now)
          * returns, so the owned buffer can be wiped immediately. */
         memset(result, 0, sizeof(*result));
     }
+    device_job_notice_tick((uint32_t)now);
 }
 
 
@@ -2505,7 +2603,38 @@ void device_tool_resolve_consent_locked(tool_consent_outcome_t outcome)
         return;
     }
 
-    if (outcome == TOOL_CONSENT_ALLOW) {
+    if (s_tool_consent.spoken_job) {
+        if (outcome == TOOL_CONSENT_ALLOW) {
+            if (atomic_load(&s_ota_active) || jr_display_update_visible()) {
+                atomic_store(&s_job_notice, &kJobUpdating);
+                atomic_fetch_add(&s_tool_diag.consent_denied, 1U);
+            } else {
+                const jr_tool_job_t job = {
+                    .call_id = s_tool_consent.call_id,
+                    .call_id_text = s_tool_consent.call_id_text,
+                    .name = s_tool_consent.name,
+                    .session_gen = s_tool_consent.session_gen,
+                };
+                atomic_fetch_add(&s_tool_diag.consent_approved, 1U);
+                const esp_err_t submitted = atomic_load(&s_tool_diag.worker_ready)
+                    ? jr_tools_submit_spoken_job(&job, s_tool_consent.args_json,
+                                                s_tool_consent.work_item_id)
+                    : ESP_ERR_INVALID_STATE;
+                if (submitted == ESP_OK) {
+                    atomic_fetch_add(&s_tool_diag.submitted, 1U);
+                } else {
+                    atomic_fetch_add(&s_tool_diag.submit_rejected, 1U);
+                    atomic_store(&s_job_notice, &kJobFailed);
+                    s_job_submit_failed_gen = s_tool_consent.session_gen;
+                }
+            }
+        } else {
+            const bool timeout = outcome == TOOL_CONSENT_TIMEOUT;
+            atomic_store(&s_job_notice, timeout ? &kJobTimedOut : &kJobCancelled);
+            atomic_fetch_add(&s_tool_diag.consent_denied, 1U);
+            if (timeout) atomic_fetch_add(&s_tool_diag.consent_timed_out, 1U);
+        }
+    } else if (outcome == TOOL_CONSENT_ALLOW) {
         jr_tool_job_t job = {
             .call_id = s_tool_consent.call_id,
             .call_id_text = s_tool_consent.call_id_text,
@@ -2563,32 +2692,44 @@ void device_tool_resolve_consent_locked(tool_consent_outcome_t outcome)
     configASSERT(!jr_display_surface_is_active());
 }
 
+/* cJSON exposes decoded strings as NUL-terminated bytes. Reject an embedded
+ * NUL escape instead of showing/queuing only a prefix of what the model said. */
+static bool spoken_job_json_has_nul(const char *json)
+{
+    for (const char *p = json; *p; ++p) {
+        if (*p == '\\' && p[1]) {
+            if (strncmp(p + 1, "u0000", 5) == 0) return true;
+            ++p;
+        }
+    }
+    return false;
+}
+
 bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
 {
-    char note[JR_DISPLAY_SURFACE_BODY_CAP] = {0};
-    const char *parse_end = NULL;
-    cJSON *args = cJSON_ParseWithOpts(cmd->tool_args ? cmd->tool_args : "{}",
-                                     &parse_end, true);
-    cJSON *note_item = cJSON_GetObjectItemCaseSensitive(args, "note");
-    bool note_valid = cJSON_IsObject(args) && args->child == note_item &&
-        note_item != NULL && note_item->next == NULL &&
-        cJSON_IsString(note_item) && note_item->valuestring != NULL &&
-        strnlen(note_item->valuestring, 48U) < 48U &&
-        brain_render_text_safe(note_item->valuestring,
-                               JR_DISPLAY_SURFACE_BODY_CAP, true);
-    if (note_valid) {
-        strlcpy(note, note_item->valuestring, sizeof(note));
-    }
-    if (cJSON_IsString(note_item) && note_item->valuestring != NULL) {
-        secure_zero(note_item->valuestring, strlen(note_item->valuestring));
+    const bool spoken = cmd->tool_name != NULL && strcmp(cmd->tool_name, "delegate_task") == 0;
+    char text[JR_DISPLAY_JOB_GOAL_CAP] = {0};
+    _Static_assert(JR_DISPLAY_JOB_GOAL_MAX == 120U, "update spoken prompts and refusal");
+    _Static_assert(sizeof text <= sizeof s_tool_consent.args_json, "approval must not clip");
+    const char *json = cmd->tool_args ? cmd->tool_args : "{}";
+    cJSON *args = cJSON_ParseWithOpts(json, NULL, true);
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(args, spoken ? "goal" : "note");
+    const bool valid = cJSON_IsObject(args) && item != NULL && args->child == item &&
+        item->next == NULL && cJSON_IsString(item) && item->valuestring != NULL &&
+        (spoken ? !spoken_job_json_has_nul(json) && jr_display_job_text_valid(item->valuestring)
+                : strnlen(item->valuestring, 48U) < 48U &&
+                  brain_render_text_safe(item->valuestring, JR_DISPLAY_SURFACE_BODY_CAP, true));
+    if (valid) strlcpy(text, item->valuestring, sizeof text);
+    if (cJSON_IsString(item) && item->valuestring != NULL) {
+        secure_zero(item->valuestring, strlen(item->valuestring));
     }
     cJSON_Delete(args);
-    if (!note_valid) {
+    if (!valid) {
         device_tool_queue_error(
             cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
             JR_TOOL_STATUS_INVALID_ARGS, "consent_unrenderable",
-            "Note must fit exactly on the physical confirmation panel");
-        secure_zero(note, sizeof(note));
+            spoken ? "Job must fit the glass in 120 characters of plain text."
+                   : "Note must fit exactly on the physical confirmation panel");
         return true;
     }
     if (s_brain_lock == NULL ||
@@ -2597,16 +2738,19 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
             cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
             JR_TOOL_STATUS_INTERNAL_ERROR, "consent_unavailable",
             "Physical confirmation is unavailable");
-        secure_zero(note, sizeof(note));
+        secure_zero(text, sizeof text);
         return true;
     }
-    if (atomic_load(&s_ota_active) || s_tool_consent.active || s_brain_surface.local_owned) {
+    const bool updating = atomic_load(&s_ota_active) ||
+                          (spoken && jr_display_update_visible());
+    if (updating || s_tool_consent.active || s_brain_surface.local_owned) {
         xSemaphoreGive(s_brain_lock);
         device_tool_queue_error(
             cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
-            JR_TOOL_STATUS_CANCELLED, "consent_busy",
-            "Another physical confirmation is pending");
-        secure_zero(note, sizeof(note));
+            JR_TOOL_STATUS_CANCELLED, spoken && updating ? "update_in_progress" : "consent_busy",
+            spoken && updating ? "Update in progress; the job was not sent."
+                               : "Another physical confirmation is pending");
+        secure_zero(text, sizeof text);
         return true;
     }
 
@@ -2624,7 +2768,7 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
             cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
             JR_TOOL_STATUS_INTERNAL_ERROR, "consent_unavailable",
             "Physical confirmation display is unavailable");
-        secure_zero(note, sizeof(note));
+        secure_zero(text, sizeof text);
         return true;
     }
 
@@ -2637,34 +2781,36 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
     brain_surface_state_t surface = {0};
     surface.active = true;
     surface.local_owned = true;
-    surface.expires_ms = now + TOOL_CONSENT_TIMEOUT_MS;
+    surface.expires_ms = now + (spoken ? SPOKEN_JOB_APPROVAL_MS : TOOL_CONSENT_TIMEOUT_MS);
     surface.view.kind = JR_DISPLAY_SURFACE_CONSENT;
     surface.view.action_count = 2U;
     strlcpy(surface.session, "device", sizeof(surface.session));
-    strlcpy(surface.id, "memory-consent", sizeof(surface.id));
-    strlcpy(surface.view.title, "SAVE MEMORY?", sizeof(surface.view.title));
-    strlcpy(surface.view.body, note, sizeof(surface.view.body));
-    strlcpy(surface.action_ids[0], "deny", sizeof(surface.action_ids[0]));
-    strlcpy(surface.action_ids[1], "allow", sizeof(surface.action_ids[1]));
-    strlcpy(surface.view.action_labels[0], "DENY",
-            sizeof(surface.view.action_labels[0]));
-    strlcpy(surface.view.action_labels[1], "ALLOW",
-            sizeof(surface.view.action_labels[1]));
+    strlcpy(surface.id, spoken ? "job-approval" : "memory-consent", sizeof surface.id);
+    if (!spoken) {
+        strlcpy(surface.view.title, "SAVE MEMORY?", sizeof surface.view.title);
+        strlcpy(surface.view.body, text, sizeof surface.view.body);
+        strlcpy(surface.action_ids[0], "deny", sizeof surface.action_ids[0]);
+        strlcpy(surface.action_ids[1], "allow", sizeof surface.action_ids[1]);
+        strlcpy(surface.view.action_labels[0], "DENY", sizeof surface.view.action_labels[0]);
+        strlcpy(surface.view.action_labels[1], "ALLOW", sizeof surface.view.action_labels[1]);
+    }
 
-    esp_err_t shown = jr_display_surface_present(&surface.view);
+    const esp_err_t shown = spoken ? jr_display_job_approval_present(text)
+                                  : jr_display_surface_present(&surface.view);
     if (shown != ESP_OK) {
         xSemaphoreGive(s_brain_lock);
         device_tool_queue_error(
             cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen,
             JR_TOOL_STATUS_INTERNAL_ERROR, "consent_unavailable",
             "Physical confirmation could not be displayed");
-        secure_zero(note, sizeof(note));
+        secure_zero(text, sizeof text);
         secure_zero(&surface, sizeof(surface));
         return true;
     }
 
     secure_zero(&s_tool_consent, sizeof(s_tool_consent));
     s_tool_consent.active = true;
+    s_tool_consent.spoken_job = spoken;
     s_tool_consent.call_id = cmd->call_id;
     s_tool_consent.session_gen = cmd->session_gen;
     s_tool_consent.expires_ms = surface.expires_ms;
@@ -2674,15 +2820,32 @@ bool device_tool_present_consent(const jr_command_t *cmd, uint32_t now)
             sizeof(s_tool_consent.call_id_text));
     strlcpy(s_tool_consent.name, cmd->tool_name ? cmd->tool_name : "remember",
             sizeof(s_tool_consent.name));
-    strlcpy(s_tool_consent.args_json, cmd->tool_args ? cmd->tool_args : "{}",
+    strlcpy(s_tool_consent.args_json, spoken ? text : json,
             sizeof(s_tool_consent.args_json));
+    if (spoken) {
+        uint32_t nonce[3];
+        esp_fill_random(nonce, sizeof nonce);
+        snprintf(s_tool_consent.work_item_id, sizeof s_tool_consent.work_item_id,
+                 "nano-%08" PRIx32 "%08" PRIx32 "%08" PRIx32,
+                 nonce[0], nonce[1], nonce[2]);
+    }
     s_brain_surface = surface;
-    secure_zero(note, sizeof(note));
+    secure_zero(text, sizeof text);
     secure_zero(&surface, sizeof(surface));
     atomic_store(&s_tool_diag.consent_active, true);
     atomic_fetch_add(&s_tool_diag.consent_prompted, 1U);
     configASSERT(s_brain_surface.active == jr_display_surface_is_active());
     xSemaphoreGive(s_brain_lock);
+    if (spoken) {
+        jr_mood_poke_awake(&s_mood, now);
+        local_tool_result_t *slot = device_tool_queue_slot(
+            cmd->call_id, cmd->call_id_text, cmd->tool_name, cmd->session_gen, JR_TOOL_STATUS_OK);
+        if (slot != NULL) {
+            strlcpy(slot->response_json,
+                    "{\"status\":\"waiting_for_tap\",\"message\":\"Tap START on the glass. The job has not been sent.\"}",
+                    sizeof slot->response_json);
+        }
+    }
     return true;
 }
 
@@ -2694,7 +2857,7 @@ bool device_tool_cancel_pending_consent(uint32_t call_id,
         return false;
     }
     bool matches = false;
-    if (s_tool_consent.active) {
+    if (s_tool_consent.active && !s_tool_consent.spoken_job) {
         if (call_id_text != NULL && call_id_text[0] != '\0' &&
             s_tool_consent.call_id_text[0] != '\0') {
             matches = strcmp(call_id_text, s_tool_consent.call_id_text) == 0;
@@ -2713,7 +2876,7 @@ void device_tool_abort_pending_consent(void)
 {
     if (s_brain_lock != NULL &&
         xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (s_tool_consent.active) {
+        if (s_tool_consent.active && !s_tool_consent.spoken_job) {
             device_tool_resolve_consent_locked(TOOL_CONSENT_CANCEL);
         }
         xSemaphoreGive(s_brain_lock);

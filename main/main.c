@@ -186,18 +186,16 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
         }},
         .param_count = JR_GEMINI_PARAM_COUNT(1),
     },
-    /* HANDS ELSEWHERE: the job goes on the durable board, a worker on
-     * another machine does it, and board_poll announces the result. */
     {
         .name = "delegate_task",
         .description =
-            "Queue a durable job on another machine only when Sir asks to "
-            "delegate or start a background job. Returns a job id. Never for "
-            "an ordinary question, calculation or lookup.",
+            "Show a job for Sir to approve with one tap on START. Only for "
+            "requested background work, never a question or lookup. Waiting "
+            "for a tap is not queued.",
         .arg_name = "goal",
         .arg_desc =
-            "The job in plain words with everything the agent needs, at most "
-            "600 characters.",
+            "At most 120 characters in plain text: what to do, on what, and "
+            "what to return. Write it so another agent needs no conversation.",
     },
     {
         .name = "delegated_tasks",
@@ -3279,6 +3277,10 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
     }
     case JR_CMD_DISPATCH_TOOL_CALL: {
         atomic_fetch_add(&s_tool_diag.calls_received, 1U);
+        if (cmd->tool_name != NULL && strcmp(cmd->tool_name, "delegate_task") == 0) {
+            device_tool_present_consent(cmd, (uint32_t)jr_clock_now_ms(&a->clock));
+            break;
+        }
         /* Glass 3.7: Plain-language tool thinking caption — always plain words
          * plus ON DEVICE / GATEWAY scope, never raw snake_case tool names. */
         if (cmd->tool_name != NULL && cmd->tool_name[0] != '\0' &&
@@ -6042,7 +6044,7 @@ static void voice_task(void *arg)
                         if (codex_tap_pending) {
                             (void)brain_surface_handle_tap(
                                 codex_pending_tap.x, codex_pending_tap.y,
-                                codex_pending_tap_ms,
+                                (uint32_t)now,
                                 (codex_pending_tap.flags &
                                  JR_INPUT_FLAG_SYNTHETIC) == 0U,
                                 codex_pending_tap.emitted_ms);
@@ -6685,7 +6687,7 @@ static void voice_task(void *arg)
             } else if (tap_now - codex_pending_tap_ms >= 400U) {
                 bool owned = brain_surface_handle_tap(
                     codex_pending_tap.x, codex_pending_tap.y,
-                    codex_pending_tap_ms,
+                    tap_now,
                     (codex_pending_tap.flags & JR_INPUT_FLAG_SYNTHETIC) == 0U,
                     codex_pending_tap.emitted_ms);
                 if (!owned) {

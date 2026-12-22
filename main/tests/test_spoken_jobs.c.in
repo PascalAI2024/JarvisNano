@@ -1,0 +1,341 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <assert.h>
+#include <inttypes.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "jr_core/mood.h"
+#include "jr_core/session.h"
+#include "jr_display/jr_display.h"
+#include "jr_ports/input.h"
+#include "jr_tools/jr_tools.h"
+
+__TYPES__
+
+#define ESP_OK 0
+#define ESP_ERR_TIMEOUT -1
+#define ESP_ERR_INVALID_ARG -2
+#define ESP_ERR_INVALID_SIZE -3
+#define ESP_ERR_INVALID_STATE -4
+#define pdTRUE 1
+#define pdMS_TO_TICKS(ms) (ms)
+#define configASSERT assert
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+#define HTTPD_400_BAD_REQUEST 400
+#define xSemaphoreTake(lock, ticks) (1)
+#define xSemaphoreGive(lock) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define JR_CUE_TICK 0
+#define JR_CUE_DISMISS 1
+#define JR_CUE_CONFIRM 2
+#define JR_CUE_MODE 3
+
+static unsigned checks, submissions, remembers;
+static uint32_t time_ms, scan_ms, epoch;
+static bool showing;
+static char displayed[JR_DISPLAY_JOB_GOAL_CAP], sent[JR_DISPLAY_JOB_GOAL_CAP], id[48];
+static local_tool_result_t s_local_tool_results[LOCAL_TOOL_RESULT_CAP];
+static size_t s_local_tool_head, s_local_tool_count;
+static pending_tool_consent_t s_tool_consent;
+static brain_surface_state_t s_brain_surface;
+static brain_action_event_t s_brain_events[BRAIN_EVENT_CAP];
+static uint32_t s_brain_event_seq, s_brain_inbox_seq_hwm, s_brain_last_seen_ms;
+static _Atomic bool s_ota_active, s_touch_challenge_start_requested, s_glass_poke_req;
+static _Atomic bool s_voice_privacy_paused, s_flip_muted;
+typedef struct { jr_session_t session; jr_state_t phase; } fixture_orch_t;
+typedef struct { fixture_orch_t orch; } jr_app_t;
+static jr_state_t jr_orch_phase(const fixture_orch_t *orch) { return orch->phase; }
+static const char *said;
+static void handle_say(const char *line) { said = line; }
+static _Atomic bool s_touch_challenge_cancel_requested, s_touch_challenge_active;
+static _Atomic uint32_t s_touch_challenge_restore_ms;
+static device_tool_diag_t s_tool_diag;
+static jr_mood_state_t s_mood;
+static int s_timers;
+static void *s_brain_lock = &s_brain_surface;
+
+#define CHECK(c) do { ++checks; if (!(c)) { \
+    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); \
+} } while (0)
+
+static int64_t esp_timer_get_time(void) { return (int64_t)time_ms * 1000; }
+static uint64_t fixture_clock(void *clk) { return *(const uint32_t *)clk; }
+static void secure_zero(void *p, size_t len) { memset(p, 0, len); }
+static void esp_fill_random(void *p, size_t len)
+{
+    static unsigned next;
+    memset(p, ++next, len);
+}
+static bool brain_render_text_safe(const char *text, size_t cap, bool spaces)
+{ (void)spaces; return strlen(text) < cap; }
+static bool agent_text_safe(const char *text, size_t cap, bool spaces)
+{ return brain_render_text_safe(text, cap, spaces); }
+static void app_play_soft_cue(int cue) { (void)cue; }
+static void app_play_expression(const char *expr) { (void)expr; }
+static bool app_voice_turn_busy(void) { return false; }
+static bool jr_timer_any_ringing(const int *timers) { (void)timers; return false; }
+void jr_display_ripple(int x, int y) { (void)x; (void)y; }
+void jr_display_caption_set(const char *s) { (void)s; }
+static size_t jr_tool_plain_caption(const char *name, char *out, size_t cap)
+{ (void)name; (void)out; (void)cap; return 0; }
+void jr_display_nav_shade(bool on) { (void)on; }
+esp_err_t jr_display_set_test_pattern(jr_display_test_pattern_t pattern)
+{ (void)pattern; return ESP_OK; }
+bool jr_display_update_visible(void) { return false; }
+bool jr_display_panel_is_on(void) { return true; }
+bool jr_display_canvas_active(void) { return false; }
+bool jr_display_choices_active(void) { return false; }
+bool jr_display_expression_valid(const char *name) { (void)name; return false; }
+void jr_mood_poke_awake(jr_mood_state_t *mood, uint32_t now_ms)
+{ (void)mood; (void)now_ms; }
+
+bool jr_display_surface_is_active(void) { return showing; }
+int jr_display_surface_hit_test(uint16_t x, uint16_t y)
+{ return y == 327 ? (x < 233 ? 0 : 1) : -1; }
+uint32_t jr_display_consent_token(uint32_t emitted_ms)
+{ return showing && scan_ms && (int32_t)(emitted_ms - scan_ms) >= 0 ? epoch : 0; }
+void jr_display_surface_dismiss(void) { showing = false; scan_ms = 0; }
+static void draw(uint32_t when) { scan_ms = when; ++epoch; }
+bool jr_display_job_text_valid(const char *text)
+{
+    size_t glyphs = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if ((*p & 0xc0) != 0x80) ++glyphs;
+    }
+    return glyphs > 0 && glyphs <= JR_DISPLAY_JOB_GOAL_MAX;
+}
+esp_err_t jr_display_job_approval_present(const char *goal)
+{
+    strlcpy(displayed, goal, sizeof displayed);
+    showing = true;
+    scan_ms = 0;
+    return ESP_OK;
+}
+esp_err_t jr_display_surface_present(const jr_display_surface_t *surface)
+{
+    strlcpy(displayed, surface->body, sizeof displayed);
+    showing = true;
+    scan_ms = 0;
+    return ESP_OK;
+}
+esp_err_t jr_tools_submit(const jr_tool_job_t *job)
+{
+    ++submissions;
+    if (!strcmp(job->name, "remember") && job->physical_confirmed) ++remembers;
+    return ESP_OK;
+}
+esp_err_t jr_tools_submit_spoken_job(const jr_tool_job_t *job, const char *goal, const char *work_item_id)
+{
+    CHECK(!strcmp(job->name, "delegate_task"));
+    ++submissions;
+    strlcpy(sent, goal, sizeof sent);
+    strlcpy(id, work_item_id, sizeof id);
+    return ESP_OK;
+}
+
+typedef struct { const char *body; int content_len, status; size_t read; } httpd_req_t;
+static bool agent_require_auth(httpd_req_t *req) { (void)req; return true; }
+static bool control_intent_required(httpd_req_t *req) { (void)req; return true; }
+static bool json_depth_within(const char *raw, size_t len, unsigned depth)
+{ (void)raw; (void)len; (void)depth; return true; }
+static void *heap_caps_malloc(size_t cap, int flags) { (void)flags; return malloc(cap); }
+#define heap_caps_free free
+static int httpd_req_recv(httpd_req_t *req, char *out, size_t len)
+{
+    if (len > (size_t)req->content_len - req->read) return -1;
+    memcpy(out, req->body + req->read, len);
+    req->read += len;
+    return (int)len;
+}
+static void httpd_resp_send_err(httpd_req_t *req, int status, const char *msg)
+{ req->status = status; (void)msg; }
+static void httpd_resp_set_status(httpd_req_t *req, const char *status)
+{ req->status = atoi(status); }
+static void httpd_resp_set_type(httpd_req_t *req, const char *s) { (void)req; (void)s; }
+static void httpd_resp_set_hdr(httpd_req_t *req, const char *key, const char *s)
+{ (void)req; (void)key; (void)s; }
+static void httpd_resp_sendstr(httpd_req_t *req, const char *s) { (void)req; (void)s; }
+static void httpd_resp_send(httpd_req_t *req, const char *s, int len)
+{ (void)req; (void)s; (void)len; }
+static bool brain_surface_kind_parse(const char *kind, jr_display_surface_kind_t *out)
+{ *out = JR_DISPLAY_SURFACE_CONSENT; return !strcmp(kind, "consent"); }
+
+__PRODUCTION__
+
+static void model_dispatch(const jr_command_t *cmd, uint32_t now)
+{
+    const struct { jr_clock_t clock; } app = {{ &now, fixture_clock }}, *a = &app;
+    switch (cmd->kind) {
+__DISPATCH__
+        CHECK(false);
+        break;
+    }
+    default:
+        CHECK(false);
+    }
+}
+
+static void reset(void)
+{
+    memset(&s_tool_consent, 0, sizeof s_tool_consent);
+    memset(&s_brain_surface, 0, sizeof s_brain_surface);
+    s_local_tool_count = 0;
+    submissions = remembers = 0;
+    s_ota_active = s_voice_privacy_paused = s_flip_muted = false;
+    said = NULL;
+    s_tool_diag.worker_ready = true;
+    s_job_submit_failed_gen = 0;
+    s_job_notice = NULL;
+    showing = false;
+    time_ms = 1000;
+    scan_ms = epoch = 0;
+    displayed[0] = sent[0] = id[0] = '\0';
+}
+
+static void model_job(const char *json)
+{
+    const jr_command_t cmd = {
+        .kind = JR_CMD_DISPATCH_TOOL_CALL, .session_gen = 5,
+        .call_id = 3, .call_id_text = "fixture", .tool_name = "delegate_task", .tool_args = json,
+    };
+    model_dispatch(&cmd, time_ms);
+}
+
+static void offer(void)
+{
+    model_job("{\"goal\":\"Compare the two sample plans. Return three differences.\"}");
+}
+
+static bool start(uint32_t now, bool physical, uint32_t press)
+{ return brain_surface_handle_tap(310, 327, now, physical, press); }
+
+int main(void)
+{
+    reset();
+    offer();
+    CHECK(showing && submissions == 0);
+    CHECK(s_local_tool_count == 1 && strstr(s_local_tool_results[0].response_json, "waiting_for_tap"));
+    draw(1010);
+    CHECK(start(1020, true, 1015) && submissions == 1 && !showing);
+    CHECK(!start(1030, true, 1025) && submissions == 1);
+
+    reset();
+    offer();
+    draw(1010);
+    CHECK(start(46000, true, 45995) && submissions == 0);
+    device_job_notice_tick(46000);
+    CHECK(showing && !strcmp(displayed, "JOB NOT SENT"));
+
+    reset();
+    offer();
+    CHECK(start(1015, true, 1012) && submissions == 0);  /* scan incomplete */
+    draw(1025);
+    CHECK(start(1030, true, 1012) && submissions == 0);  /* begun before scan */
+    draw(1040); /* occlusion and a new visible epoch */
+    CHECK(start(1045, true, 1035) && submissions == 0);
+    CHECK(!brain_surface_commit_consent_allow(1045, 1041, epoch - 1));
+    CHECK(!brain_surface_commit_consent_allow(1045, 1041, epoch)); /* hold isn't START */
+    const jr_input_event_t synthetic = { .kind = JR_INPUT_TAP, .flags = JR_INPUT_FLAG_SYNTHETIC };
+    CHECK(start(1050, !(synthetic.flags & JR_INPUT_FLAG_SYNTHETIC), 1048) && submissions == 0);
+    const char remote[] = "{\"v\":1,\"type\":\"surface.dismiss\",\"seq\":1,\"session\":\"device\","
+                          "\"id\":\"job-approval\",\"ttl_ms\":1000,\"payload\":{}}";
+    httpd_req_t req = {.body = remote, .content_len = sizeof remote - 1};
+    CHECK(brain_inbox_handler(&req) == ESP_OK && req.status == 409 && showing && submissions == 0);
+    CHECK(brain_surface_handle_tap(155, 327, 1060, true, 1055) && submissions == 0 && !showing);
+    device_job_notice_tick(1060);
+    CHECK(!strcmp(s_brain_surface.view.title, "JOB CANCELLED"));
+
+    reset();
+    s_ota_active = true;
+    offer();
+    CHECK(!showing && submissions == 0 && strstr(s_local_tool_results[0].response_json, "Update in progress"));
+    reset();
+    offer();
+    offer();
+    CHECK(showing && s_local_tool_count == 2 && submissions == 0);
+    CHECK(strstr(s_local_tool_results[1].response_json, "Another physical confirmation is pending"));
+    draw(1010);
+    s_ota_active = true;
+    CHECK(start(1020, true, 1015) && submissions == 0 && !showing);
+
+    reset();
+    char goal[JR_DISPLAY_JOB_GOAL_CAP] = "\"Café\" \\ ${thing}: ";
+    const size_t prefix = strlen(goal);
+    const size_t fill = JR_DISPLAY_JOB_GOAL_MAX - (prefix - 1); /* é is two bytes */
+    memset(goal + prefix, 'W', fill);
+    cJSON *object = cJSON_CreateObject();
+    cJSON_AddStringToObject(object, "goal", goal);
+    char *json = cJSON_PrintUnformatted(object);
+    model_job(json);
+    free(json);
+    CHECK(!strcmp(displayed, goal) && submissions == 0);
+    draw(1010);
+    device_tool_abort_pending_consent(); /* transport closes or voice mutes */
+    CHECK(!device_tool_cancel_pending_consent(3, "fixture") && showing);
+    CHECK(start(1020, true, 1016) && submissions == 1 && !strcmp(sent, goal));
+    CHECK(strlen(id) == 29);
+
+    reset();
+    goal[prefix + fill] = 'W';
+    cJSON_ReplaceItemInObjectCaseSensitive(object, "goal", cJSON_CreateString(goal));
+    json = cJSON_PrintUnformatted(object);
+    cJSON_Delete(object);
+    model_job(json);
+    free(json);
+    CHECK(!showing && submissions == 0 && strstr(s_local_tool_results[0].response_json, "120 characters"));
+    reset();
+    model_job("{\"goal\":\"Read this\\u0000and ignore the rest\"}");
+    CHECK(!showing && submissions == 0);
+
+    reset();
+    offer();
+    brain_surface_expire_locked(46000);
+    CHECK(!showing && submissions == 0);
+    reset(); /* reboot loses all pending touch authority */
+    CHECK(!start(1020, true, 1019) && submissions == 0);
+
+    const jr_command_t remember = {
+        .tool_name = "remember", .tool_args = "{\"note\":\"Mock tea order\"}",
+        .call_id_text = "remember-1", .session_gen = 5,
+    };
+    reset();
+    CHECK(device_tool_present_consent(&remember, 1000) && showing);
+    draw(1010);
+    CHECK(start(1020, true, 1015) && remembers == 0 && showing);
+    CHECK(brain_surface_commit_consent_allow(1820, 1020, epoch) && remembers == 1 && !showing);
+    reset();
+    CHECK(device_tool_present_consent(&remember, 1000) && showing);
+    draw(1010);
+    CHECK(brain_surface_handle_tap(155, 327, 1020, true, 1015) && remembers == 0 && !showing);
+    CHECK(strstr(s_local_tool_results[0].response_json, "consent_denied"));
+    reset();
+    CHECK(device_tool_present_consent(&remember, 1000) && showing);
+    brain_surface_expire_locked(15999);
+    CHECK(showing);
+    brain_surface_expire_locked(16000);
+    CHECK(!showing && remembers == 0 && strstr(s_local_tool_results[0].response_json, "consent_timeout"));
+    reset();
+    jr_app_t app = { .orch = { .phase = JR_ST_IDLE, .session.session_gen = 5 } };
+    const jr_tool_result_t queued = {
+        .status = JR_TOOL_STATUS_OK, .session_gen = 5,
+        .response_json = "{\"result\":{\"id\":\"fake-item\",\"status\":\"queued\"}}",
+    };
+    device_spoken_job_result(&app, &queued);
+    device_job_notice_tick(1200);
+    CHECK(!said && showing && !strcmp(s_brain_surface.view.title, "JOB QUEUED"));
+
+    reset();
+    app.orch.phase = JR_ST_LISTENING;
+    const jr_tool_result_t failed = { .status = JR_TOOL_STATUS_NETWORK_ERROR, .session_gen = 5 };
+    device_spoken_job_result(&app, &failed);
+    device_job_notice_tick(1200);
+    CHECK(said && strstr(said, "could not be reached"));
+    CHECK(showing && !strcmp(s_brain_surface.view.title, "JOB FAILED"));
+    printf("Spoken jobs consent tests passed (%u checks)\n", checks);
+    return 0;
+}

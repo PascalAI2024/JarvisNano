@@ -67,7 +67,7 @@ typedef struct {
     int16_t delta_x;
     int16_t delta_y;
     uint32_t duration_ms;
-    uint32_t emitted_ms; /* monotonic publication time; rejects stale consent */
+    uint32_t emitted_ms; /* first sample for physical TAP, publication otherwise */
     jr_input_direction_t direction;
     uint8_t flags;
 } jr_input_event_t;

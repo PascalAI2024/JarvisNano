@@ -123,7 +123,9 @@ class Probe(unittest.TestCase):
         templates, allow, deny, exec_js = probe.load_firmware()
         self.assertEqual(sorted(templates), sorted([
             "recall_memory", "remember", "current_time", "weather_glance",
-            "look_up", "search_tools", "delegate_task", "delegated_tasks", "board_poll"]))
+            "look_up", "search_tools", "delegated_tasks", "board_poll"]))
+        with self.assertRaises(probe.Refused):
+            probe.build_code("delegate_task", '{"goal":"Review the sample"}')
         self.assertIn("websearch", allow)
         self.assertIn("delete", deny)
         self.assertTrue(templates["delegated_tasks"]["board"])

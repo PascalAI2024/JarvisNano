@@ -97,8 +97,19 @@ esp_err_t jr_tools_reload_config(void);
 bool jr_tools_is_configured(void);
 
 /* Nonblocking queue API. ESP_ERR_TIMEOUT means the fixed job queue is full.
- * Strings are deep-copied. The optional firmware callback is copied by value. */
+ * Strings are deep-copied. The optional firmware callback is copied by value.
+ * delegate_task is not accepted here, regardless of physical_confirmed. */
 esp_err_t jr_tools_submit(const jr_tool_job_t *job);
+
+#define JR_TOOLS_SPOKEN_GOAL_CAP  481U /* 480 UTF-8 bytes plus NUL */
+#define JR_TOOLS_WORK_ITEM_ID_CAP JR_TOOLS_REQUEST_ID_CAP
+
+/* ONLY the trusted physical START action may call this. Copies the exact
+ * glass-validated goal and the device-generated id for this card. The job's
+ * call id and session_gen route the result; neither cancellation nor session
+ * turnover revokes the approved write. Results are named delegate_task. */
+esp_err_t jr_tools_submit_spoken_job(const jr_tool_job_t *job, const char *goal,
+                                     const char *work_item_id);
 
 /* session_gen for a job the DEVICE owns (a weather glance, a status probe):
  * never stale, whatever Gemini session is or is not open. A job tagged with
@@ -107,13 +118,14 @@ esp_err_t jr_tools_submit(const jr_tool_job_t *job);
  * the weather could not refresh on an idle device until this existed. */
 #define JR_TOOLS_SESSION_ANY 0xFFFFFFFFu
 
-/* Marks a queued or in-flight call cancelled. Matching prefers the original
- * Gemini id when supplied, avoiding hash-collision ambiguity. The blocking
- * HTTPS operation is not killed cross-task; its result is suppressed and a
- * CANCELLED result is published when the worker regains control. */
+/* Marks a queued or in-flight session-bound call cancelled. Matching prefers
+ * the original Gemini id when supplied, avoiding hash-collision ambiguity.
+ * The blocking HTTPS operation is not killed cross-task; its result is
+ * suppressed and a CANCELLED result is published when the worker regains
+ * control. Approved spoken jobs do not observe these cancellations. */
 esp_err_t jr_tools_cancel(uint32_t call_id, const char *call_id_text);
 
-/* Advancing the generation makes queued/in-flight older jobs stale. */
+/* Advancing the generation makes older session-bound jobs stale. */
 void jr_tools_set_session_generation(uint32_t session_gen);
 
 /* Returns true and copies one owned result, or false immediately when empty. */
@@ -152,6 +164,13 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
                                               char *out, size_t out_cap,
                                               jr_tool_rejection_t *rejection);
 
+/* Fixed legacy program for an already approved job, separate from the generic
+ * model/diagnostic template vocabulary. goal is validated on the glass. */
+jr_tool_template_status_t jr_tools_build_spoken_job_code(const char *project_id,
+                                                         const char *goal,
+                                                         const char *work_item_id,
+                                                         char *out, size_t out_cap);
+
 /* The typed endpoint uses the same normalization and policy as /act. Returns
  * an owned {"tool": ..., "args": {...}} object, or NULL on rejection. */
 struct cJSON;
@@ -171,11 +190,10 @@ uint64_t jr_tools_call_key(const char *name, const char *args_json);
 bool jr_tools_refusal_seen(jr_tool_refusals_t *refusals, uint32_t session_gen,
                             uint32_t turn, uint64_t key);
 
-/* The coordination project the board templates (delegate_task,
- * delegated_tasks, board_poll) address. Not a secret. NULL or "" restores
- * the default; anything outside [A-Za-z0-9._-] or longer than 48 is refused
- * and the previous value stays. Any task; the templates copy it under no
- * lock because a project id changes once per pairing, never per call. */
+/* The coordination project for spoken jobs, delegated_tasks and board_poll.
+ * Not a secret. NULL or "" restores the default; anything outside
+ * [A-Za-z0-9._-] or longer than 48 is refused and the previous value stays.
+ * The read templates copy it unlocked; it changes only on configuration. */
 #define JR_TOOLS_BOARD_PROJECT_CAP     49U
 #define JR_TOOLS_BOARD_PROJECT_DEFAULT "jarvisnano-desk"
 bool jr_tools_set_board_project(const char *project_id);

@@ -38,6 +38,7 @@
 #   jr_ui_cue_tests           main/tests/                   production cue wiring, real gate
 #   jr_voice_expression_tests main/tests/                   local voice reactions
 #   jr_board_gate_tests       main/tests/                   no gateway key, no board poll
+#   jr_spoken_jobs_tests      main/tests/                   physical job approval and receipts
 #   jr_imu_wom_tests          components/jr_imu/tests       actual command/arming handshake
 #   jr_probe_board_json_tests components/jr_probe/tests     the board probe's JSON, real encoder
 #   jr_host_tests             host/                         jr_core + jr_dsp + jr_transport
@@ -226,6 +227,7 @@ run_c_suites() {
     run_production_python_c_suite jr_gfx_stage_tests scripts/test_gfx_stage.py
     run_production_python_c_suite jr_touch_gestures_tests components/jr_hal/tests/test_touch_gestures.py
     run_production_python_c_suite jr_board_gate_tests main/tests/test_board_gate.py
+    run_production_python_c_suite jr_spoken_jobs_tests main/tests/test_spoken_jobs.py
     run_production_python_c_suite jr_imu_wom_tests components/jr_imu/tests/test_wom.py
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_host_tests "$ROOT/host/build/jr_host_tests"

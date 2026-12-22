@@ -23,22 +23,26 @@ typedef struct {
 static char s_board_project[JR_TOOLS_BOARD_PROJECT_CAP] =
     JR_TOOLS_BOARD_PROJECT_DEFAULT;
 
+static size_t board_id_length(const char *id, size_t cap)
+{
+    if (id == NULL) return 0U;
+    const size_t len = strnlen(id, cap);
+    if (len >= cap) return 0U;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char ch = (unsigned char)id[i];
+        if (!isalnum(ch) && ch != '.' && ch != '_' && ch != '-') return 0U;
+    }
+    return len;
+}
+
 bool jr_tools_set_board_project(const char *project_id)
 {
     if (project_id == NULL || project_id[0] == '\0') {
         strcpy(s_board_project, JR_TOOLS_BOARD_PROJECT_DEFAULT);
         return true;
     }
-    const size_t len = strnlen(project_id, JR_TOOLS_BOARD_PROJECT_CAP);
-    if (len >= JR_TOOLS_BOARD_PROJECT_CAP) {
-        return false;
-    }
-    for (size_t i = 0; i < len; ++i) {
-        const unsigned char ch = (unsigned char)project_id[i];
-        if (!isalnum(ch) && ch != '.' && ch != '_' && ch != '-') {
-            return false;
-        }
-    }
+    const size_t len = board_id_length(project_id, sizeof s_board_project);
+    if (len == 0U) return false;
     memcpy(s_board_project, project_id, len + 1U);
     return true;
 }
@@ -48,8 +52,8 @@ const char *jr_tools_board_project(void)
     return s_board_project;
 }
 
-/* These strings are the complete executable vocabulary. There is no generic
- * `code` tool and no path that copies model text outside a quoted literal. */
+/* Fixed programs available through the ordinary template builder. There is
+ * no `code` tool and model text is only copied inside quoted literals. */
 static const template_desc_t s_templates[] = {
     /* PROJECTED: five raw hits ran to 3.6 KB against the 3 KB slot and were
      * cut mid-JSON, so the model read a broken answer and said it remembered
@@ -116,23 +120,6 @@ static const template_desc_t s_templates[] = {
      "[\"weather\",\"Current weather + forecast for coordinates\",\"latitude,longitude\"],"
      "[\"wiki\",\"Wikipedia summary\",\"query\"]]){if(!seen.has(b[0]))out.push({tool:b[0],what:b[1],params:b[2]})}"
      "return {tools:out,has_more:!!(r.page&&r.page.hasMore),note:\"call execute_tool with tool and args_json keyed by params, in that order\"}", false},
-    /* HANDS ELSEWHERE. A spoken job becomes one work item on the durable
-     * board (PJ is the paired project, spliced in by jr_tools_build_code);
-     * a worker on another machine claims it, and the device announces the
-     * result from board_poll. The tool returns in one round trip and never
-     * waits: the 30 s sandbox and the utterance watchdog both forbid it.
-     * Identity is the device's own, the same as execute_tool's board path.
-     * Priority is not an argument: the template contract is one string, and
-     * the worker treats every spoken job as normal. */
-    {"delegate_task", "goal", 600U, false,
-     "const g=",
-     ";const r=await jarvis.coordination.createWorkItem({projectId:PJ,"
-     "title:g.slice(0,80),description:g,priority:\"normal\","
-     "identity:{runtime:\"pi\",agentId:\"jarvisnano\",hostId:\"jarvisnano\","
-     "sessionId:new Date().toISOString().slice(0,10)}});"
-     "return {id:String(r.id||r.workItemId||\"\").slice(0,40),"
-     "title:String(r.title||g.slice(0,80)),status:String(r.status||\"queued\")}",
-     true},
     /* The board as a voice answer: six items, newest first, 60 glyphs of
      * title and 120 of result. Nothing raw crosses the 3 KB response. */
     {"delegated_tasks", "query", 1U, true,
@@ -294,6 +281,45 @@ static jr_tool_template_status_t json_string_literal(const char *value,
     *out = cJSON_PrintUnformatted(item);
     cJSON_Delete(item);
     return *out != NULL ? JR_TOOL_TEMPLATE_OK : JR_TOOL_TEMPLATE_INTERNAL_ERROR;
+}
+
+jr_tool_template_status_t jr_tools_build_spoken_job_code(const char *project_id,
+                                                         const char *goal,
+                                                         const char *work_item_id,
+                                                         char *out, size_t out_cap)
+{
+    if (!out || !out_cap) return JR_TOOL_TEMPLATE_INVALID_ARGS;
+    out[0] = '\0';
+    if (!goal || !*goal ||
+        !board_id_length(project_id, JR_TOOLS_BOARD_PROJECT_CAP) ||
+        !board_id_length(work_item_id, JR_TOOLS_WORK_ITEM_ID_CAP)) {
+        return JR_TOOL_TEMPLATE_INVALID_ARGS;
+    }
+    if (strnlen(goal, JR_TOOLS_SPOKEN_GOAL_CAP) >= JR_TOOLS_SPOKEN_GOAL_CAP) {
+        return JR_TOOL_TEMPLATE_TOO_LARGE;
+    }
+
+    char *goal_json = NULL;
+    const jr_tool_template_status_t status = json_string_literal(goal, &goal_json);
+    if (status != JR_TOOL_TEMPLATE_OK) return status;
+    /* The input, including the identity tuple, stays the same even if a
+     * retry crosses midnight. Both ids are fixed before the first POST. */
+    const int n = snprintf(out, out_cap,
+        "const g=%s,id=\"%s\";"
+        "const r=await jarvis.coordination.createWorkItem({projectId:\"%s\","
+        "title:g.match(/^.{1,80}/su)[0],"
+        "description:g+\"\\n\\nAsked by voice on the JarvisNano and started by a tap on the device.\","
+        "priority:\"normal\",workItemId:id,requestId:id,"
+        "identity:{runtime:\"pi\",agentId:\"jarvisnano\",hostId:\"jarvisnano\",sessionId:id}});"
+        "return r&&!r.error&&(r.id===id||r.workItemId===id)"
+        "?{id,status:\"queued\"}:{error:\"Work item was not acknowledged\"};",
+        goal_json, work_item_id, project_id);
+    free(goal_json);
+    if (n < 0 || (size_t)n >= out_cap) {
+        out[0] = '\0';
+        return JR_TOOL_TEMPLATE_TOO_LARGE;
+    }
+    return JR_TOOL_TEMPLATE_OK;
 }
 
 static jr_tool_rejection_t parse_execute_call(cJSON *outer, cJSON **tool,

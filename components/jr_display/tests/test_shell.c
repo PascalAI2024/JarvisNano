@@ -5069,6 +5069,148 @@ static void complete_test_transfer(void)
     (void)panel_color_done(NULL, NULL, &s_display);
 }
 
+#include "job_card_cases.h"
+
+static void test_job_approval_exact_text(void)
+{
+    char wide[JR_DISPLAY_JOB_GOAL_CAP];
+    job_widest(wide);
+    CHECK(jr_display_job_text_valid(wide), "120 maximum-advance Unicode glyphs fit");
+    wide[2 * JR_DISPLAY_JOB_GOAL_MAX] = 'A';
+    wide[2 * JR_DISPLAY_JOB_GOAL_MAX + 1] = 0;
+    CHECK(!jr_display_job_text_valid(wide), "121 glyphs are refused even below the byte cap");
+    job_widest(wide);
+    const char *const bad[] = {
+        NULL, "", " ", "A\nB", "A\tB", "a\x7f", "e\xcc\x81", "Ａ", "🙂",
+        "A\xc0\xa0" "B", "A\xe0\x81\x81", "A\xc3", "A\xc3!",
+        "A\xc2\xa0" "B", "A\xc2\xad" "B",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        CHECK(jr_display_job_approval_present(bad[i]) == ESP_ERR_INVALID_ARG,
+              "unsupported or invisible job input %zu is refused instead of substituted", i);
+    }
+    const jr_display_surface_t forged = {.kind = JR_DISPLAY_SURFACE_JOB_APPROVAL, .title = "START JOB?"};
+    CHECK(jr_display_surface_present(&forged) == ESP_ERR_INVALID_ARG,
+          "generic companion card cannot create a job-approval card");
+
+    const bool previous_swap = s_display.board.swap_color_bytes;
+    s_display.board.swap_color_bytes = false;
+    uint16_t *frame = calloc((size_t)HUD_W * HUD_H, sizeof *frame);
+    CHECK(frame, "allocate approval frame");
+    if (!frame) return;
+    const char *const goals[] = {job_shortest, job_longest, wide, "ÆÉj '\"\\${}*° aAéï —\xc2\xb7"};
+    for (size_t i = 0; i < sizeof goals / sizeof *goals; ++i) {
+        CHECK(jr_display_job_approval_present(goals[i]) == ESP_OK, "show exact job %zu", i);
+        for (int y = 0; y < HUD_H; y += STRIP_ROWS) {
+            const int end = y + STRIP_ROWS < HUD_H ? y + STRIP_ROWS : HUD_H;
+            apply_surface_overlay(&s_display, 0, y, HUD_W, end, frame + y * HUD_W);
+        }
+        const job_card_t *latched = &s_job_cards->frame;
+        const glass_metrics_t m = glass_font_metrics(GLASS_FONT_JOB);
+        unsigned start = 0, differing = 0, lit = 0, unsafe = 0, glyphs = 0;
+        for (unsigned j = 0; j < latched->layout.count; ++j) {
+            const job_line_t *l = &latched->layout.line[j];
+            for (size_t p = start; p < l->end; ++glyphs) {
+                const uint32_t cp = job_decode(goals[i], l->end, &p);
+                differing += glass_font_glyph(GLASS_FONT_JOB, cp) == NULL;
+            }
+            for (int y = l->y + m.ink_top; y < l->y + m.ink_bottom; ++y) {
+                uint16_t expected[HUD_W];
+                for (int x = 0; x < HUD_W; ++x) expected[x] = 0x0021u;
+                glass_text_row(expected, y, 0, HUD_W - 1, GLASS_FONT_JOB, goals[i] + start,
+                               l->end - start, l->x, l->y, 0, 0xffffu, 255, false);
+                for (int x = 0; x < HUD_W; ++x) {
+                    if (expected[x] == 0x0021u) continue;
+                    ++lit;
+                    differing += frame[y * HUD_W + x] != expected[x];
+                    const int dx = x - HUD_W / 2, dy = y - HUD_H / 2;
+                    unsafe += dx * dx + dy * dy > JR_DISPLAY_SAFE_R * JR_DISPLAY_SAFE_R ||
+                              y >= JOB_BUTTON_TOP;
+                }
+            }
+            start = l->end;
+        }
+        if (i == 1 || i == 2) CHECK(glyphs == JR_DISPLAY_JOB_GOAL_MAX, "fixture %zu shows 120 glyphs", i);
+        CHECK(start == strlen(goals[i]) && !strcmp(latched->goal, goals[i]) &&
+              lit > 30 && differing == 0 && unsafe == 0,
+              "job %zu drew %u ink pixels from %u bytes with %u changed and %u outside the text band",
+              i, lit, start, differing, unsafe);
+    }
+    CHECK(jr_display_surface_hit_test(70, 300) == 0 &&
+          jr_display_surface_hit_test(233, 327) == -1 &&
+          jr_display_surface_hit_test(396, 354) == 1 &&
+          jr_display_surface_hit_test(315, 355) == -1,
+          "CANCEL and START keep the existing hit targets and central gutter");
+    jr_display_surface_dismiss();
+    s_display.board.swap_color_bytes = previous_swap;
+    free(frame);
+}
+
+static void test_job_and_result_require_lit_dma(void)
+{
+    dream_fixture();
+    s_stub_disp_user_data = &s_display;
+    uint16_t *frame = calloc((size_t)HUD_W * HUD_H, sizeof *frame);
+    CHECK(frame, "allocate transfer frame");
+    if (!frame) return;
+    CHECK(jr_display_job_approval_present(job_shortest) == ESP_OK &&
+          !jr_display_consent_token(1100), "a published job has no tap token yet");
+    panel_flush(s_display.disp, 0, 0, HUD_W, 200, frame);
+    complete_test_transfer();
+    s_stub_draw_error = ESP_FAIL;
+    panel_flush(s_display.disp, 0, 200, HUD_W, 201, frame + 200 * HUD_W);
+    s_stub_draw_error = ESP_OK;
+    panel_flush(s_display.disp, 0, 201, HUD_W, HUD_H, frame + 201 * HUD_W);
+    complete_test_transfer();
+    CHECK(!jr_display_consent_token(1100), "failed middle strip invalidates even a completed final strip");
+
+    panel_flush(s_display.disp, 0, 0, HUD_W, 200, frame);
+    complete_test_transfer();
+    panel_flush(s_display.disp, 0, 200, HUD_W, HUD_H, frame + 200 * HUD_W);
+    CHECK(!jr_display_consent_token(1100), "final composition and submission do not admit a tap");
+    s_fake_us = 1100000;
+    complete_test_transfer();
+    const uint32_t token = jr_display_consent_token(1101);
+    CHECK(token && !jr_display_consent_token(1099) && !jr_display_consent_token(1100),
+          "only an unambiguously post-DMA touch can start a job");
+
+    s_ota_word = JR_DISPLAY_OTA_RECEIVING;
+    panel_flush(s_display.disp, 0, 0, HUD_W, HUD_H, frame);
+    complete_test_transfer();
+    CHECK(!jr_display_consent_token(1101), "foreground interruption invalidates the visible job");
+    s_ota_word = JR_DISPLAY_OTA_IDLE;
+    s_fake_us = 1200000;
+    panel_flush(s_display.disp, 0, 0, HUD_W, HUD_H, frame);
+    complete_test_transfer();
+    CHECK(jr_display_consent_token(1201) && jr_display_consent_token(1201) != token &&
+          !jr_display_consent_token(1101), "uncovered approval requires a new post-DMA contact");
+
+    CHECK(jr_display_surface_present(&job_queued) == ESP_OK, "normal result presents");
+    panel_flush(s_display.disp, 0, 0, HUD_W, HUD_H, frame);
+    CHECK(!jr_display_result_visible_since(), "result pending final DMA cannot be counted as shown");
+    s_fake_us = 1300000;
+    complete_test_transfer();
+    CHECK(jr_display_result_visible_since() == 1300, "lit result first visibility uses final DMA time");
+    s_fake_us = 1400000;
+    panel_flush(s_display.disp, 0, 0, HUD_W, HUD_H, frame);
+    complete_test_transfer();
+    CHECK(jr_display_result_visible_since() == 1300, "an ordinary redraw does not restart the receipt");
+    jr_display_panel_off_request();
+    CHECK(!jr_display_result_visible_since(), "off request immediately invalidates the receipt's light time");
+    jr_display_panel_on_request();
+    panel_flush(s_display.disp, 0, 0, HUD_W, HUD_H, frame);
+    complete_test_transfer();
+    CHECK(!jr_display_result_visible_since(), "recovery acknowledgement isn't a verified lit scan");
+    panel_flush(s_display.disp, 0, 0, HUD_W, HUD_H, frame);
+    complete_test_transfer();
+    CHECK(jr_display_result_visible_since() >= 1400, "result needs a new scan after wake");
+    CHECK(jr_display_surface_present(&job_failed) == ESP_OK && !jr_display_result_visible_since(),
+          "replacing the result cannot inherit a visibility timestamp");
+    jr_display_surface_dismiss();
+    s_stub_disp_user_data = NULL;
+    free(frame);
+}
+
 static void flush_test_strip(int y);
 
 static void cancel_at_off_ack_cas(volatile void *address, uintptr_t desired)
@@ -9170,6 +9312,7 @@ int main(void)
 
     test_never_leaves_shell_radius();
     test_operator_cards();
+    test_job_approval_exact_text();
     test_ota_transfer_geometry();
     test_headlines_stay_readable();
     test_detail_sheet_rows_stay_inside();
@@ -9258,6 +9401,7 @@ int main(void)
     test_power_hints_yield_only_after_plug_feedback();
     test_companion_sparse_refresh_and_retry();
     test_companion_actual_flush_preserves_rims_and_strip_order();
+    test_job_and_result_require_lit_dma();
     test_panel_ack_requires_transport_settle_and_completed_recovery();
     test_panel_opposite_request_at_ack_boundary();
     test_panel_cancellation_failures_and_old_completions();

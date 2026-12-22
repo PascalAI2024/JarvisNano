@@ -57,6 +57,7 @@
  *   set ota idle|preflight|blocked|receiving PCT|verifying|rebooting|probation|valid|failed [PCT]|rollback
  *   set condition TEXT    the weather's condition word ("MAINLY CLEAR")
  *   set card progress [0..100]|success|error|notice|consent [0..100]|choice|off
+ *   set card job-shortest|job-longest|job-widest|job-queued|job-failed
  *   set expression NAME [CAPTION]   present a companion gesture, or off to dismiss
  */
 #include <stdint.h>
@@ -69,6 +70,7 @@
 
 #include "idf_stubs.inc"
 #include "frame_scenes.inc"
+#include "../job_card_cases.h"
 
 #define PV_PRE_FRAMES 36
 
@@ -695,6 +697,18 @@ static bool pv_card(const char *args)
             .action_count = 2, .action_labels = {"Deny", "Allow"} };
     } else if (n != 1) {
         return false;
+    } else if (!strcmp(kind, "job-shortest")) {
+        return jr_display_job_approval_present(job_shortest) == ESP_OK;
+    } else if (!strcmp(kind, "job-longest")) {
+        return jr_display_job_approval_present(job_longest) == ESP_OK;
+    } else if (!strcmp(kind, "job-widest")) {
+        char goal[JR_DISPLAY_JOB_GOAL_CAP];
+        job_widest(goal);
+        return jr_display_job_approval_present(goal) == ESP_OK;
+    } else if (!strcmp(kind, "job-queued")) {
+        return jr_display_surface_present(&job_queued) == ESP_OK;
+    } else if (!strcmp(kind, "job-failed")) {
+        return jr_display_surface_present(&job_failed) == ESP_OK;
     } else if (!strcmp(kind, "choice")) {
         card = (jr_display_surface_t){ .kind = JR_DISPLAY_SURFACE_CHOICE,
             .title = "Pick a profile", .body = "How should the screen behave on battery?",

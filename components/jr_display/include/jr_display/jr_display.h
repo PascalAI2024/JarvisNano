@@ -62,6 +62,7 @@ typedef enum {
     JR_DISPLAY_SURFACE_CHOICE,
     JR_DISPLAY_SURFACE_CONSENT,
     JR_DISPLAY_SURFACE_EXPRESSION,
+    JR_DISPLAY_SURFACE_JOB_APPROVAL, /* Local only, via jr_display_job_approval_present. */
 } jr_display_surface_kind_t;
 
 /* Expression names travel in title. The optional caption is body. */
@@ -300,8 +301,19 @@ void jr_display_set_shell_state(bool shade_open, bool agent_active,
 /* Desk/companion surface. Present/dismiss are thread-safe. hit_test returns a
  * zero-based action index or -1 and uses exactly the geometry drawn on glass. */
 esp_err_t jr_display_surface_present(const jr_display_surface_t *surface);
+
+/* Exact UTF-8 approval text at body size; no truncation or glyph substitution.
+ * Only this local entry point can present CANCEL (0) and START (1). */
+#define JR_DISPLAY_JOB_GOAL_MAX 120U
+#define JR_DISPLAY_JOB_GOAL_CAP (4U * JR_DISPLAY_JOB_GOAL_MAX + 1U)
+bool jr_display_job_text_valid(const char *goal);
+esp_err_t jr_display_job_approval_present(const char *goal);
+
 void jr_display_surface_dismiss(void);
 bool jr_display_surface_is_active(void);
+/* Boot-relative time of the current RESULT's first uninterrupted lit full
+ * scan, or zero if hidden, replaced, or not yet transferred. Not optical. */
+uint32_t jr_display_result_visible_since(void);
 bool jr_display_expression_active(void);
 
 /* The saved character is independent of watch dials and one-shot reactions.

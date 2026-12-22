@@ -81,6 +81,7 @@ typedef struct {
     TaskHandle_t task;
     input_start_state_t start_state;
     uint32_t dropped_events;
+    uint32_t contact_ms;
 } touch_input_ctx_t;
 
 static const char *TAG = "jr_hal_touch";
@@ -109,7 +110,8 @@ static void touch_emit(touch_input_ctx_t *ctx, jr_input_kind_t kind,
         .delta_x = (int16_t)end_x - (int16_t)start_x,
         .delta_y = (int16_t)end_y - (int16_t)start_y,
         .duration_ms = duration_ms,
-        .emitted_ms = (uint32_t)(esp_timer_get_time() / 1000),
+        .emitted_ms = kind == JR_INPUT_TAP ? ctx->contact_ms
+                     : (uint32_t)(esp_timer_get_time() / 1000),
         .direction = direction,
         .flags = flags,
     };
@@ -434,6 +436,7 @@ static void touch_worker(void *arg)
                 press_samples = 0;
                 moved_beyond_hold = false;
                 press_tick = touch_tick;
+                ctx->contact_ms = (uint32_t)(esp_timer_get_time() / 1000);
                 first_x = x;
                 first_y = y;
                 const int32_t bdx0 = (int32_t)x - 232;

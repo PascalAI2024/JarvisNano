@@ -86,6 +86,7 @@ typedef enum {
     GLASS_FONT_TEXT,      /* Medium,   cap 15 px: body text                 */
     GLASS_FONT_VALUE,     /* Medium,   cap 24 px: units and short values    */
     GLASS_FONT_HERO,      /* Medium,   cap 59 px: digits - minus colon only */
+    GLASS_FONT_JOB,       /* Medium,   cap 15 px: exact mixed-case job text */
     GLASS_FONT_COUNT
 } glass_font_id_t;
 
@@ -125,8 +126,8 @@ typedef struct {
 /* All zero for an unknown font. */
 glass_metrics_t glass_font_metrics(glass_font_id_t font);
 
-/* Code point -> glyph, or NULL. Lowercase folds to uppercase and '*' is the
- * degree sign (the 5x7 font's spelling). */
+/* Code point -> glyph, or NULL. Legacy faces fold lowercase to uppercase
+ * and use '*' for degrees. The job atlas has no aliases. */
 const glass_glyph_t *glass_font_glyph(glass_font_id_t font, uint32_t cp);
 
 /* Width of `len` bytes of UTF-8 (stops at NUL): the sum of the glyph advances

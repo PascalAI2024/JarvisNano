@@ -672,7 +672,7 @@ static void test_charsets(void)
 
 static void test_metrics(void)
 {
-    const int caps[] = {11, 15, 24, 59};
+    const int caps[] = {11, 15, 24, 59, 15};
     for (int f = 0; f < GLASS_FONT_COUNT; f++) {
         const glass_metrics_t m = glass_font_metrics((glass_font_id_t)f);
         CHECK(m.cap_h == caps[f], "font %d cap height %d, designed %d", f, m.cap_h, caps[f]);
@@ -1115,10 +1115,9 @@ static void test_glyph_lookup_matches_scan(void)
         const glass_font_t *ft = &glass_fonts[f];
         for (uint32_t cp = 0; cp < 0x2200u; cp++) {
             uint32_t want_cp = cp;
-            if (cp >= 'a' && cp <= 'z') {
-                want_cp -= 'a' - 'A';
-            } else if (cp == '*') {
-                want_cp = 0xB0u;
+            if (f != GLASS_FONT_JOB) {
+                if (cp >= 'a' && cp <= 'z') want_cp -= 'a' - 'A';
+                else if (cp == '*') want_cp = 0xB0u;
             }
             const glass_glyph_t *want = NULL;
             for (size_t i = 0; i < ft->n_glyphs; i++) {

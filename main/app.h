@@ -111,6 +111,7 @@ void shell_update_light(const jr_imu_t *imu);
 #define LOCAL_TOOL_RESULT_CAP 4U
 #define LOCAL_TOOL_ERROR_CAP  576U
 #define TOOL_CONSENT_TIMEOUT_MS 15000U
+#define SPOKEN_JOB_APPROVAL_MS  45000U
 
 typedef struct {
     uint32_t call_id;
@@ -123,10 +124,12 @@ typedef struct {
 
 typedef struct {
     bool active;
+    bool spoken_job;
     uint32_t call_id;
     char call_id_text[JR_TOOLS_CALL_ID_TEXT_CAP];
     char name[JR_TOOLS_NAME_CAP];
-    char args_json[JR_TOOLS_ARGS_CAP];
+    char args_json[JR_TOOLS_ARGS_CAP]; /* raw remember args or the exact approved goal */
+    char work_item_id[30];
     uint32_t session_gen;
     uint32_t expires_ms;
     uint32_t presented_ms;
@@ -294,6 +297,7 @@ typedef struct {
 typedef struct {
     bool active;
     bool local_owned;
+    bool local_notice;
     char session[BRAIN_SESSION_CAP];
     char id[BRAIN_SURFACE_ID_CAP];
     uint32_t inbox_seq;

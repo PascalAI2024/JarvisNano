@@ -129,6 +129,8 @@ int main(void)
     RUN(edge);
     CHECK(count == 9);
     CHECK(events[1].kind == JR_INPUT_TAP && events[1].x == 465 && events[1].y == 232);
+    /* A tap lifted after the approval scan still belongs to the first sample. */
+    CHECK(events[1].emitted_ms == 40 && events[0].emitted_ms == 80);
     CHECK(events[4].kind == JR_INPUT_TAP && events[4].x == 232 && events[4].y == 465);
     CHECK(events[7].kind == JR_INPUT_TAP && events[7].x == 0 && events[7].y == 232);
 

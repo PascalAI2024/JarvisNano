@@ -317,46 +317,36 @@ static int test_invalid_arguments(void)
 
 /* ---- hands elsewhere ---------------------------------------------------- */
 
-static int test_delegate_task_is_one_work_item(void)
+static int test_delegate_task_requires_physical_path(void)
 {
-    jr_tools_set_board_project(NULL);
-    CHECK(strcmp(jr_tools_board_project(), "jarvisnano-desk") == 0, "default project");
+    CHECK(build("delegate_task", "{\"goal\":\"Compare options\","
+                                  "\"physical_confirmed\":true}") ==
+              JR_TOOL_TEMPLATE_UNKNOWN_TOOL && g_out[0] == '\0',
+          "the generic builder cannot submit a spoken job even with synthetic approval");
 
-    CHECK(build("delegate_task", "{\"goal\":\"Find three CO5300 datasheets and note the QSPI ceiling\"}") ==
-              JR_TOOL_TEMPLATE_OK,
-          "delegate_task builds");
-    CHECK(starts(g_out,
-                 "const PJ=\"jarvisnano-desk\";"
-                 "const g=\"Find three CO5300 datasheets and note the QSPI ceiling\";"
-                 "const r=await jarvis.coordination.createWorkItem({projectId:PJ,"
-                 "title:g.slice(0,80),description:g,priority:\"normal\","
-                 "identity:{runtime:\"pi\",agentId:\"jarvisnano\",hostId:\"jarvisnano\","),
-          "the goal becomes one work item on the paired project with the device's identity");
-    CHECK(strstr(g_out, "return {id:String(r.id||r.workItemId||\"\").slice(0,40),"
-                        "title:String(r.title||g.slice(0,80)),status:String(r.status||\"queued\")}") != NULL,
-          "and returns id, title, status only");
-    CHECK(strstr(g_out, "await") == strstr(g_out, "await jarvis.coordination.createWorkItem"),
-          "one round trip: the only await is the create");
-    CHECK(strlen(g_out) < 700U, "the program fits the code slot with room");
+    const char *id = "nano-example-001";
+    const char *goal = "Compare options";
+    CHECK(jr_tools_build_spoken_job_code("test-board", goal, "id\";x=1",
+                                          g_out, sizeof g_out) ==
+              JR_TOOL_TEMPLATE_INVALID_ARGS && g_out[0] == '\0',
+          "an invalid work item id cannot change the program");
+    CHECK(jr_tools_build_spoken_job_code("bad\"board", goal, id,
+                                          g_out, sizeof g_out) ==
+              JR_TOOL_TEMPLATE_INVALID_ARGS && g_out[0] == '\0',
+          "an invalid project id cannot change the program");
 
-    char goal[700];
-    memset(goal, 'g', sizeof goal - 1U);
-    goal[sizeof goal - 1U] = '\0';
-    char args[760];
-    snprintf(args, sizeof args, "{\"goal\":\"%.601s\"}", goal);
-    CHECK(build("delegate_task", args) == JR_TOOL_TEMPLATE_INVALID_ARGS,
-          "601 characters is over the 600 cap");
-    snprintf(args, sizeof args, "{\"goal\":\"%.600s\"}", goal);
-    CHECK(build("delegate_task", args) == JR_TOOL_TEMPLATE_OK, "600 is the cap");
-    CHECK(build("delegate_task", "{}") == JR_TOOL_TEMPLATE_INVALID_ARGS, "a goal is required");
-    CHECK(build("delegate_task", "{\"goal\":\"x\",\"priority\":\"high\"}") ==
-              JR_TOOL_TEMPLATE_INVALID_ARGS,
-          "priority is not an argument");
-    CHECK(build("delegate_task", "{\"goal\":\"a\\\");globalThis.pwned=1;//\"}") ==
-              JR_TOOL_TEMPLATE_OK,
-          "a hostile goal builds");
-    CHECK(strstr(g_out, "const g=\"a\\\");globalThis.pwned=1;//\";") != NULL,
-          "and stays inside its string literal");
+    char too_long[JR_TOOLS_SPOKEN_GOAL_CAP + 1U];
+    memset(too_long, 'g', sizeof too_long - 1U);
+    too_long[sizeof too_long - 1U] = '\0';
+    CHECK(jr_tools_build_spoken_job_code("test-board", too_long, id,
+                                          g_out, sizeof g_out) ==
+              JR_TOOL_TEMPLATE_TOO_LARGE && g_out[0] == '\0',
+          "an oversized job is refused instead of being clipped");
+
+    char tiny[8];
+    CHECK(jr_tools_build_spoken_job_code("test-board", goal, id, tiny, sizeof tiny) ==
+              JR_TOOL_TEMPLATE_TOO_LARGE && tiny[0] == '\0',
+          "a clipped program is never sent");
     return 0;
 }
 
@@ -606,7 +596,7 @@ int main(void)
         test_execute_tool_policy() ||
         test_execute_equivalent_shapes() || test_execute_policy_by_shape() ||
         test_execute_refusal_details() || test_invalid_arguments() ||
-        test_delegate_task_is_one_work_item() || test_delegated_tasks_and_poll_are_projected() ||
+        test_delegate_task_requires_physical_path() || test_delegated_tasks_and_poll_are_projected() ||
         test_board_project_is_a_literal_not_a_program() || test_exec_program_budget() ||
         test_oversize_body_is_a_bounded_answer() || weather_tests(&g_checks) ||
         project_tests(&g_checks)) {

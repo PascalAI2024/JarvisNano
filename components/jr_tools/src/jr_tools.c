@@ -28,6 +28,7 @@
 #include "jr_tools/jr_weather.h"
 
 static const char *TAG = "jr_tools";
+static const char SPOKEN_JOB_NAME[] = "delegate_task";
 
 #define JR_TOOLS_JOB_QUEUE_DEPTH        4U
 #define JR_TOOLS_RESULT_QUEUE_DEPTH     4U
@@ -84,11 +85,20 @@ typedef struct {
     uint32_t call_id;
     char call_id_text[JR_TOOLS_CALL_ID_TEXT_CAP];
     char name[JR_TOOLS_NAME_CAP];
-    char args_json[JR_TOOLS_ARGS_CAP]; /* redacted shape when oversize_key is set */
+    union {
+        char args_json[JR_TOOLS_ARGS_CAP]; /* redacted shape when oversize_key is set */
+        struct {
+            char goal[JR_TOOLS_SPOKEN_GOAL_CAP];
+            char work_item_id[JR_TOOLS_WORK_ITEM_ID_CAP];
+            char project_id[JR_TOOLS_BOARD_PROJECT_CAP];
+            uint32_t config_gen;
+        } spoken;
+    };
     uint64_t oversize_key;
     uint32_t session_gen;
     uint32_t turn;
     bool physical_confirmed;
+    bool spoken_approved;
     bool (*consult_allowed)(void);
 } owned_job_t;
 
@@ -166,6 +176,7 @@ static bool cancellation_matches(const cancel_entry_t *entry,
 
 static bool job_cancelled(const owned_job_t *job, bool consume)
 {
+    if (job->spoken_approved) return false;
     bool found = false;
     taskENTER_CRITICAL(&s_tools.lock);
     for (size_t i = 0; i < JR_TOOLS_CANCEL_SLOTS; ++i) {
@@ -183,6 +194,7 @@ static bool job_cancelled(const owned_job_t *job, bool consume)
 
 static bool job_stale(const owned_job_t *job)
 {
+    if (job->spoken_approved) return false;
     uint32_t current;
     taskENTER_CRITICAL(&s_tools.lock);
     current = s_tools.session_gen;
@@ -215,7 +227,11 @@ static void set_error_json(jr_tool_result_t *result, jr_tool_status_t status)
     case JR_TOOL_STATUS_BAD_RESPONSE:
         code = "bad_response"; message = "JarvisMCP returned an invalid response"; break;
     case JR_TOOL_STATUS_UNAVAILABLE:
-        code = "unavailable"; message = "Tool unavailable"; break;
+        code = "unavailable";
+        message = strcmp(result->name, SPOKEN_JOB_NAME) == 0
+            ? "This gateway route does not support starting spoken jobs"
+            : "Tool unavailable";
+        break;
     case JR_TOOL_STATUS_RATE_LIMITED:
         code = "rate_limited"; message = "Tool is cooling down"; break;
     case JR_TOOL_STATUS_INTERNAL_ERROR:
@@ -398,12 +414,36 @@ static bool response_from_mcp(const char *raw, jr_tool_result_t *result)
     return ok;
 }
 
-static bool is_typed_device_endpoint(const char *url)
+/* A 2xx or a projected/truncated response is not evidence of an approved
+ * mutation. Only the fixed program's explicit acknowledgement will do. */
+static jr_tool_status_t receive_mcp_body(char *raw, size_t len,
+                                        const char *work_item_id,
+                                        jr_tool_result_t *result)
 {
-    return url != NULL && strstr(url, "/device/v1/invoke") != NULL;
+    raw[len] = '\0';
+    if (work_item_id == NULL) {
+        return response_from_mcp(raw, result) ? JR_TOOL_STATUS_OK
+                                             : JR_TOOL_STATUS_BAD_RESPONSE;
+    }
+
+    cJSON *root = cJSON_ParseWithOpts(raw, NULL, true);
+    const cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "result");
+    if (payload == NULL) payload = root;
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(payload, "id");
+    const cJSON *status = cJSON_GetObjectItemCaseSensitive(payload, "status");
+    const bool queued = cJSON_IsString(id) && strcmp(id->valuestring, work_item_id) == 0 &&
+        cJSON_IsString(status) && strcmp(status->valuestring, "queued") == 0 &&
+        !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "ok")) &&
+        !cJSON_GetObjectItemCaseSensitive(root, "error") &&
+        !cJSON_GetObjectItemCaseSensitive(payload, "error");
+    cJSON_Delete(root);
+    if (!queued) return JR_TOOL_STATUS_BAD_RESPONSE;
+    (void)snprintf(result->response_json, sizeof result->response_json,
+                   "{\"result\":{\"id\":\"%s\",\"status\":\"queued\"}}", work_item_id);
+    return JR_TOOL_STATUS_OK;
 }
 
-static char *build_request_body(const char *url, const char *tool_name,
+static char *build_request_body(bool typed, const char *tool_name,
                                 const char *args_json, const char *code,
                                 bool physical_confirmed,
                                 const char *request_id)
@@ -412,7 +452,7 @@ static char *build_request_body(const char *url, const char *tool_name,
     if (request == NULL) {
         return NULL;
     }
-    if (is_typed_device_endpoint(url)) {
+    if (typed) {
         cJSON *args = strcmp(tool_name, "execute_tool") == 0
             ? jr_tools_execute_args(args_json)
             : cJSON_Parse(args_json != NULL ? args_json : "{}");
@@ -479,11 +519,14 @@ static void mcp_client_maybe_expire(void)
     }
 }
 
-static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
-                                  const char *code, bool physical_confirmed,
-                                  const char *request_id,
+static jr_tool_status_t post_tool(const owned_job_t *job, char *code,
+                                  size_t code_cap, const char *request_id,
                                   jr_tool_result_t *result)
 {
+    const bool spoken = job->spoken_approved;
+    const char *tool_name = job->name;
+    const char *args_json = spoken ? NULL : job->args_json;
+    const char *work_item_id = spoken ? job->spoken.work_item_id : NULL;
     char url[JR_CFG_MCP_URL_CAP] = {0};
     char key[JR_CFG_MCP_KEY_CAP] = {0};
     char auth[JR_CFG_MCP_KEY_CAP + 8U] = {0};
@@ -494,8 +537,28 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
         return JR_TOOL_STATUS_NOT_CONFIGURED;
     }
 
-    char *body = build_request_body(url, tool_name, args_json, code,
-                                    physical_confirmed, request_id);
+    const bool typed = strstr(url, "/device/v1/invoke") != NULL;
+    if (spoken) {
+        /* The typed device route takes no JS and does not advertise an
+         * approved spoken-job mutation. Never switch routes or credentials. */
+        const size_t len = strlen(url);
+        if (typed || len < 4U || strcmp(url + len - 4U, "/act") != 0) {
+            secure_zero(key, sizeof key);
+            return JR_TOOL_STATUS_UNAVAILABLE;
+        }
+        if (cfg_gen != job->spoken.config_gen) {
+            secure_zero(key, sizeof key);
+            return JR_TOOL_STATUS_NOT_CONFIGURED;
+        }
+        if (jr_tools_build_spoken_job_code(job->spoken.project_id,
+                                          job->spoken.goal, work_item_id,
+                                          code, code_cap) != JR_TOOL_TEMPLATE_OK) {
+            secure_zero(key, sizeof key);
+            return JR_TOOL_STATUS_INTERNAL_ERROR;
+        }
+    }
+    char *body = build_request_body(typed, tool_name, args_json, code,
+                                    job->physical_confirmed, request_id);
     if (body == NULL) {
         secure_zero(key, sizeof(key));
         return JR_TOOL_STATUS_INTERNAL_ERROR;
@@ -574,7 +637,7 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
         /* A stale keep-alive socket commonly surfaces as open/write failure or
          * immediate EOF (announced < 0, http_status == 0) on the reused handle.
          * Tear it down and reconnect once cleanly. */
-        if (reused && attempt == 0 &&
+        if (!spoken && reused && attempt == 0 &&
             (err != ESP_OK || sent < body_len ||
              (announced < 0 && result->http_status == 0))) {
             ESP_LOGI(TAG, "mcp keep-alive stale (err=%d sent=%u/%u status=%d), reconnecting",
@@ -585,13 +648,13 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
         }
 
         if (err == ESP_OK && sent == body_len &&
-            (announced >= 0 || result->http_status > 0)) {
+            (result->http_status > 0 || (!spoken && announced >= 0))) {
             if (result->http_status < 200 || result->http_status >= 300) {
                 outcome = JR_TOOL_STATUS_HTTP_ERROR;
             } else if (announced > (int64_t)JR_TOOLS_HTTP_BODY_CAP) {
                 note_oversize(tool_name, args_json, announced, 0U,
                               JR_TOOLS_HTTP_BODY_CAP, result);
-                outcome = JR_TOOL_STATUS_OK;
+                outcome = spoken ? JR_TOOL_STATUS_BAD_RESPONSE : JR_TOOL_STATUS_OK;
             } else {
                 /* Prefer 32 KB strictly in PSRAM (0 B internal SRAM). If PSRAM
                  * allocation fails, fall back cleanly to the 8 KB cap. */
@@ -611,7 +674,7 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
                 if (fallback_oversize) {
                     note_oversize(tool_name, args_json, announced, 0U,
                                   body_cap, result);
-                    outcome = JR_TOOL_STATUS_OK;
+                    outcome = spoken ? JR_TOOL_STATUS_BAD_RESPONSE : JR_TOOL_STATUS_OK;
                 } else if (raw == NULL) {
                     outcome = JR_TOOL_STATUS_INTERNAL_ERROR;
                 } else {
@@ -621,11 +684,10 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
                         /* Never ask for more bytes than announced: on a
                          * keep-alive socket, reading past Content-Length waits
                          * out the full HTTP timeout. */
-                        if (announced >= 0 && have >= (size_t)announced) {
-                            raw[have] = '\0';
-                            outcome = response_from_mcp(raw, result)
-                                          ? JR_TOOL_STATUS_OK
-                                          : JR_TOOL_STATUS_BAD_RESPONSE;
+                        if ((announced > 0 && have >= (size_t)announced) ||
+                            (announced == 0 && have == 0U &&
+                             esp_http_client_is_complete_data_received(client))) {
+                            outcome = receive_mcp_body(raw, have, work_item_id, result);
                             break;
                         }
                         size_t room = body_cap - have;
@@ -637,13 +699,10 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
                             int got = esp_http_client_read(client, &extra, 1);
                             if (got > 0) {
                                 overflow = true;
-                            } else if (got == 0) {
-                                raw[have] = '\0';
-                                outcome = response_from_mcp(raw, result)
-                                              ? JR_TOOL_STATUS_OK
-                                              : JR_TOOL_STATUS_BAD_RESPONSE;
-                            } else {
-                                outcome = JR_TOOL_STATUS_NETWORK_ERROR;
+                            } else if (got == 0 &&
+                                       (!spoken ||
+                                        esp_http_client_is_complete_data_received(client))) {
+                                outcome = receive_mcp_body(raw, have, work_item_id, result);
                             }
                             break;
                         }
@@ -653,25 +712,21 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
                             break;
                         }
                         if (got == 0) {
-                            raw[have] = '\0';
-                            outcome = response_from_mcp(raw, result)
-                                          ? JR_TOOL_STATUS_OK
-                                          : JR_TOOL_STATUS_BAD_RESPONSE;
+                            if (!spoken || esp_http_client_is_complete_data_received(client)) {
+                                outcome = receive_mcp_body(raw, have, work_item_id, result);
+                            }
                             break;
                         }
                         have += (size_t)got;
                         if (esp_http_client_is_complete_data_received(client)) {
-                            raw[have] = '\0';
-                            outcome = response_from_mcp(raw, result)
-                                          ? JR_TOOL_STATUS_OK
-                                          : JR_TOOL_STATUS_BAD_RESPONSE;
+                            outcome = receive_mcp_body(raw, have, work_item_id, result);
                             break;
                         }
                     }
                     if (overflow) {
                         note_oversize(tool_name, args_json, announced,
                                       body_cap + 1U, body_cap, result);
-                        outcome = JR_TOOL_STATUS_OK;
+                        outcome = spoken ? JR_TOOL_STATUS_BAD_RESPONSE : JR_TOOL_STATUS_OK;
                     } else if (outcome == JR_TOOL_STATUS_OK &&
                                esp_http_client_is_complete_data_received(client)) {
                         keep_conn = true;
@@ -687,7 +742,9 @@ static jr_tool_status_t post_tool(const char *tool_name, const char *args_json,
         } else {
             mcp_client_close();
         }
-        break;
+        /* A missing response may mean the create already committed. Retry
+         * only a transport error, once, with the same serialized body. */
+        if (!spoken || outcome != JR_TOOL_STATUS_NETWORK_ERROR) break;
     }
 
     secure_zero(auth, sizeof(auth));
@@ -784,8 +841,8 @@ static jr_tool_status_t fetch_weather(jr_tool_result_t *result)
     return outcome;
 }
 
-/* Cancellation and generation changes win races with a completed request;
- * otherwise the outcome stands. */
+/* For session-bound work cancellation and generation changes win races with
+ * a completed request. A physical START commits even if Gemini leaves. */
 static void settle_job(const owned_job_t *job, jr_tool_result_t *result,
                        jr_tool_status_t status)
 {
@@ -889,6 +946,12 @@ static void execute_job(worker_storage_t *worker, jr_tool_refusals_t *refusals)
         set_error_json(result, JR_TOOL_STATUS_CANCELLED);
         return;
     }
+    if (job->spoken_approved) {
+        record_target("coordination.createWorkItem", NULL);
+        settle_job(job, result, post_tool(job, worker->code, sizeof worker->code,
+                                         NULL, result));
+        return;
+    }
     if (job->oversize_key) {
         reject_job(worker, refusals, JR_TOOL_REJECT_TOO_LONG);
         return;
@@ -928,8 +991,7 @@ static void execute_job(worker_storage_t *worker, jr_tool_refusals_t *refusals)
         set_error_json(result, JR_TOOL_STATUS_INTERNAL_ERROR);
         return;
     }
-    jr_tool_status_t status = post_tool(job->name, job->args_json, worker->code,
-                                       job->physical_confirmed,
+    jr_tool_status_t status = post_tool(job, worker->code, sizeof worker->code,
                                        request_id[0] != '\0' ? request_id : NULL,
                                        result);
     secure_zero(request_id, sizeof(request_id));
@@ -968,7 +1030,7 @@ static void tools_task(void *arg)
     }
 }
 
-static esp_err_t apply_config(const char *url, const char *key)
+static esp_err_t apply_config(const char *url, const char *key, const char *project_id)
 {
     char next_url[JR_CFG_MCP_URL_CAP] = {0};
     char next_key[JR_CFG_MCP_KEY_CAP] = {0};
@@ -989,6 +1051,7 @@ static esp_err_t apply_config(const char *url, const char *key)
     memcpy(s_tools.mcp_url, next_url, sizeof(next_url));
     secure_zero(s_tools.mcp_key, sizeof(s_tools.mcp_key));
     memcpy(s_tools.mcp_key, next_key, sizeof(next_key));
+    if (project_id != NULL) (void)jr_tools_set_board_project(project_id);
     s_tools.config_gen++;
     taskEXIT_CRITICAL(&s_tools.lock);
     secure_zero(next_key, sizeof(next_key));
@@ -1012,9 +1075,6 @@ esp_err_t jr_tools_init(const jr_tools_config_t *config)
                           ? config->mcp_url : stored.jarvis_mcp_url;
     const char *key = (config != NULL && config->mcp_key != NULL)
                           ? config->mcp_key : stored.jarvis_mcp_key;
-    if (need_stored) {
-        (void)jr_tools_set_board_project(stored.board_project);
-    }
 
     s_tools.jobs = tools_queue_create(JR_TOOLS_JOB_QUEUE_DEPTH,
                                       sizeof(owned_job_t));
@@ -1034,7 +1094,7 @@ esp_err_t jr_tools_init(const jr_tools_config_t *config)
         return ESP_ERR_NO_MEM;
     }
 
-    esp_err_t err = apply_config(url, key);
+    esp_err_t err = apply_config(url, key, need_stored ? stored.board_project : NULL);
     if (err != ESP_OK) {
         tools_queue_delete(s_tools.jobs);
         tools_queue_delete(s_tools.results);
@@ -1108,8 +1168,8 @@ esp_err_t jr_tools_reload_config(void)
     jr_net_config_t stored = {0};
     esp_err_t err = jr_cfg_load(&stored, JR_CFG_VIEW_INTERNAL);
     if (err == ESP_OK) {
-        err = apply_config(stored.jarvis_mcp_url, stored.jarvis_mcp_key);
-        (void)jr_tools_set_board_project(stored.board_project);
+        err = apply_config(stored.jarvis_mcp_url, stored.jarvis_mcp_key,
+                           stored.board_project);
     }
     secure_zero(&stored, sizeof(stored));
     return err;
@@ -1124,40 +1184,77 @@ bool jr_tools_is_configured(void)
     return configured;
 }
 
-esp_err_t jr_tools_submit(const jr_tool_job_t *job)
+static esp_err_t prepare_job(owned_job_t *owned, const jr_tool_job_t *job,
+                             const char *name)
 {
-    if (!s_tools.initialized || s_tools.task == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (job == NULL || job->name == NULL || job->name[0] == '\0' ||
+    if (!s_tools.initialized || s_tools.task == NULL) return ESP_ERR_INVALID_STATE;
+    if (job == NULL || name == NULL || name[0] == '\0' ||
         ((job->call_id_text == NULL || job->call_id_text[0] == '\0') &&
          job->call_id == 0U)) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    owned_job_t owned = {
-        .call_id = job->call_id,
-        .session_gen = job->session_gen,
-        .turn = job->turn,
-        .physical_confirmed = job->physical_confirmed,
-        .consult_allowed = job->consult_allowed,
-    };
     const char *id_text = job->call_id_text ? job->call_id_text : "";
-    const char *args = (job->args_json && job->args_json[0]) ? job->args_json : "{}";
-    if (!copy_bounded(owned.call_id_text, sizeof(owned.call_id_text), id_text) ||
-        !copy_bounded(owned.name, sizeof(owned.name), job->name)) {
-        secure_zero(&owned, sizeof(owned));
+    if (!copy_bounded(owned->call_id_text, sizeof owned->call_id_text, id_text) ||
+        !copy_bounded(owned->name, sizeof owned->name, name)) {
+        secure_zero(owned, sizeof *owned);
         return ESP_ERR_INVALID_SIZE;
     }
+    owned->call_id = job->call_id;
+    owned->session_gen = job->session_gen;
+    owned->turn = job->turn;
+    return ESP_OK;
+}
+
+static esp_err_t enqueue_job(owned_job_t *owned)
+{
+    BaseType_t queued = xQueueSend(s_tools.jobs, owned, 0);
+    secure_zero(owned, sizeof *owned);
+    return queued == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t jr_tools_submit(const jr_tool_job_t *job)
+{
+    const char *name = job != NULL ? job->name : NULL;
+    if (name != NULL && strcmp(name, SPOKEN_JOB_NAME) == 0) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    owned_job_t owned = {0};
+    const esp_err_t err = prepare_job(&owned, job, name);
+    if (err != ESP_OK) return err;
+
+    owned.physical_confirmed = job->physical_confirmed;
+    owned.consult_allowed = job->consult_allowed;
+    const char *args = (job->args_json && job->args_json[0]) ? job->args_json : "{}";
     if (args[0] == JR_TOOLS_CLIPPED_ARGS[0] ||
         !copy_bounded(owned.args_json, sizeof owned.args_json, args)) {
-        owned.oversize_key = jr_tools_call_key(job->name, args);
+        owned.oversize_key = jr_tools_call_key(name, args);
         jr_tools_describe_rejection(owned.args_json, sizeof owned.args_json,
-                                    job->name, args, JR_TOOL_REJECT_TOO_LONG);
+                                    name, args, JR_TOOL_REJECT_TOO_LONG);
     }
-    BaseType_t queued = xQueueSend(s_tools.jobs, &owned, 0);
-    secure_zero(&owned, sizeof(owned));
-    return queued == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return enqueue_job(&owned);
+}
+
+esp_err_t jr_tools_submit_spoken_job(const jr_tool_job_t *job, const char *goal,
+                                     const char *work_item_id)
+{
+    if (!goal || !*goal || !work_item_id || !*work_item_id) return ESP_ERR_INVALID_ARG;
+    owned_job_t owned = {0};
+    const esp_err_t err = prepare_job(&owned, job, SPOKEN_JOB_NAME);
+    if (err != ESP_OK) return err;
+
+    if (!copy_bounded(owned.spoken.goal, sizeof owned.spoken.goal, goal) ||
+        !copy_bounded(owned.spoken.work_item_id, sizeof owned.spoken.work_item_id,
+                      work_item_id)) {
+        secure_zero(&owned, sizeof owned);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    taskENTER_CRITICAL(&s_tools.lock);
+    strcpy(owned.spoken.project_id, jr_tools_board_project());
+    owned.spoken.config_gen = s_tools.config_gen;
+    taskEXIT_CRITICAL(&s_tools.lock);
+    owned.spoken_approved = true;
+    return enqueue_job(&owned);
 }
 
 esp_err_t jr_tools_cancel(uint32_t call_id, const char *call_id_text)

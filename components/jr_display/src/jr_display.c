@@ -118,6 +118,7 @@ typedef struct {
     uint32_t on_word;
     bool glance_time;
     uint32_t done_ms;
+    uint32_t surface_epoch;
 } display_transfer_t;
 
 typedef struct {
@@ -245,9 +246,18 @@ static portMUX_TYPE s_snapshot_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_surface_mux = portMUX_INITIALIZER_UNLOCKED;
 static jr_display_surface_t s_surface;
 static uint32_t s_surface_serial;
-/* A hold belongs to one uninterrupted presentation, even if the same
- * prompt is shown again. All three fields use s_surface_mux. */
+/* Consent belongs to one uninterrupted presentation, even if the same
+ * prompt is shown again. These fields use s_surface_mux. */
 static uint32_t s_consent_token, s_visible_epoch, s_visible_since;
+static uint32_t s_surface_scan_epoch, s_surface_scan_panel_word;
+/* Jobs and result receipts require a successful, lit full scan. The DMA
+ * completion path publishes the time before publishing its epoch. */
+static _Atomic uint32_t s_surface_done_ms, s_surface_done_epoch;
+static uint32_t s_surface_strip_epoch; /* compositor and panel_flush only */
+static _Atomic uint8_t s_brightness_have = 100; /* presenter reads settling */
+/* Low bits: running=0, off requested=1, off acknowledged=2, recovery=3.
+ * Upper bits are a generation. Old callbacks cannot acknowledge new intent. */
+static volatile uint32_t s_panel_off;
 static _Atomic bool s_canvas_visible;
 static bool s_surface_active;
 static _Atomic uint8_t s_surface_hold_pct;
@@ -1509,6 +1519,7 @@ static uint16_t surface_lerp565(uint16_t c0, uint16_t c1, int t)
 static uint16_t surface_accent(jr_display_surface_kind_t kind, bool is_fail)
 {
     switch (kind) {
+    case JR_DISPLAY_SURFACE_JOB_APPROVAL:
     case JR_DISPLAY_SURFACE_CONSENT:  return 0xFD20u; /* warm amber gold */
     case JR_DISPLAY_SURFACE_CHOICE:   return 0x07FFu; /* electric Glass 3 cyan */
     case JR_DISPLAY_SURFACE_PROGRESS: return 0xA35Fu; /* electric violet */
@@ -1521,6 +1532,7 @@ static uint16_t surface_accent(jr_display_surface_kind_t kind, bool is_fail)
 static const char *surface_eyebrow_text(jr_display_surface_kind_t kind)
 {
     switch (kind) {
+    case JR_DISPLAY_SURFACE_JOB_APPROVAL: return "START JOB?";
     case JR_DISPLAY_SURFACE_CONSENT:  return "APPROVAL";
     case JR_DISPLAY_SURFACE_CHOICE:   return "CHOOSE ONE";
     case JR_DISPLAY_SURFACE_PROGRESS: return "IN PROGRESS";
@@ -1528,6 +1540,14 @@ static const char *surface_eyebrow_text(jr_display_surface_kind_t kind)
     case JR_DISPLAY_SURFACE_NOTICE:
     default:                          return "NOTICE";
     }
+}
+
+#include "job_approval.inc"
+
+static uint32_t surface_next_epoch(void)
+{
+    if (++s_visible_epoch == 0) ++s_visible_epoch;
+    return s_visible_epoch;
 }
 
 static bool surface_clip_x(int y, int *lo, int *hi)
@@ -1909,7 +1929,8 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
     static uint32_t frame;
     static bool active;
     static uint8_t held;
-    static uint32_t serial, started_ms;
+    static uint32_t serial, started_ms, scan_epoch;
+    static const job_card_t *job_frame;
     static ex_pose_t pose;
     const bool new_scan = y1 == 0 || frame != s_frame_no;
     if (new_scan) {
@@ -1920,6 +1941,28 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         if (serial != s_surface_serial) {
             serial = s_surface_serial;
             started_ms = s_fade_prev_ms;
+            if (active && surface.kind == JR_DISPLAY_SURFACE_JOB_APPROVAL) {
+                const job_card_t *pending = &s_job_cards->pending;
+                job_card_t *latched = &s_job_cards->frame;
+                latched->layout = pending->layout;
+                const size_t n = pending->layout.line[pending->layout.count - 1].end;
+                memcpy(latched->goal, pending->goal, n + 1);
+                job_frame = latched;
+            }
+        }
+        scan_epoch = 0;
+        if (active && (surface.kind == JR_DISPLAY_SURFACE_JOB_APPROVAL ||
+                       surface.kind == JR_DISPLAY_SURFACE_RESULT)) {
+            const uint32_t power = diag_load(&s_panel_off);
+            if ((power & 3U) != 0U || !atomic_load(&s_brightness_have)) {
+                s_surface_scan_epoch = 0;
+            } else {
+                if (!s_surface_scan_epoch || s_surface_scan_panel_word != power) {
+                    s_surface_scan_epoch = surface_next_epoch();
+                    s_surface_scan_panel_word = power;
+                }
+                scan_epoch = s_surface_scan_epoch;
+            }
         }
         held = atomic_load_explicit(&s_surface_hold_pct, memory_order_acquire);
         taskEXIT_CRITICAL(&s_surface_mux);
@@ -1937,8 +1980,10 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         draw_expression(ctx, y1, y2, pixels, &pose, surface.body);
         return;
     }
+    const bool job = surface.kind == JR_DISPLAY_SURFACE_JOB_APPROVAL;
     const bool failed = surface.kind == JR_DISPLAY_SURFACE_RESULT &&
-        (surface_prefix_ci(surface.title, "FAIL") || surface_prefix_ci(surface.title, "ERR"));
+        (surface_prefix_ci(surface.title, "FAIL") || surface_prefix_ci(surface.title, "ERR") ||
+         surface_eq_ci(surface.title, "JOB FAILED"));
     const bool progress = surface.kind == JR_DISPLAY_SURFACE_PROGRESS;
     const int count = surface.action_count;
     const bool consent = surface.kind == JR_DISPLAY_SURFACE_CONSENT && count == 2;
@@ -1952,6 +1997,9 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
                        consent ? "TAP LEFT \xC2\xB7 HOLD RIGHT" :
                        count ? "TAP TO SELECT" : progress ? "DOUBLE TAP TO EXIT" : "TAP TO DISMISS";
     const int lw = glass_text_width(GLASS_FONT_LABEL, label, strlen(label), 3);
+    const int label_y = job ? (job_frame->layout.count < JOB_LINE_MAX ? 91 : 72) :
+                              count ? 62 : 76;
+    const glass_metrics_t job_metrics = job ? glass_font_metrics(GLASS_FONT_JOB) : (glass_metrics_t){0};
     const int hw = glass_text_width(GLASS_FONT_LABEL, hint, strlen(hint), 1);
 
     int pct = progress ? surface_parse_pct_one(surface.body) : -1;
@@ -2000,7 +2048,7 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
 
     /* These point into the latched card. Measure the copy just once per scan. */
     static surface_text_t title_text, body_text;
-    if (new_scan) {
+    if (new_scan && !job) {
         surface_layout(&body_text, body, cx, count ? 248 : 297, 312, 3, GLASS_FONT_TEXT);
         surface_layout(&title_text, surface.title, cx,
                        (count ? 189 : 231) + (body_text.n ? 0 : 25), 320, 2, GLASS_FONT_VALUE);
@@ -2054,23 +2102,28 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         }
 
         glass_text_row(row, y, lo, hi, GLASS_FONT_LABEL, label, strlen(label),
-                       cx - lw / 2, count ? 62 : 76, 3, ink, 255, swap);
+                       cx - lw / 2, label_y, 3, ink, 255, swap);
         if (pct >= 0) {
             const int base = mark_y + hero_h / 2;
             glass_text_row(row, y, lo, hi, GLASS_FONT_HERO, digits, n, digit_x,
                            base - hero_h, 0, 0xFFFFu, 255, swap);
             glass_text_row(row, y, lo, hi, GLASS_FONT_VALUE, "%", 1, digit_x + digit_w + 6,
                            base - value_h, 0, ink, 255, swap);
-        } else {
+        } else if (!job) {
             surface_symbol_row(row, y, lo, hi, swap, mark_y, surface.kind, failed, accent, ink);
         }
-        surface_lines_row(row, y, lo, hi, swap, &title_text, 0xFFFFu);
-        surface_lines_row(row, y, lo, hi, swap, &body_text, 0xCF1Fu);
+        if (job) {
+            job_text_row(row, y, lo, hi, swap, job_frame, job_metrics);
+        } else {
+            surface_lines_row(row, y, lo, hi, swap, &title_text, 0xFFFFu);
+            surface_lines_row(row, y, lo, hi, swap, &body_text, 0xCF1Fu);
+        }
 
         if (y >= 300 && y <= 354) {
             for (int i = 0; i < count; ++i) {
                 const int bx = 70 + i * (button_w + 8);
-                const uint16_t edge = consent ? (i ? 0x4F14u : 0xFAF0u) : accent;
+                const uint16_t edge = job ? (i ? 0x4F14u : 0x9517u) :
+                                      consent ? (i ? 0x4F14u : 0xFAF0u) : accent;
                 surface_rrect_row(row, y, lo, hi, bx, 300, bx + button_w, 354, 19,
                                   edge, 42, edge, 210, 0xFFFFu, 75, swap);
                 if (hold && i == 1) {
@@ -2090,13 +2143,13 @@ static void apply_surface_overlay(jr_display_ctx_t *ctx, int x1, int y1,
         glass_text_row(row, y, lo, hi, GLASS_FONT_LABEL, hint, strlen(hint),
                        cx - hw / 2, 375, 1, hold ? 0x9FF9u : 0x9517u, 255, swap);
     }
+    s_surface_strip_epoch = scan_epoch;
     if (consent && y2 == HUD_H) {
         const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
         taskENTER_CRITICAL(&s_surface_mux);
         if (s_surface_active && serial == s_surface_serial && !s_consent_token) {
-            if (++s_visible_epoch == 0) ++s_visible_epoch;
             s_visible_since = now;
-            s_consent_token = s_visible_epoch;
+            s_consent_token = surface_next_epoch();
         }
         taskEXIT_CRITICAL(&s_surface_mux);
     }
@@ -3051,7 +3104,6 @@ void jr_display_clock_set_date(int wday, int mday, int mon)
  * kills idle-rate rewrites. */
 #define JR_DISPLAY_BRIGHT_SLEW_MS 600U
 static uint8_t s_brightness_want = 100;   /* written by any task (atomic) */
-static _Atomic uint8_t s_brightness_have = 100; /* presenter reads settling */
 static _Atomic int s_brightness_shown = 100;    /* render task slews */
 static _Atomic bool s_hbm_want;           /* CO5300 HBM 0x66 target (any task) */
 static _Atomic bool s_hbm_have;           /* CO5300 HBM 0x66 applied (render task) */
@@ -3530,10 +3582,6 @@ static volatile uint32_t s_power_word = 0xFFu; /* pct | mv<<8 | usb/charge */
 #define SP_CHIP_HOT_C  70
 static volatile uint32_t s_links_word;
 static char s_links_ip[16];
-/* 0 running, 1 panel-off requested, 2 panel is off (render task only). */
-static volatile uint32_t s_panel_off;
-/* Low bits: running=0, off requested=1, off acknowledged=2, recovery=3.
- * Upper bits are a generation. Old callbacks cannot acknowledge new intent. */
 static volatile uint32_t s_panel_on_ack_word;
 static volatile uint32_t s_panel_on_ack_valid;
 /* OTA status, packed like every other shell word so the updater can publish
@@ -12972,6 +13020,12 @@ static void IRAM_ATTR transfer_publish(jr_display_ctx_t *ctx, display_transfer_t
         expected | TRANSFER_PUBLISHED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
+    if (tag->surface_epoch && panel_request_matches(tag->on_word) &&
+        atomic_load_explicit(&s_brightness_have, memory_order_relaxed) &&
+        atomic_load_explicit(&s_surface_done_epoch, memory_order_relaxed) != tag->surface_epoch) {
+        atomic_store_explicit(&s_surface_done_ms, tag->done_ms, memory_order_relaxed);
+        atomic_store_explicit(&s_surface_done_epoch, tag->surface_epoch, memory_order_release);
+    }
     if (tag->glance_time) {
         uint32_t empty = 0U;
         if (__atomic_compare_exchange_n(&ctx->first_glance_time_transfer_state,
@@ -13004,7 +13058,7 @@ static void IRAM_ATTR transfer_discard_failed(jr_display_ctx_t *ctx)
     }
 }
 
-static display_transfer_t *transfer_reserve(jr_display_ctx_t *ctx, bool glance_time)
+static display_transfer_t *transfer_reserve(jr_display_ctx_t *ctx, bool glance_time, uint32_t surface_epoch)
 {
     transfer_discard_failed(ctx);
     const uint32_t head = __atomic_load_n(&ctx->transfer_head, __ATOMIC_RELAXED);
@@ -13015,6 +13069,7 @@ static display_transfer_t *transfer_reserve(jr_display_ctx_t *ctx, bool glance_t
     const uint32_t flags = __atomic_load_n(&tag->flags, __ATOMIC_ACQUIRE);
     if (flags && !(flags & (TRANSFER_PUBLISHED | TRANSFER_FAILED))) { return NULL; }
     tag->glance_time = glance_time;
+    tag->surface_epoch = surface_epoch;
     tag->on_word = __atomic_load_n(&s_panel_off, __ATOMIC_ACQUIRE);
     tag->done_ms = 0U;
     __atomic_store_n(&tag->flags, TRANSFER_RESERVED, __ATOMIC_RELEASE);
@@ -13134,6 +13189,7 @@ static void foreground_without_card(bool photo)
     atomic_store(&s_canvas_visible, photo);
     taskENTER_CRITICAL(&s_surface_mux);
     s_consent_token = 0;
+    s_surface_scan_epoch = 0;
     taskEXIT_CRITICAL(&s_surface_mux);
 }
 
@@ -13183,10 +13239,12 @@ static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint1
         }
     }
     if (security_wifi_frame.phase != JR_DISPLAY_SECURITY_WIFI_OFF) {
+        if (y1 == 0) foreground_without_card(false);
         security_wifi_rows(ctx, y1, y2, pixels, &security_wifi_frame);
         return true;
     }
     if (security_room_frame) {
+        if (y1 == 0) foreground_without_card(false);
         security_room_rows(ctx, y1, y2, pixels, security_room_frame);
         return true;
     }
@@ -13390,6 +13448,9 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     const bool frame_start = x1 == 0 && y1 == 0;
     uint16_t *outbound = (uint16_t *)pixels;
     bool glance_time;
+    static int surface_next_y; /* a gap or a failed submission breaks this whole scan */
+    if (frame_start) surface_next_y = 0;
+    s_surface_strip_epoch = 0;
     const bool private_strip = compose_strip(ctx, x1, y1, x2, y2, outbound, &glance_time);
     render_account(ctx, frame_start, (uint32_t)(esp_timer_get_time() - t0), (uint32_t)(t0 / 1000));
     /* Wave 2 / Glass 3.7: 60 Hz V-blank TE sync right before strip 0 submission
@@ -13415,8 +13476,23 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
             }
         }
     }
-    display_transfer_t *tag = transfer_reserve(ctx, glance_time);
+    uint32_t surface_epoch = 0;
+    if (s_surface_strip_epoch && x1 == 0 && x2 == HUD_W && y1 == surface_next_y &&
+        atomic_load_explicit(&s_brightness_have, memory_order_relaxed) &&
+        (diag_load(&s_panel_off) & 3U) == 0U) {
+        surface_next_y = y2;
+        if (y2 == HUD_H) surface_epoch = s_surface_strip_epoch;
+    } else {
+        surface_next_y = -1;
+        if (s_surface_strip_epoch && !atomic_load_explicit(&s_brightness_have, memory_order_relaxed)) {
+            taskENTER_CRITICAL(&s_surface_mux);
+            if (s_surface_scan_epoch == s_surface_strip_epoch) s_surface_scan_epoch = 0;
+            taskEXIT_CRITICAL(&s_surface_mux);
+        }
+    }
+    display_transfer_t *tag = transfer_reserve(ctx, glance_time, surface_epoch);
     if (!tag) {
+        surface_next_y = -1;
         diag_store(&ctx->snapshot_frame_dropped, 1U);
         __atomic_store_n(&ctx->last_error, ESP_ERR_NO_MEM, __ATOMIC_RELAXED);
         diag_inc(&ctx->flush_errors);
@@ -13426,6 +13502,7 @@ static void panel_flush(gfx_disp_t *disp, int x1, int y1, int x2, int y2,
     diag_inc(&ctx->flush_submissions);
     esp_err_t err = esp_lcd_panel_draw_bitmap(ctx->board.panel, x1, y1, x2, y2, outbound);
     if (err != ESP_OK) {
+        surface_next_y = -1;
         const uint32_t flags = __atomic_fetch_or(&tag->flags, TRANSFER_FAILED, __ATOMIC_ACQ_REL);
         transfer_discard_failed(ctx);
         /* This strip never reached the panel, so the in-progress software
@@ -15255,6 +15332,7 @@ esp_err_t jr_display_surface_present(const jr_display_surface_t *surface)
     s_surface = *surface;
     ++s_surface_serial;
     s_consent_token = 0;
+    s_surface_scan_epoch = 0;
     s_surface_active = true;
     atomic_store_explicit(&s_surface_hold_pct, 0u, memory_order_release);
     taskEXIT_CRITICAL(&s_surface_mux);
@@ -15264,12 +15342,54 @@ esp_err_t jr_display_surface_present(const jr_display_surface_t *surface)
     return ESP_OK;
 }
 
+bool jr_display_job_text_valid(const char *goal)
+{
+    job_layout_t layout = {0};
+    return job_text_layout(goal, &layout);
+}
+
+esp_err_t jr_display_job_approval_present(const char *goal)
+{
+    job_layout_t layout = {0};
+    if (!job_text_layout(goal, &layout)) return ESP_ERR_INVALID_ARG;
+
+    taskENTER_CRITICAL(&s_surface_mux);
+    struct job_cards *allocation = NULL;
+    if (!s_job_cards) {
+        taskEXIT_CRITICAL(&s_surface_mux);
+        allocation = heap_caps_malloc(sizeof *allocation, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!allocation) return ESP_ERR_NO_MEM;
+        taskENTER_CRITICAL(&s_surface_mux);
+        if (!s_job_cards) {
+            s_job_cards = allocation;
+            allocation = NULL;
+        }
+    }
+    s_job_cards->pending.layout = layout;
+    const size_t n = layout.line[layout.count - 1].end;
+    memcpy(s_job_cards->pending.goal, goal, n + 1);
+    s_surface = (jr_display_surface_t){
+        .kind = JR_DISPLAY_SURFACE_JOB_APPROVAL,
+        .action_count = 2, .action_labels = {"CANCEL", "START"},
+    };
+    ++s_surface_serial;
+    s_consent_token = 0;
+    s_surface_scan_epoch = 0;
+    s_surface_active = true;
+    atomic_store_explicit(&s_surface_hold_pct, 0u, memory_order_release);
+    taskEXIT_CRITICAL(&s_surface_mux);
+    if (allocation) heap_caps_free(allocation);
+    nav_wake();
+    return ESP_OK;
+}
+
 void jr_display_surface_dismiss(void)
 {
     taskENTER_CRITICAL(&s_surface_mux);
     memset(&s_surface, 0, sizeof s_surface);
     s_surface_active = false;
     s_consent_token = 0;
+    s_surface_scan_epoch = 0;
     atomic_store_explicit(&s_surface_hold_pct, 0u, memory_order_release);
     taskEXIT_CRITICAL(&s_surface_mux);
     if (s_display.task != NULL) {
@@ -15298,10 +15418,43 @@ bool jr_display_surface_is_active(void)
     return active;
 }
 
+/* Caller holds s_surface_mux. An old in-flight transfer can still report its
+ * completion, but only the uninterrupted epoch of the current card counts. */
+static uint32_t surface_scanned_epoch(void)
+{
+    if (diag_load(&s_panel_off) != s_surface_scan_panel_word || !atomic_load(&s_brightness_have)) {
+        s_surface_scan_epoch = 0;
+    }
+    return atomic_load_explicit(&s_surface_done_epoch, memory_order_acquire) == s_surface_scan_epoch
+        ? s_surface_scan_epoch : 0;
+}
+
+uint32_t jr_display_result_visible_since(void)
+{
+    uint32_t since = 0;
+    taskENTER_CRITICAL(&s_surface_mux);
+    if (s_surface_active && s_surface.kind == JR_DISPLAY_SURFACE_RESULT && surface_scanned_epoch()) {
+        since = atomic_load_explicit(&s_surface_done_ms, memory_order_relaxed);
+        if (!since) since = 1; /* Zero means unavailable. */
+    }
+    taskEXIT_CRITICAL(&s_surface_mux);
+    return since;
+}
+
 uint32_t jr_display_consent_token(uint32_t emitted_ms)
 {
     taskENTER_CRITICAL(&s_surface_mux);
-    const uint32_t token = (int32_t)(emitted_ms - s_visible_since) >= 0 ? s_consent_token : 0;
+    uint32_t token = 0;
+    if (s_surface.kind == JR_DISPLAY_SURFACE_JOB_APPROVAL) {
+        const uint32_t epoch = surface_scanned_epoch();
+        /* Same-millisecond contact may have started before the final DMA. */
+        if (epoch && (int32_t)(emitted_ms - atomic_load_explicit(&s_surface_done_ms,
+                                                               memory_order_relaxed)) > 0) {
+            token = epoch;
+        }
+    } else if ((int32_t)(emitted_ms - s_visible_since) >= 0) {
+        token = s_consent_token;
+    }
     taskEXIT_CRITICAL(&s_surface_mux);
     return token;
 }

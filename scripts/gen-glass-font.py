@@ -37,6 +37,13 @@ PUNCT_5X7 = "-_.:/%?!+,'()&"
 EXTRA = "°·−"
 TEXT_SET = " " + UPPER + DIGITS + PUNCT_5X7 + EXTRA
 
+# Approval must distinguish the characters actually sent, rather than folding
+# case or approximating punctuation like the legacy display labels do. Omit
+# nonbreaking space and soft hyphen, whose absence of ink would hide them.
+JOB_SET = ("".join(map(chr, range(0x20, 0x7F))) +
+           "".join(chr(cp) for cp in range(0xA1, 0x100) if cp != 0xAD) +
+           "ŒœŸŠšŽž–—‘’“”−€")
+
 ATLASES = [
     # name, enum, weight file, cap height px, charset
     ("LABEL", "BarlowSemiCondensed-SemiBold.ttf", 11, TEXT_SET),
@@ -45,6 +52,7 @@ ATLASES = [
      " " + DIGITS + "%°-−+:./" + UPPER),
     ("HERO", "BarlowSemiCondensed-Medium.ttf", 59,
      " " + DIGITS + "-−:"),
+    ("JOB", "BarlowSemiCondensed-Medium.ttf", 15, JOB_SET),
 ]
 
 
