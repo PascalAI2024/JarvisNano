@@ -13,6 +13,7 @@
 #include "unity.h"
 #include "jr_dsp/dsp.h"
 #include "../components/jr_audio/src/playback_gate.h"
+#include <stdio.h>
 #include <string.h>
 
 #define TICK_MS 10u
@@ -551,8 +552,105 @@ static void test_jitter_terminal_closes_reply_before_next_turn(void)
     TEST_ASSERT_EQUAL_UINT32(1u, j.clean_replies);
 }
 
+typedef struct { uint32_t at_ms, pcm_ms; } arrival_t;
+typedef struct { uint32_t gaps, total_ms, max_ms; } silence_t;
+
+/* Ideal feeder, 24 samples/ms, real admission gate, DAC can queue 80 ms.
+ * Run at one-ms resolution so policy, not simulated scheduler jitter, is
+ * the variable. Count only unfilled time between PCM segments (not startup
+ * pre-roll or the final tail). Last packet also delivers generationComplete.
+ * Returns false if the trace did not fully drain by its simulated deadline. */
+static bool replay(const arrival_t *trace, size_t count, uint32_t min_lead_ms,
+                   silence_t *out)
+{
+    jr_pb_gate_t gate = {0};
+    size_t next = 0, queued = 0;
+    uint32_t audio_end = 0;
+    bool started = false;
+    const uint32_t limit = trace[count - 1].at_ms + 20000u;
+    *out = (silence_t){0};
+    for (uint32_t now = 0; now < limit; now++) {
+        while (next < count && trace[next].at_ms == now) {
+            const size_t samples = trace[next++].pcm_ms * 24u;
+            queued += samples;
+            jr_pb_queued(&gate, samples, false);
+            if (next == count) jr_pb_complete(&gate, queued);
+        }
+        /* A write blocks until the full 32 ms chunk can fit in DMA. Empty
+         * ring is observable even while buffered PCM remains audible. */
+        if (queued && audio_end > now + JR_JITTER_TAIL_MS - 32u) continue;
+        const jr_pb_pass_t pass = jr_pb_step(&gate, now, queued, 768, now < audio_end,
+                                             JR_JITTER_PREROLL_FLOOR_MS, min_lead_ms);
+        if (pass.take) {
+            if (started && now > audio_end) {
+                const uint32_t gap = now - audio_end;
+                out->gaps++;
+                out->total_ms += gap;
+                if (gap > out->max_ms) out->max_ms = gap;
+            }
+            started = true;
+            if (now > audio_end) audio_end = now;
+            audio_end += (uint32_t)(pass.take / 24u);
+            queued -= pass.take;
+        }
+        if (!queued && next == count) return true;
+    }
+    return false;
+}
+
+static void test_replay_counts_network_and_hold_as_one_audible_gap(void)
+{
+    const arrival_t trace[] = {{0, 600}, {800, 100}, {900, 100}, {1050, 100}};
+    silence_t s;
+    TEST_ASSERT_TRUE(replay(trace, 4, 200, &s));
+    TEST_ASSERT_EQUAL_UINT32(1, s.gaps);
+    TEST_ASSERT_EQUAL_UINT32(300, s.total_ms);
+    TEST_ASSERT_EQUAL_UINT32(300, s.max_ms);
+    TEST_ASSERT_TRUE(replay(trace, 4, 384, &s));
+    TEST_ASSERT_EQUAL_UINT32(1, s.gaps);
+    TEST_ASSERT_EQUAL_UINT32(450, s.total_ms);
+    TEST_ASSERT_EQUAL_UINT32(450, s.max_ms);
+}
+
+static void test_replay_refill_leads_on_synthetic_traces(void)
+{
+    enum { N = 80 };
+    arrival_t traces[4][N];
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint32_t at = i * 100u;
+        /* One delayed packet on an ordered socket holds back later packets. */
+        traces[0][i] = (arrival_t){i >= 24 && i < 32 ? 3180 : at, 100};
+        /* 800 ms on the wire, then 450 ms of audio, then real-time pacing. */
+        traces[1][i] = (arrival_t){i >= 18 ? at + 350 : at, 100};
+        traces[2][i] = (arrival_t){at + (i % 2u) * 5u, 100};
+        traces[3][i] = (arrival_t){i * 135u, 100};
+    }
+    /* The burst replaces 4 x 100 ms plus 50 ms of the next packet. Remove the
+     * unused rows and preserve real-time pacing and exactly 8000 ms of PCM. */
+    traces[1][18] = (arrival_t){2500, 450};
+    traces[1][19] = (arrival_t){2550, 50};
+    for (uint32_t i = 20; i < N - 3; ++i) {
+        traces[1][i] = (arrival_t){2650 + (i - 20) * 100, 100};
+    }
+    const size_t counts[] = {N, N - 3, N, N};
+    const char *names[] = {"late packet", "800 ms burst", "5% jitter", "slow server"};
+    const uint32_t leads[] = {200, 384, 600, 750, 900};
+    puts("trace | lead_ms | gaps | total_ms | longest_ms");
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t j = 0; j < sizeof leads / sizeof leads[0]; ++j) {
+            silence_t s;
+            TEST_ASSERT_TRUE(replay(traces[i], counts[i], leads[j], &s));
+            if (i == 2) TEST_ASSERT_EQUAL_UINT32(0, s.gaps);
+            printf("%s | %lu | %lu | %lu | %lu\n", names[i], (unsigned long)leads[j],
+                   (unsigned long)s.gaps, (unsigned long)s.total_ms, (unsigned long)s.max_ms);
+        }
+    }
+}
+
 void jitter_tests_run(void)
 {
+    RUN_TEST(test_replay_counts_network_and_hold_as_one_audible_gap);
+    RUN_TEST(test_replay_refill_leads_on_synthetic_traces);
     RUN_TEST(test_playback_burst_wakes_on_first_write_and_preroll_only);
     RUN_TEST(test_playback_refill_wakes_at_target_or_completion_and_retries_power);
     RUN_TEST(test_playback_bridges_only_a_live_dac_tail);
