@@ -60,10 +60,10 @@ typedef struct jr_ws_transport {
     /* Begin an async connect. State transitions CONNECTING -> OPEN / ERROR. */
     jr_err_t (*connect)(void *ctx, const char *url);
 
-    /* Attempt to send `len` bytes of one text frame. Non-blocking: returns a
-     * classified result; NEVER blocks the caller and NEVER tears the socket
-     * down on would-block. */
-    jr_ws_send_result_t (*send_bytes)(void *ctx, const uint8_t *buf, size_t len);
+    /* Attempt to send `len` bytes of one text frame. `setup` identifies the
+     * opening handshake, including retries of any unsent bytes. */
+    jr_ws_send_result_t (*send_bytes)(void *ctx, const uint8_t *buf, size_t len,
+                                    bool setup);
 
     /* Non-blocking recv of ONE inbound text frame into `buf` (capacity `cap`).
      * Returns bytes copied (0 == nothing available now), or a negative jr_err_t

@@ -41,6 +41,9 @@ static const char *TAG = "jr_ws";
  * below one 32 ms capture frame while absorbing ordinary Wi-Fi jitter; the
  * two-frame uplink batch halves call pressure without exceeding the TX slot. */
 #define JR_WS_DEV_SEND_TO_MS 20
+/* Covers multiple delayed ACKs for a setup larger than the TCP send buffer.
+ * This is an elapsed budget across voice-loop retries, not a socket wait. */
+#define JR_WS_DEV_SETUP_TO_MS 750
 
 /* A reassembled inbound frame handed to recv_frame() (heap, PSRAM-first). */
 typedef struct {
@@ -98,9 +101,11 @@ static struct {
     char                          headers[400];   /* holds the key; NEVER log */
     volatile jr_ws_state_t        state;
     volatile uint64_t             last_rx_ms;
+    uint64_t                      setup_deadline_ms; /* voice task only */
 
     jr_ws_rx_t rx;       /* partial payload, transferred to the ring on completion */
     bool    inited;
+    bool    setup_started;   /* TEXT sent; remaining fragments are CONT */
 } s_ws;
 
 static uint64_t now_ms(void)
@@ -200,6 +205,8 @@ static void dev_close(void *ctx)
     jr_ws_rx_reset(&s_ws.rx);
     s_rx_last_push_ms = 0;
     s_ws.last_rx_ms = 0;
+    s_ws.setup_deadline_ms = 0;
+    s_ws.setup_started = false;
     if (s_ws.rx_ring != NULL) {
         jr_ws_frame_t f;
         while (xQueueReceive(s_ws.rx_ring, &f, 0) == pdTRUE) {
@@ -256,12 +263,50 @@ static jr_err_t dev_connect(void *ctx, const char *url)
     return JR_OK;   /* async: CONNECTED arrives via the event handler */
 }
 
-static jr_ws_send_result_t dev_send_bytes(void *ctx, const uint8_t *buf, size_t len)
+static jr_ws_send_result_t dev_send_setup(const uint8_t *buf, size_t len)
+{
+    if (s_ws.state != JR_WS_OPEN) {
+        return (jr_ws_send_result_t){ JR_WS_TX_CLOSED, 0 };
+    }
+    if (s_ws.setup_deadline_ms == 0) {
+        s_ws.setup_deadline_ms = now_ms() + JR_WS_DEV_SETUP_TO_MS;
+    }
+    size_t sent = 0;
+    while (now_ms() < s_ws.setup_deadline_ms) {
+        int n = esp_websocket_client_try_send_text_fragment(
+            s_ws.client, (const char *)buf + sent, (int)(len - sent),
+            !s_ws.setup_started);
+        if (n == 0) {
+            /* No part of this fragment was written. Let the voice loop run
+             * input, privacy, and UI before polling the socket again. */
+            return sent ? (jr_ws_send_result_t){ JR_WS_TX_PARTIAL, sent }
+                        : (jr_ws_send_result_t){ JR_WS_TX_WOULD_BLOCK, 0 };
+        }
+        if (n < 0) { break; }
+        sent += (size_t)n;
+        if (sent == len) {
+            s_ws.setup_deadline_ms = 0;
+            s_ws.setup_started = false;
+            return (jr_ws_send_result_t){ JR_WS_TX_OK, sent };
+        }
+        s_ws.setup_started = true;
+    }
+    /* A truncated WS message can't be retried on this socket. The voice
+     * owner observes ERROR and closes/reconnects through its usual path. */
+    s_ws.state = JR_WS_ERROR;
+    return (jr_ws_send_result_t){ JR_WS_TX_CLOSED, 0 };
+}
+
+static jr_ws_send_result_t dev_send_bytes(void *ctx, const uint8_t *buf, size_t len,
+                                          bool setup)
 {
     (void)ctx;
     jr_ws_send_result_t r = { JR_WS_TX_CLOSED, 0 };
     if (s_ws.client == NULL) {
         return r;
+    }
+    if (setup) {
+        return dev_send_setup(buf, len);
     }
     int sent = esp_websocket_client_send_text(s_ws.client, (const char *)buf,
                                               (int)len, pdMS_TO_TICKS(JR_WS_DEV_SEND_TO_MS));

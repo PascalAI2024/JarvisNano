@@ -20,6 +20,7 @@ espressif/esp-sr                      == 2.6.2
 espressif/esp_codec_dev               == 1.6.2
 espressif/esp_websocket_client        == 1.8.0
 espressif2022/esp_emote_gfx           == 3.0.2
+lvgl/lvgl                            == 9.6.0~1
 
 # --- Canonical commands ----------------------------------------------------
 # Device build:  ./scripts/build-v5.sh

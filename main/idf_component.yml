@@ -34,3 +34,4 @@ dependencies:
   # --- L5 display ----------------------------------------------------------
   # The strip renderer and its managed patches target the 3.0.2 layout.
   espressif2022/esp_emote_gfx: "==3.0.2"
+  lvgl/lvgl: "==9.6.0~1"

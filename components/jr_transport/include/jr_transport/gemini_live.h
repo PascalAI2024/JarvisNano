@@ -416,6 +416,7 @@ typedef struct jr_gemini_client {
     /* outbound framer state */
     jr_gemini_txframe_t txq[JR_GEMINI_TXQ_DEPTH];
     size_t head, tail, depth;
+    bool   setup_pending;  /* setup can only occupy the head */
 
     jr_gemini_liveness_t live;
 

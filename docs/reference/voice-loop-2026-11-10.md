@@ -8,6 +8,18 @@
 
 ## Findings & gotchas
 
+**[2026-12-22] Opening setup may take more than one TCP round trip.**
+With the gateway on, setup is 17,641–18,185 bytes; the TCP send buffer is
+16,384 bytes (`sdkconfig.defaults:89`). The old 20 ms per-write poll could
+expire mid-message and disconnect. Setup alone now has 750 ms elapsed across
+nonblocking fragment retries, enough for several slow ACKs without making the
+voice task wait on the socket (`components/jr_transport/src/gemini_device_ws.c:43,266`).
+Ordinary voice and control sends still use 20 ms. While linking, the mic
+hasn't started streaming, the render task keeps drawing, and `jr_voice`
+continues to handle touch and remote mute between retries
+(`main/main.c:5222,5387`, `components/jr_core/src/session.c:555`).
+Host coverage models TCP backpressure; this does not replace a device test.
+
 **[2026-11-10] "Two unanswered in a row" never meant in a row (item 2, fixed).**
 The old watch kept `s_unanswered` and cleared it only when the reply deadline was still armed as the phase left Listening. A server reply clears the deadline first (`rich_cb` zeroed it on any frame), so the clear branch could not run after an answered utterance. In the log the first miss was followed by seven answered utterances and the next miss, 115 s later, was logged "2 in a row" and threw the session away (`StaleDeadline`, new `setup`, no context). Fix: `components/jr_core/src/utt_watch.c` (pure, host-tested). A reply-bearing server frame (`rich_cb`, `main/main.c:1295` onward) counts in `s_srv_answer_seq`; the voice task turns it into `jr_utt_answered()`, which clears the run. The reply to the device's own "Pardon" turn does not clear it (`pardon_turn`), otherwise a server deaf to audio and alive to text would be asked "Pardon" for ever.
 

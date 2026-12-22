@@ -866,10 +866,9 @@ static void feed_tx(jr_gemini_client_t *c, jr_err_t r)
 
 /* Enqueue a (possibly partial) frame; drop-newest at the bounded depth, on
  * oversize input, or on allocation failure. */
-static void txq_enqueue(jr_gemini_client_t *c, const char *data, size_t len,
-                        size_t limit)
+static void txq_enqueue(jr_gemini_client_t *c, const char *data, size_t len)
 {
-    if (len > limit || c->depth == JR_GEMINI_TXQ_DEPTH) {
+    if (len > JR_GEMINI_TXQ_SLOT || c->depth == JR_GEMINI_TXQ_DEPTH) {
         c->live.tx_drops++;
         return;
     }
@@ -879,10 +878,7 @@ static void txq_enqueue(jr_gemini_client_t *c, const char *data, size_t len,
         return;
     }
     memcpy(copy, data, len);
-    jr_gemini_txframe_t *f = &c->txq[c->tail];
-    f->buf = copy;
-    f->len = len;
-    f->off = 0;
+    c->txq[c->tail] = (jr_gemini_txframe_t){.buf = copy, .len = len};
     c->tail = (c->tail + 1) % JR_GEMINI_TXQ_DEPTH;
     c->depth++;
 }
@@ -893,9 +889,10 @@ jr_err_t jr_gemini_flush(jr_gemini_client_t *c)
         jr_gemini_txframe_t *f = &c->txq[c->head];
         jr_ws_send_result_t r = c->ws.send_bytes(c->ws.ctx,
                                                   (const uint8_t *)(f->buf + f->off),
-                                                  f->len - f->off);
+                                                  f->len - f->off, c->setup_pending);
         switch (r.kind) {
         case JR_WS_TX_OK:
+            c->setup_pending = false;
             frame_release(f->buf, f->len);
             f->buf = NULL;
             f->len = 0;
@@ -946,11 +943,11 @@ void jr_gemini_reset_tx(jr_gemini_client_t *c)
     }
     c->head = 0;
     c->tail = 0;
+    c->setup_pending = false;
     c->live.consecutive_tx_failures = 0;
 }
 
-static jr_err_t send_frame(jr_gemini_client_t *c, const char *json, size_t len,
-                           size_t retry_limit)
+jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t len)
 {
     /* Drain anything buffered first so frame ORDER is preserved. */
     jr_err_t fr = jr_gemini_flush(c);
@@ -959,12 +956,12 @@ static jr_err_t send_frame(jr_gemini_client_t *c, const char *json, size_t len,
     }
     if (c->depth > 0) {
         /* still blocked — buffer behind the pending frames (drop-newest if full) */
-        txq_enqueue(c, json, len, retry_limit);
+        txq_enqueue(c, json, len);
         feed_tx(c, JR_ERR_WOULD_BLOCK);
         return JR_ERR_WOULD_BLOCK;
     }
 
-    jr_ws_send_result_t r = c->ws.send_bytes(c->ws.ctx, (const uint8_t *)json, len);
+    jr_ws_send_result_t r = c->ws.send_bytes(c->ws.ctx, (const uint8_t *)json, len, false);
     switch (r.kind) {
     case JR_WS_TX_OK:
         feed_tx(c, JR_OK);
@@ -975,16 +972,16 @@ static jr_err_t send_frame(jr_gemini_client_t *c, const char *json, size_t len,
             feed_tx(c, JR_ERR_FAIL);
             return JR_ERR_CLOSED;
         }
-        txq_enqueue(c, json + r.sent, len - r.sent, retry_limit);
+        txq_enqueue(c, json + r.sent, len - r.sent);
         feed_tx(c, JR_ERR_WOULD_BLOCK);
         return JR_ERR_WOULD_BLOCK;
     case JR_WS_TX_WOULD_BLOCK:
-        txq_enqueue(c, json, len, retry_limit);
+        txq_enqueue(c, json, len);
         feed_tx(c, JR_ERR_WOULD_BLOCK);
         return JR_ERR_WOULD_BLOCK;
     case JR_WS_TX_SOFT_FAIL:
         /* Preserve transient failures; queue-full/OOM increments tx_drops. */
-        txq_enqueue(c, json, len, retry_limit);
+        txq_enqueue(c, json, len);
         feed_tx(c, JR_ERR_FAIL);
         return JR_ERR_WOULD_BLOCK;
     case JR_WS_TX_CLOSED:
@@ -995,26 +992,39 @@ static jr_err_t send_frame(jr_gemini_client_t *c, const char *json, size_t len,
     return JR_ERR_FAIL;   /* unreachable */
 }
 
-jr_err_t jr_gemini_send_frame(jr_gemini_client_t *c, const char *json, size_t len)
-{
-    return send_frame(c, json, len, JR_GEMINI_TXQ_SLOT);
-}
-
 jr_err_t jr_gemini_send_setup(jr_gemini_client_t *c, const jr_gemini_config_t *cfg)
 {
-    /* Setup must be first on the new connection. Its catalog exceeds one
-     * audio slot. Allow one larger retry, keeping the audio queue bounded. */
+    /* Setup can only be the head. If it stalls, keep the already-owned
+     * builder buffer rather than copying it into an audio-sized slot. */
     if (c->depth != 0U) { return JR_ERR_FAIL; }
     char *setup = jr_gemini_build_setup(cfg);
     if (!setup) { return JR_ERR_NO_MEM; }
     size_t len = strlen(setup);
-    jr_err_t r = len <= JR_GEMINI_SETUP_MAX
-        ? send_frame(c, setup, len, JR_GEMINI_SETUP_MAX) : JR_ERR_FAIL;
-    free(setup);
-    if (r == JR_ERR_WOULD_BLOCK) {
-        return c->depth == 1U ? JR_OK : JR_ERR_NO_MEM;
+    if (len > JR_GEMINI_SETUP_MAX) {
+        free(setup);
+        return JR_ERR_FAIL;
     }
-    return r;
+
+    jr_ws_send_result_t r = c->ws.send_bytes(c->ws.ctx, (const uint8_t *)setup, len, true);
+    if (r.kind == JR_WS_TX_OK) {
+        free(setup);
+        feed_tx(c, JR_OK);
+    } else if (r.kind == JR_WS_TX_CLOSED ||
+               (r.kind == JR_WS_TX_PARTIAL && (r.sent == 0 || r.sent > len))) {
+        free(setup);
+        c->live.socket_open = false;
+        feed_tx(c, JR_ERR_FAIL);
+        return JR_ERR_CLOSED;
+    } else {
+        c->txq[c->tail] = (jr_gemini_txframe_t){
+            .buf = setup, .len = len, .off = r.kind == JR_WS_TX_PARTIAL ? r.sent : 0,
+        };
+        c->tail = (c->tail + 1) % JR_GEMINI_TXQ_DEPTH;
+        c->depth = 1;
+        c->setup_pending = true;
+        feed_tx(c, r.kind == JR_WS_TX_SOFT_FAIL ? JR_ERR_FAIL : JR_ERR_WOULD_BLOCK);
+    }
+    return JR_OK;
 }
 
 static void emit_neutral(jr_gemini_client_t *c, const jr_gemini_event_t *ge)

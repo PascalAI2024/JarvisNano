@@ -300,7 +300,7 @@ dependencies:
       - if: idf_version >=5.5 && $CONFIG{LV_USE_LZ4} == True && $CONFIG{LV_USE_LZ4_INTERNAL} == False
       version: ^1.10.0
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 9.6.0~1
   waveshare/esp_lcd_touch_cst9217:
@@ -326,7 +326,8 @@ direct_dependencies:
 - espressif/esp_websocket_client
 - espressif2022/esp_emote_gfx
 - idf
+- lvgl/lvgl
 - waveshare/esp_lcd_touch_cst9217
-manifest_hash: b1840463d67bc4c2beebbc40d960b729bf24e004359d7adad42d06c833b5fb1d
+manifest_hash: 27644fb640867f674b996b503c4a6017e39dafe3ff7642de7c07a8828a1324be
 target: esp32s3
 version: 2.0.0

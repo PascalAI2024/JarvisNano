@@ -23,8 +23,10 @@ static jr_err_t fws_connect(void *ctx, const char *url)
     return JR_OK;
 }
 
-static jr_ws_send_result_t fws_send_bytes(void *ctx, const uint8_t *buf, size_t len)
+static jr_ws_send_result_t fws_send_bytes(void *ctx, const uint8_t *buf, size_t len,
+                                         bool setup)
 {
+    (void)setup;
     fake_ws_t *f = (fake_ws_t *)ctx;
     f->send_calls++;
     jr_ws_send_result_t r = { JR_WS_TX_OK, 0 };

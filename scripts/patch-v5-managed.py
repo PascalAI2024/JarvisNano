@@ -26,6 +26,102 @@ BACKPRESSURE_INSERT = f"""        /* {BACKPRESSURE_MARKER} at frame start is not
 }}
 """
 
+SETUP_MARKER = "JarvisNano v5: cooperative setup fragments"
+SETUP_API = """int esp_websocket_client_try_send_text_fragment(esp_websocket_client_handle_t client,
+                                                const char *data, int len, bool first)"""
+SETUP_SEND = f"""/* {SETUP_MARKER}. One nonblocking TLS write for a masked fragment.
+ * Do not use esp_transport_ws_send_raw here: its separate header/payload
+ * writes can report zero after the header has already gone out. */
+{SETUP_API}
+{{
+#ifdef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
+    if (xSemaphoreTakeRecursive(client->tx_lock, 0) != pdPASS) {{
+        return 0;
+    }}
+#endif
+    if (xSemaphoreTakeRecursive(client->lock, 0) != pdPASS) {{
+#ifdef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
+        xSemaphoreGiveRecursive(client->tx_lock);
+#endif
+        return 0;
+    }}
+
+    int ret = -1;
+    if (!esp_websocket_client_is_connected(client)) {{
+        goto unlock;
+    }}
+
+    /* Use the owned TLS transport without touching the WS receive state. */
+    esp_transport_handle_t tls = esp_transport_list_get_transport(client->transport_list, "_ssl");
+    if (tls == NULL) {{
+        goto unlock;
+    }}
+    ret = esp_transport_poll_write(tls, 0);
+    if (ret <= 0) {{
+        goto unlock;
+    }}
+
+    ret = -1;
+    if (esp_websocket_new_buf(client, true) != ESP_OK) {{
+        goto unlock;
+    }}
+    /* Reuse the 4 KiB TX buffer; reserve up to 8 bytes for length and mask. */
+    int capacity = client->buffer_size - 8;
+    int payload = len < capacity ? len : capacity;
+    uint8_t *wire = (uint8_t *)client->tx_buffer;
+    wire[0] = (first ? WS_TRANSPORT_OPCODES_TEXT : WS_TRANSPORT_OPCODES_CONT) |
+              (payload == len ? WS_TRANSPORT_OPCODES_FIN : 0);
+    int header = 2;
+    if (payload < 126) {{
+        wire[1] = 0x80 | payload;
+    }} else {{
+        wire[1] = 0x80 | 126;
+        wire[2] = payload >> 8;
+        wire[3] = payload;
+        header = 4;
+    }}
+    uint8_t *mask = wire + header;
+    esp_fill_random(mask, 4);
+    header += 4;
+    for (int i = 0; i < payload; ++i) {{
+        wire[header + i] = (uint8_t)data[i] ^ mask[i & 3];
+    }}
+
+    /* A zero select timeout alone does not bound a blocking TLS socket.
+     * Both locks exclude reads, control writes, and close during this write. */
+    int fd = esp_transport_get_socket(tls);
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {{
+        int size = header + payload;
+        int sent = esp_transport_write(tls, (const char *)wire, size, 0);
+        if (fcntl(fd, F_SETFL, flags) == 0 && sent == size) {{
+            ret = payload;
+        }}
+    }}
+    esp_websocket_free_buf(client, true);
+
+unlock:
+    xSemaphoreGiveRecursive(client->lock);
+#ifdef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
+    xSemaphoreGiveRecursive(client->tx_lock);
+#endif
+    return ret;
+}}
+
+"""
+
+SETUP_API_ANCHOR = ("int esp_websocket_client_send_text(esp_websocket_client_handle_t client, "
+                    "const char *data, int len, TickType_t timeout)")
+SETUP_EDITS = (
+    (WS_CLIENT, "#include <errno.h>\n",
+     "#include <errno.h>\n#include <fcntl.h>\n#include \"esp_random.h\"\n"),
+    (WS_CLIENT, SETUP_API_ANCHOR + "\n", SETUP_SEND + SETUP_API_ANCHOR + "\n"),
+    (WS_CLIENT.parent / "include/esp_websocket_client.h", SETUP_API_ANCHOR + ";\n",
+     SETUP_API_ANCHOR + f";\n\n/* {SETUP_MARKER}: WSS only. Returns payload bytes, "
+     "zero before any write, or -1 to close. */\n" + SETUP_API + ";\n"),
+)
+
+
 TASK_MARKER = "JarvisNano v5: PSRAM websocket task stack"
 TASK_INCLUDE_ANCHOR = '#include "freertos/task.h"\n'
 TASK_INCLUDE_INSERT = '''#include "freertos/task.h"
@@ -722,6 +818,11 @@ def main() -> int:
     elif args.check:
         missing.append("gfx runtime render cadence (gfx_core.c missing)")
 
+    if ws_changed:
+        WS_CLIENT.write_text(source)
+
+    patch_group(SETUP_MARKER, SETUP_EDITS, "websocket setup fragments",
+                args.check, changed, missing)
     patch_group(PIPE_MARKER, PIPE_EDITS, "gfx pipelined strip flush",
                 args.check, changed, missing)
     patch_group(WAKE_MARKER, WAKE_EDITS, "gfx DMA wake recovery",
@@ -742,8 +843,6 @@ def main() -> int:
     if missing:
         raise SystemExit("v5 managed patch missing: " + ", ".join(missing))
     if changed:
-        if ws_changed:
-            WS_CLIENT.write_text(source)
         print("v5 managed patch: applied " + ", ".join(changed))
     else:
         print("v5 managed patch: all fixes present")

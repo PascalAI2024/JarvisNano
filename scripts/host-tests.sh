@@ -43,6 +43,7 @@
 #   jr_tools_config_tests     main/tests/                   partial board settings and persistence
 #   jr_imu_wom_tests          components/jr_imu/tests       actual command/arming handshake
 #   jr_probe_board_json_tests components/jr_probe/tests     the board probe's JSON, real encoder
+#   jr_ws_setup_tests         host/                         device setup send and retry budget
 #   jr_host_tests             host/                         jr_core + jr_dsp + jr_transport
 #   jr_security_room_tests    host/                         passive Bluetooth room counts
 #   jr_security_net_tests     host/                         demo DHCP and HTTP metadata
@@ -234,6 +235,7 @@ run_c_suites() {
     run_production_python_c_suite jr_tools_config_tests main/tests/test_tools_config.py
     run_production_python_c_suite jr_imu_wom_tests components/jr_imu/tests/test_wom.py
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py
+    run_production_python_c_suite jr_ws_setup_tests host/test_ws_setup.py
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_host_tests "$ROOT/host/build/jr_host_tests"
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_security_room_tests "$ROOT/host/build/jr_security_room_tests"
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_security_net_tests "$ROOT/host/build/jr_security_net_tests"
