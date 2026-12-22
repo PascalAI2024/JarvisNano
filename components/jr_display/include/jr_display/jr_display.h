@@ -224,6 +224,7 @@ esp_err_t jr_display_start(jr_display_t *out_port);
 
 bool jr_display_is_ready(void);
 esp_err_t jr_display_get_diag(jr_display_diag_t *out_diag);
+uint32_t jr_display_render_frame_count(void); /* compositor frame starts, wraps */
 
 /* Software mirror of the exact byte-swapped RGB565 strips submitted to the
  * CO5300. This is deliberately labelled a mirror, not panel readback. The

@@ -26,6 +26,7 @@ idf_component_register(
         "src/desk_mode.c"
         "src/gist.c"
         "src/aquarium.c"
+        "src/voice_history.c"
     INCLUDE_DIRS "include"
     REQUIRES jr_ports jr_dsp
 )

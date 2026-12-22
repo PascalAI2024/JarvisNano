@@ -28,6 +28,7 @@
 
 #include "esp_err.h"
 #include "jr_core/cue.h"
+#include "jr_core/voice_history.h"
 #include "jr_ports/audio_source.h"
 #include "jr_ports/audio_sink.h"
 
@@ -144,6 +145,11 @@ typedef struct {
 
 void jr_audio_playback_stats(jr_audio_playback_stats_t *out);
 void jr_audio_playback_stats_reset(void);
+
+/* One voice-task-owned reply window, independent of lifetime counters. */
+void jr_audio_reply_begin(void);
+bool jr_audio_reply_started(void);
+bool jr_audio_reply_end(jr_voice_playback_t *out);
 
 /* ---- composition-root controls beyond the two port surfaces ---- */
 

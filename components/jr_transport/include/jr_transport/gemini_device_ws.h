@@ -54,6 +54,10 @@ typedef struct {
 void jr_gemini_ws_rx_diag(jr_ws_rx_diag_t *out);
 void jr_gemini_ws_rx_diag_reset(void);
 
+/* Timing of the current dequeued frame, for the synchronous rich callback
+ * on the same voice task. Arrival and queue dwell are separate clocks. */
+void jr_gemini_ws_frame_timing(uint32_t *at_ms, uint32_t *wait_ms);
+
 #ifdef __cplusplus
 }
 #endif

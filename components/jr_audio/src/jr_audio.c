@@ -323,6 +323,36 @@ static _Atomic uint32_t       s_pb_refill_hold_total_ms;
 static uint32_t               s_pb_prev_pass_ms;       /* feeder task only */
 static bool                   s_pb_prev_wrote;         /* feeder task only */
 
+/* Share the existing ring critical section. The feeder never touches RTC. */
+static jr_voice_playback_t s_pb_reply;
+static bool s_pb_reply_active, s_pb_reply_prev_wrote;
+static _Atomic bool s_pb_reply_started;
+
+void jr_audio_reply_begin(void)
+{
+    portENTER_CRITICAL(&s_pb_lock);
+    s_pb_reply = (jr_voice_playback_t){0};
+    s_pb_reply_active = true;
+    s_pb_reply_prev_wrote = false;
+    atomic_store_explicit(&s_pb_reply_started, false, memory_order_relaxed);
+    portEXIT_CRITICAL(&s_pb_lock);
+}
+
+bool jr_audio_reply_started(void)
+{
+    return atomic_load_explicit(&s_pb_reply_started, memory_order_relaxed);
+}
+
+bool jr_audio_reply_end(jr_voice_playback_t *out)
+{
+    portENTER_CRITICAL(&s_pb_lock);
+    s_pb_reply_active = false;
+    *out = s_pb_reply;
+    const bool started = jr_audio_reply_started();
+    portEXIT_CRITICAL(&s_pb_lock);
+    return started;
+}
+
 void jr_audio_set_jitter_ms(int preroll_ms, int refill_ms)
 {
     if (preroll_ms >= 0) {
@@ -1227,6 +1257,7 @@ static void feeder_task(void *arg)
         portENTER_CRITICAL(&s_pb_lock);
         const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         const bool tail_active = pb_tail_active(now_ms);
+        const bool reply_window = s_pb_reply_active;
         const size_t avail = pb_count_locked();
         /* A packet can land between reconciliation and this lock. With
          * capture running the DAC can be open while the amp is still off. */
@@ -1249,10 +1280,27 @@ static void feeder_task(void *arg)
             s_pb_head = jr_pb_read(chunk, s_pb, PB_RING_SAMPLES, s_pb_head, got);
             if (final && got == avail) s_pb_boundary = JR_JITTER_COMPLETE;
         }
+        const bool earcon = pass.earcon;
+        jr_jitter_out_t jo;
+        jr_jitter_feed(&s_jitter, now_ms, (uint32_t)avail,
+                       tail_active, earcon, boundary, &jo);
+        const uint32_t feed_gap = got && s_pb_prev_wrote ? now_ms - s_pb_prev_pass_ms : 0u;
+        if (reply_window) {
+            const bool speech_write = got && !earcon;
+            if (speech_write && !jr_audio_reply_started()) {
+                s_pb_reply.preroll_ms = (uint32_t)(avail * 1000u / GL_RX_SAMPLE_RATE);
+                atomic_store_explicit(&s_pb_reply_started, true, memory_order_relaxed);
+            }
+            if (!earcon && jr_audio_reply_started()) {
+                jr_voice_playback_note(&s_pb_reply, jo.hole_booked ? jo.hole_ms : 0u,
+                                      pass.refill_held_ms,
+                                      s_pb_reply_prev_wrote ? feed_gap : 0u);
+            }
+            s_pb_reply_prev_wrote = speech_write;
+        }
         portEXIT_CRITICAL(&s_pb_lock);
 
-        /* Only the feeder books counters. No need to hold off the writer. */
-        const bool earcon = pass.earcon;
+        /* Only the feeder books lifetime counters and logs. */
         if (pass.full) atomic_fetch_add(&s_pb_prerolls, 1u);
         if (pass.timed_out) atomic_fetch_add(&s_pb_preroll_timeouts, 1u);
         if (pass.refill_held_ms) {
@@ -1263,21 +1311,12 @@ static void feeder_task(void *arg)
             }
         }
         /* With audio on both passes the expected gap is one write (~32 ms). */
-        if (got > 0 && s_pb_prev_wrote) {
-            const uint32_t gap = now_ms - s_pb_prev_pass_ms;
-            if (gap > atomic_load(&s_pb_feeder_stall_max_ms)) {
-                atomic_store(&s_pb_feeder_stall_max_ms, gap);
-            }
+        if (feed_gap && feed_gap > atomic_load(&s_pb_feeder_stall_max_ms)) {
+            atomic_store(&s_pb_feeder_stall_max_ms, feed_gap);
         }
         s_pb_prev_pass_ms = now_ms;
         s_pb_prev_wrote = got > 0;
 
-        /* One pass of the reply / hole inference; book what it reports. It
-         * sees nothing while an earcon owns the ring — the pure stepper's
-         * host tests pin exactly which passes count. */
-        jr_jitter_out_t jo;
-        jr_jitter_feed(&s_jitter, now_ms, (uint32_t)avail,
-                       tail_active, earcon, boundary, &jo);
         if (jo.hole_booked) {
             atomic_fetch_add(&s_pb_underruns, 1u);
             if (jo.hole_ms > atomic_load(&s_pb_max_gap_ms)) {

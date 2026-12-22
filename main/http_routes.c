@@ -1657,10 +1657,46 @@ static esp_err_t coredump_bin_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t voice_history_reply(httpd_req_t *req)
+{
+    jr_voice_history_t history;
+    voice_history_snapshot(&history);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_sendstr_chunk(req, "{\"voice_history\":[");
+    for (uint32_t i = 0; err == ESP_OK && i < history.count; ++i) {
+        const jr_voice_reply_t *r = jr_voice_history_at(&history, i);
+        const jr_voice_playback_t *p = &r->playback;
+        char row[512];
+        const int n = snprintf(row, sizeof row,
+            "%s{\"start_unix_s\":%lu,\"start_uptime_ms\":%lu,\"duration_ms\":%lu,"
+            "\"preroll_ms\":%lu,\"holes\":%lu,\"hole_max_ms\":%lu,"
+            "\"refill_holds\":%lu,\"refill_total_ms\":%lu,\"refill_max_ms\":%lu,"
+            "\"rx_gap_max_ms\":%lu,\"parser_wait_max_ms\":%lu,\"feeder_stall_max_ms\":%lu,"
+            "\"fps_min_x10\":%lu,\"cpu_mhz\":%lu,\"rssi_dbm\":%ld,\"verdict\":\"%s\"}",
+            i ? "," : "", (unsigned long)r->start_unix_s, (unsigned long)r->start_uptime_ms,
+            (unsigned long)r->duration_ms, (unsigned long)p->preroll_ms,
+            (unsigned long)p->holes, (unsigned long)p->hole_max_ms,
+            (unsigned long)p->refill_holds, (unsigned long)p->refill_total_ms,
+            (unsigned long)p->refill_max_ms, (unsigned long)r->rx_gap_max_ms,
+            (unsigned long)r->parser_wait_max_ms, (unsigned long)p->feeder_stall_max_ms,
+            (unsigned long)r->fps_min_x10, (unsigned long)r->cpu_mhz, (long)r->rssi_dbm,
+            jr_voice_verdict_name(r->verdict));
+        if (n < 0 || (size_t)n >= sizeof row) return ESP_FAIL;
+        err = httpd_resp_send_chunk(req, row, n);
+    }
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, "]}");
+    return err == ESP_OK ? httpd_resp_sendstr_chunk(req, NULL) : err;
+}
+
 static esp_err_t device_health_handler(httpd_req_t *req)
 {
     if (!agent_require_auth(req)) {
         return ESP_OK;
+    }
+    char history[2];
+    if (query_str(req, "voice_history", history, sizeof history) && history[0] == '1') {
+        return voice_history_reply(req);
     }
     const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     const jr_state_t phase = jr_orch_phase(&s_app.orch);
