@@ -538,6 +538,12 @@ static jr_tool_status_t post_tool(const owned_job_t *job, char *code,
     }
 
     const bool typed = strstr(url, "/device/v1/invoke") != NULL;
+    if (typed && strcmp(tool_name, "board_poll") == 0) {
+        /* Enforce the local read-only poll; do not invoke a server-owned
+         * tool with the old scheduler's name. */
+        secure_zero(key, sizeof key);
+        return JR_TOOL_STATUS_UNAVAILABLE;
+    }
     if (spoken) {
         /* The typed device route takes no JS and does not advertise an
          * approved spoken-job mutation. Never switch routes or credentials. */
@@ -1177,6 +1183,13 @@ esp_err_t jr_tools_reload_config(void)
     }
     secure_zero(&stored, sizeof(stored));
     return err;
+}
+
+void jr_tools_copy_board_project(char out[JR_TOOLS_BOARD_PROJECT_CAP])
+{
+    taskENTER_CRITICAL(&s_tools.lock);
+    strcpy(out, jr_tools_board_project());
+    taskEXIT_CRITICAL(&s_tools.lock);
 }
 
 bool jr_tools_is_configured(void)

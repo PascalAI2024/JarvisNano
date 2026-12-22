@@ -1420,8 +1420,9 @@ QueueHandle_t s_say_q;   /* of char[200] */
 /* A text turn armed via /api/debug/say. It must NOT be sent until the session
  * reaches Listening (transport OPEN + setup complete) — sending into a half-open
  * WS corrupts the turn. voice_task flushes it once, on entering Listening. */
-static char        s_pending_text[200];
+static char        s_pending_text[BOARD_SAY_CAP];
 static volatile bool s_pending_text_set;
+static bool s_pending_text_board;  /* voice task only */
 char        s_last_said[192];   /* tail of JARVIS's last spoken transcript */
 static uint32_t    s_always_ready_rearm_ms;  /* cooldown gate for idle re-arm */
 
@@ -3367,6 +3368,11 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
         jr_tools_set_session_generation(a->orch.session.session_gen + 1U);
         device_tool_abort_pending_consent();
         device_tool_drop_local_results();
+        if (s_pending_text_board) {
+            s_pending_text_board = false;
+            s_pending_text_set = false;
+            s_pending_text_inflight = false;
+        }
         caption_reset();
         io->expect_up = false;
         io->last_ws = JR_WS_CLOSED;
@@ -4213,12 +4219,29 @@ void handle_say(const char *text)
     }
     strlcpy(s_pending_text, text, sizeof s_pending_text);
     s_pending_text_set = true;
+    s_pending_text_board = false;
     s_pending_text_inflight = false;
     s_pending_text_retry_ms = 0;
 }
 
+bool board_try_say(const char *line)
+{
+    if (s_pending_text_set || owner_speaker_muted() ||
+        jr_orch_phase(&s_app.orch) != JR_ST_LISTENING || app_voice_turn_busy()) {
+        return false;
+    }
+    handle_say(line);
+    s_pending_text_board = true;
+    return true;
+}
+
+bool board_text_pending(void)
+{
+    return s_pending_text_set && s_pending_text_board;
+}
+
 /* ---- POLISH-06: the attract reel — 27 s of everything, on demand --------- *
- * A scripted showcase of the shipped features, driven entirely from the app
+ *  A scripted showcase of the shipped features, driven entirely from the app
  * task (every display call below is app-task single-writer by contract).
  * Reality always wins: a live ask aborts the reel, and any tap ends it.
  * (State lives with the other request lanes near the top of the file.) */
@@ -5466,6 +5489,10 @@ static void voice_task(void *arg)
                 if (accepted) {
                     s_pending_text_set = false;
                     s_pending_text_inflight = false;
+                    if (s_pending_text_board) {
+                        s_pending_text_board = false;
+                        board_text_accepted();
+                    }
                 } else {
                     ESP_LOGW(TAG, "arm: text send deferred result=%d", (int)r);
                     s_pending_text_retry_ms = (uint32_t)now + 100;

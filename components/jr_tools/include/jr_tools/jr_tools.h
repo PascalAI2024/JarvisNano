@@ -199,6 +199,8 @@ bool jr_tools_refusal_seen(jr_tool_refusals_t *refusals, uint32_t session_gen,
 #define JR_TOOLS_BOARD_PROJECT_DEFAULT "jarvisnano-desk"
 bool jr_tools_set_board_project(const char *project_id);
 const char *jr_tools_board_project(void);
+/* Snapshot for the voice task; coherent with tool configuration reload. */
+void jr_tools_copy_board_project(char out[JR_TOOLS_BOARD_PROJECT_CAP]);
 
 /* A gateway body larger than the device can hold. The HTTP half lives in
  * jr_tools.c; these are the pure parts, host-tested. jr_tools_target_name

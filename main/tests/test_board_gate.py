@@ -34,15 +34,16 @@ def extract_function(source: str, signature: str) -> str:
 
 def run(root: Path, output: Path, mutation: str | None) -> int:
     source = (root / "main/device_tools.c").read_text(encoding="utf-8")
-    helper = extract_function(source, "void board_maybe_poll(").replace("\r\n", "\n")
+    helper = source[source.index("/* ---- THE BOARD:"):source.index("/* ---- ACTIVITY:")]
+    helper += extract_function(source, "static bool device_show_job_notice_locked(const char *title, const char *body,\n                                          uint32_t expires_ms)\n{")
     if mutation == "drop-gate":
-        before = "!atomic_load(&s_tool_diag.worker_ready) ||\n        !jr_tools_is_configured()"
+        before = "!atomic_load(&s_tool_diag.worker_ready) || !jr_tools_is_configured()"
         assert helper.count(before) == 1, "the gate moved; update the mutation"
         helper = helper.replace(before, "!atomic_load(&s_tool_diag.worker_ready)")
     elif mutation == "fixed-cadence":
-        before = "now - s_board_last_poll_ms < device_gateway_poll_ms()"
+        before = "const uint32_t interval = device_gateway_poll_ms();"
         assert helper.count(before) == 1, "the cadence moved; update the mutation"
-        helper = helper.replace(before, "now - s_board_last_poll_ms < BOARD_POLL_MS")
+        helper = helper.replace(before, "const uint32_t interval = JR_GW_POLL_MS_NORMAL;")
     else:
         assert "device_gateway_poll_ms()" in helper, \
             "board_maybe_poll no longer asks the gateway's health for its cadence"
@@ -59,11 +60,15 @@ def run(root: Path, output: Path, mutation: str | None) -> int:
     compiler = shutil.which("cc") or shutil.which("gcc")
     if compiler is None:
         raise RuntimeError("no cc/gcc; use scripts/host-tests.sh Docker fallback")
+    components = root / "components"
+    json = components / "jr_transport/vendor/cJSON"
     command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
                "-Wno-unused-function", "-D_GNU_SOURCE", str(generated),
-               "-I", str(root / "components/jr_core/include"),
-               "-I", str(root / "components/jr_ports/include"),
-               "-o", str(binary)]
+               str(json / "cJSON.c"), "-I", str(json),
+               "-I", str(components / "jr_tools/host/stubs")]
+    for name in ("jr_core", "jr_ports", "jr_display", "jr_tools"):
+        command.extend(("-I", str(components / name / "include")))
+    command.extend(("-lm", "-o", str(binary)))
     subprocess.run(command, check=True)
     completed = subprocess.run([str(binary)], check=False,
                                capture_output=True, text=True)

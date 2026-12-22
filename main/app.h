@@ -112,6 +112,7 @@ void shell_update_light(const jr_imu_t *imu);
 #define LOCAL_TOOL_ERROR_CAP  576U
 #define TOOL_CONSENT_TIMEOUT_MS 15000U
 #define SPOKEN_JOB_APPROVAL_MS  45000U
+#define BOARD_SAY_CAP         256U
 
 typedef struct {
     uint32_t call_id;
@@ -298,6 +299,7 @@ typedef struct {
     bool active;
     bool local_owned;
     bool local_notice;
+    bool board_notice;
     char session[BRAIN_SESSION_CAP];
     char id[BRAIN_SURFACE_ID_CAP];
     uint32_t inbox_seq;
@@ -683,6 +685,10 @@ const char *device_tool_last_name(void);
 const char *screen_voice_prompt(jr_display_space_t space);
 void weather_maybe_fetch(uint32_t now);
 void board_maybe_poll(uint32_t now);
+bool board_try_say(const char *line);
+bool board_text_pending(void);
+void board_text_accepted(void);
+void board_notice_dismissed(void);
 void activity_note_tool(const char *tool_name, const char *args_json);
 void activity_note_said(const char *text);
 void activity_note_turn_end(void);

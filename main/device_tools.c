@@ -365,193 +365,328 @@ static void device_gateway_note_result(jr_tool_status_t status)
     }
 }
 
-/* ---- THE BOARD: announcing what the hands elsewhere finished -------------
+/* ---- THE BOARD: read-only watch and delivery -----------------------------
  *
- * Another device-owned job. Every BOARD_POLL_MS while the device is up, on
- * Wi-Fi, and not in DREAM, the six most recently touched work items on the
- * paired project come back as {i,s,n,r}. A completed or blocked item whose
- * id is not in the ring is announced once: an ACTIVITY row, and a spoken
- * line when a session is open with the mic live, else a caption. The first
- * poll only seeds the ring, so nothing finished before boot is re-announced
- * after every restart. */
-#define LOCAL_BOARD_CALL_ID   0x4C425244u          /* "LBRD" */
+ * The gateway's event sequence is the checkpoint, not an item's update time:
+ * edits are not outcomes, and BLOCKED followed by COMPLETED is two outcomes.
+ * Keep the seed and empty poll progress in RAM. Only delivery advances flash. */
+#define LOCAL_BOARD_CALL_ID   0x4C425244u
 #define LOCAL_BOARD_CALL_TEXT "local:board"
-#define BOARD_POLL_MS         90000u
-#define BOARD_FIRST_POLL_MS   30000u
-#define BOARD_SEEN_CAP        16U
-#define BOARD_ID_CAP          41U
-static uint32_t s_board_last_poll_ms;             /* app task only; 0 = never */
-static bool     s_board_inflight;                 /* app task only */
-static bool     s_board_seeded;                   /* first poll landed */
-static char     s_board_seen[BOARD_SEEN_CAP][BOARD_ID_CAP];
-static uint8_t  s_board_seen_next;
+#define BOARD_FIRST_POLL_MS   8000U
+#define BOARD_LIT_RECEIPT_MS  60000U
+#define BOARD_SEEN_NVS_KEY    "board_seen_v1"
 
-static bool board_seen(const char *id)
-{
-    for (size_t i = 0; i < BOARD_SEEN_CAP; ++i) {
-        if (s_board_seen[i][0] != '\0' && strcmp(s_board_seen[i], id) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
+typedef struct {
+    uint64_t sequence;
+    uint64_t through_ms;
+    char project[JR_TOOLS_BOARD_PROJECT_CAP];
+} board_checkpoint_t;
 
-static void board_mark_seen(const char *id)
-{
-    strlcpy(s_board_seen[s_board_seen_next], id, BOARD_ID_CAP);
-    s_board_seen_next = (uint8_t)((s_board_seen_next + 1U) % BOARD_SEEN_CAP);
-}
+typedef struct {
+    uint32_t count, done;
+    bool blocked;
+    bool announced;
+    char title[225];                  /* 56 Unicode characters */
+    char result[641];                 /* 160 Unicode characters */
+} board_delivery_t;
 
-/* completed/done vs blocked; anything else is still in flight. */
-static int board_terminal(const char *status)
-{
-    if (strncasecmp(status, "complet", 7) == 0 || strncasecmp(status, "done", 4) == 0) {
-        return 1;
-    }
-    if (strncasecmp(status, "block", 5) == 0) {
-        return 2;
-    }
-    return 0;
-}
+static board_checkpoint_t s_board_checkpoint;  /* voice task only */
+RTC_DATA_ATTR static board_checkpoint_t s_board_sleep_checkpoint;
+static board_delivery_t *s_board_delivery;     /* allocated in PSRAM only for unread outcomes */
+static uint32_t s_board_last_poll_ms;
+static bool s_board_inflight, s_board_seeded, s_board_checkpoint_loaded, s_board_waking;
+static _Atomic bool s_board_dismissed;
+static uint32_t s_board_visible_since, s_board_sample_ms, s_board_lit_ms;
 
-/* What finished since the last morning briefing took it: a count and the
- * newest title. Reset when the briefing reads it. */
-static int  s_board_done_count;                   /* app task only */
-static char s_board_done_title[64];               /* app task only */
+/* What finished since the last morning briefing took it. */
+static int s_board_done_count;
+static char s_board_done_title[64];
 
 void board_take_done(int *count, char *title, size_t cap)
 {
     *count = s_board_done_count;
-    if (title != NULL && cap > 0) {
-        strlcpy(title, s_board_done_title, cap);
-    }
+    if (title != NULL && cap > 0) strlcpy(title, s_board_done_title, cap);
     s_board_done_count = 0;
     s_board_done_title[0] = '\0';
 }
 
-static void board_announce(const char *title, int terminal, const char *result)
+static bool board_number(const cJSON *object, const char *key, uint64_t *value)
 {
-    char row[25];
-    title_shorten(row, sizeof row - 5U, title);      /* "TASK " + 19 glyphs */
-    jr_display_activity_push("TASK", row);
-    if (terminal == 1) {
-        if (s_board_done_count < 999) {
-            s_board_done_count++;
-        }
-        strlcpy(s_board_done_title, title, sizeof s_board_done_title);
-    }
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (!cJSON_IsNumber(item) || !(item->valuedouble >= 0 &&
+        item->valuedouble <= 9007199254740991.0)) return false;
+    *value = (uint64_t)item->valuedouble;
+    return (double)*value == item->valuedouble;
+}
 
-    /* Three rising notes before the words: E5 G5 B5, 60 ms each, at half
-     * volume in WHISPER. The chime refuses to talk over a reply, so while the
-     * model is speaking the spoken line below carries the news alone. */
-    static const uint16_t chime_hz[] = { 659U, 784U, 988U };
-    const uint8_t chime_vol = s_mood.mood == JR_MOOD_WHISPER ? 4U : 8U;
-    const esp_err_t chime = jr_audio_play_chime(chime_hz, 3U, 60U, chime_vol);
-    ESP_LOGI(TAG, "chime: done%s", chime == ESP_OK ? "" : " (skipped)");
-
-    const jr_state_t p = jr_orch_phase(&s_app.orch);
-    const bool open = p == JR_ST_LISTENING || p == JR_ST_SPEAKING ||
-                      p == JR_ST_THINKING;
-    if (open && !atomic_load(&s_voice_privacy_paused)) {
-        char line[200];
-        snprintf(line, sizeof line, "%.60s is %s%s%.110s", title,
-                 terminal == 2 ? "blocked" : "done",
-                 result[0] != '\0' ? ": " : ".", result);
-        handle_say(line);
-    } else {
-        /* The caption wraps by glyph count, so cut the title at a word
-         * boundary: "DONE: WRITE A TWO-L / INE DESCRIPTION O" was the first
-         * one the glass showed. */
-        char cap[40];
-        int n = snprintf(cap, sizeof cap, "%s: %.28s", terminal == 2 ? "BLOCKED" : "DONE", title);
-        if (n > 0 && strlen(title) > 28U) {
-            char *sp = strrchr(cap, ' ');
-            if (sp != NULL && sp > cap + 8) {
-                *sp = '\0';
-            }
+static void board_load_checkpoint(void)
+{
+    nvs_handle_t h;
+    /* RTC memory carries a first-run seed across deep sleep without wearing
+     * flash. A cold boot without a saved announcement seeds again. */
+    if (s_board_sleep_checkpoint.project[0] != '\0') {
+        s_board_checkpoint = s_board_sleep_checkpoint;
+    } else if (nvs_open("app", NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof s_board_checkpoint;
+        const esp_err_t read = nvs_get_blob(h, BOARD_SEEN_NVS_KEY, &s_board_checkpoint, &len);
+        nvs_close(h);
+        if (read != ESP_OK || len != sizeof s_board_checkpoint ||
+            s_board_checkpoint.project[sizeof s_board_checkpoint.project - 1U] != '\0') {
+            memset(&s_board_checkpoint, 0, sizeof s_board_checkpoint);
         }
-        for (char *c = cap; *c != '\0'; ++c) {
-            *c = (char)toupper((unsigned char)*c);
-        }
-        jr_display_caption_set(cap);
     }
-    ESP_LOGI(TAG, "board: %s %s", terminal == 2 ? "blocked" : "done", title);
+    s_board_checkpoint_loaded = true;
+    s_board_seeded = s_board_checkpoint.project[0] != '\0';
+}
+
+static void board_store_checkpoint(void)
+{
+    nvs_handle_t h;
+    esp_err_t saved = nvs_open("app", NVS_READWRITE, &h);
+    if (saved == ESP_OK) {
+        saved = nvs_set_blob(h, BOARD_SEEN_NVS_KEY, &s_board_checkpoint, sizeof s_board_checkpoint);
+        if (saved == ESP_OK) saved = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (saved != ESP_OK) ESP_LOGW(TAG, "board: could not save announcement cursor");
 }
 
 static void board_apply_result(const jr_tool_result_t *result)
 {
     s_board_inflight = false;
-    if (result->status != JR_TOOL_STATUS_OK) {
-        ESP_LOGW(TAG, "board: poll failed (%s)", jr_tools_status_name(result->status));
-        return;
-    }
+    if (result->status != JR_TOOL_STATUS_OK) return;
+    char project[JR_TOOLS_BOARD_PROJECT_CAP];
+    jr_tools_copy_board_project(project);
+    if (strcmp(project, s_board_checkpoint.project) != 0) return;
     cJSON *root = cJSON_Parse(result->response_json);
-    cJSON *r = cJSON_GetObjectItemCaseSensitive(root, "result");
-    if (r == NULL) {
-        r = root;
-    }
-    const cJSON *items = cJSON_GetObjectItemCaseSensitive(r, "t");
-    if (!cJSON_IsArray(items)) {
-        ESP_LOGW(TAG, "board: poll had no items");
+    const cJSON *r = cJSON_GetObjectItemCaseSensitive(root, "result");
+    if (r == NULL) r = root;
+    const cJSON *p = cJSON_GetObjectItemCaseSensitive(r, "p");
+    uint64_t sequence, through_ms, count, done;
+    if (!cJSON_IsString(p) || strcmp(p->valuestring, s_board_checkpoint.project) != 0 ||
+        !board_number(r, "q", &sequence) || !board_number(r, "m", &through_ms) ||
+        !board_number(r, "c", &count) || !board_number(r, "d", &done) ||
+        sequence < s_board_checkpoint.sequence || through_ms < s_board_checkpoint.through_ms ||
+        count > UINT32_MAX || done > count) {
+        ESP_LOGW(TAG, "board: invalid poll response");
         cJSON_Delete(root);
         return;
     }
-    const bool seeding = !s_board_seeded;
-    const cJSON *w = NULL;
-    cJSON_ArrayForEach(w, items) {
-        const cJSON *i = cJSON_GetObjectItemCaseSensitive(w, "i");
-        const cJSON *s = cJSON_GetObjectItemCaseSensitive(w, "s");
-        const cJSON *n = cJSON_GetObjectItemCaseSensitive(w, "n");
-        const cJSON *res = cJSON_GetObjectItemCaseSensitive(w, "r");
-        if (!cJSON_IsString(i) || i->valuestring[0] == '\0' || !cJSON_IsString(s)) {
-            continue;
+
+    if (s_board_seeded && count != 0U) {
+        const cJSON *status = cJSON_GetObjectItemCaseSensitive(r, "s");
+        const cJSON *title = cJSON_GetObjectItemCaseSensitive(r, "n");
+        const cJSON *body = cJSON_GetObjectItemCaseSensitive(r, "r");
+        if (!cJSON_IsString(status) ||
+            (strcmp(status->valuestring, "blocked") != 0 && strcmp(status->valuestring, "completed") != 0) ||
+            !cJSON_IsString(title) || !cJSON_IsString(body)) {
+            cJSON_Delete(root);
+            return;
         }
-        const int terminal = board_terminal(s->valuestring);
-        if (terminal == 0 || board_seen(i->valuestring)) {
-            continue;
+        board_delivery_t *delivery = heap_caps_calloc(1U, sizeof *delivery, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (delivery == NULL) {
+            cJSON_Delete(root);
+            return; /* leave the cursor untouched; poll may deliver it later */
         }
-        board_mark_seen(i->valuestring);
-        if (!seeding) {
-            board_announce(cJSON_IsString(n) ? n->valuestring : "a task", terminal,
-                           cJSON_IsString(res) ? res->valuestring : "");
-        }
+        delivery->count = (uint32_t)count;
+        delivery->done = (uint32_t)done;
+        delivery->blocked = strcmp(status->valuestring, "blocked") == 0;
+        strlcpy(delivery->title, title->valuestring, sizeof delivery->title);
+        strlcpy(delivery->result, body->valuestring, sizeof delivery->result);
+        s_board_delivery = delivery;
     }
     s_board_seeded = true;
+    s_board_checkpoint.sequence = sequence;
+    s_board_checkpoint.through_ms = through_ms;
+    if (s_board_delivery == NULL) s_board_sleep_checkpoint = s_board_checkpoint;
     cJSON_Delete(root);
+}
+
+/* Keep valid UTF-8, and favor ending at a whole word when the glass or
+ * voice text lane is shorter than the gateway's bounded excerpt. */
+static void board_excerpt(char *out, size_t cap, const char *text)
+{
+    size_t n = strnlen(text, cap);
+    if (n == cap) {
+        --n;
+        while (n && ((unsigned char)text[n] & 0xC0U) == 0x80U) --n;
+        for (size_t i = n; i > n / 2; --i) {
+            if (text[i] == ' ') {
+                n = i;
+                break;
+            }
+        }
+    }
+    memcpy(out, text, n);
+    out[n] = '\0';
+}
+
+static void board_delivered(void)
+{
+    board_delivery_t *delivery = s_board_delivery;
+    if (delivery->announced) return;
+    delivery->announced = true;
+    s_board_sleep_checkpoint = s_board_checkpoint;
+    board_store_checkpoint();
+    char row[25];
+    board_excerpt(row, sizeof row, delivery->title);
+    jr_display_activity_push("TASK", row);
+    if (delivery->done != 0U) {
+        const uint32_t room = 999U - (uint32_t)s_board_done_count;
+        s_board_done_count += (int)(delivery->done < room ? delivery->done : room);
+        if (!delivery->blocked) {
+            board_excerpt(s_board_done_title, sizeof s_board_done_title, delivery->title);
+        }
+    }
+}
+
+static void board_clear_delivery(void)
+{
+    free(s_board_delivery);
+    s_board_delivery = NULL;
+    s_board_visible_since = s_board_sample_ms = s_board_lit_ms = 0U;
+}
+
+void board_text_accepted(void)
+{
+    if (s_board_delivery == NULL) return;
+    board_delivered();
+    board_clear_delivery();
+}
+
+void board_notice_dismissed(void)
+{
+    atomic_store(&s_board_dismissed, true);
+}
+
+static bool device_show_job_notice_locked(const char *title, const char *body,
+                                          uint32_t expires_ms);
+static bool device_job_voice_open(jr_app_t *a);
+
+static void board_notice_tick(uint32_t now, bool resting)
+{
+    board_delivery_t *delivery = s_board_delivery;
+    if (delivery == NULL || board_text_pending()) return;
+    if (atomic_exchange(&s_board_dismissed, false)) {
+        board_delivered();  /* dismissal required a completed lit scan */
+        board_clear_delivery();
+        return;
+    }
+    if (s_brain_lock == NULL || xSemaphoreTake(s_brain_lock, 0) != pdTRUE) return;
+    const bool owns = s_brain_surface.active && s_brain_surface.board_notice;
+    if (owns) {
+        const uint32_t started = jr_display_result_visible_since();
+        const uint32_t visible = (int32_t)(now - started) >= 0 ? started : 0U;
+        if (visible != 0U) {
+            const uint32_t start = s_board_visible_since == visible ? s_board_sample_ms : visible;
+            s_board_lit_ms += now - start;
+            s_board_sample_ms = now;
+        }
+        s_board_visible_since = visible;
+        const bool expired = s_board_lit_ms >= BOARD_LIT_RECEIPT_MS;
+        if (expired) {
+            jr_display_surface_dismiss();
+            s_brain_surface.active = false;
+        }
+        xSemaphoreGive(s_brain_lock);
+        if (visible != 0U) board_delivered();
+        if (expired) board_clear_delivery();
+        return;
+    }
+    xSemaphoreGive(s_brain_lock);
+    if (resting) return;  /* no traffic or new foreground work on a resting face */
+
+    const char *status = delivery->blocked ? "blocked" : "done";
+    if (!delivery->announced && device_job_voice_open(&s_app)) {
+        char line[BOARD_SAY_CAP], name[25];
+        board_excerpt(name, sizeof name, delivery->title);
+        const int n = delivery->count == 1U
+            ? snprintf(line, sizeof line, "Board notification: %s is %s. ", name, status)
+            : snprintf(line, sizeof line, "Board notification: %" PRIu32 " jobs updated. Newest: %s, %s. ",
+                       delivery->count, name, status);
+        board_excerpt(line + n, sizeof line - (size_t)n, delivery->result);
+        (void)board_try_say(line); /* wait if the current turn still owns the voice */
+        return;
+    }
+
+    if (!jr_display_panel_is_on() || atomic_load(&s_ota_active) || jr_display_update_visible() ||
+        xSemaphoreTake(s_brain_lock, 0) != pdTRUE) return;
+    if (!s_brain_surface.active && !atomic_load(&s_ota_active)) {
+        char title[JR_DISPLAY_SURFACE_TITLE_CAP], body[JR_DISPLAY_SURFACE_BODY_CAP];
+        if (delivery->count == 1U) {
+            strlcpy(title, delivery->blocked ? "JOB BLOCKED" : "JOB DONE", sizeof title);
+        } else {
+            snprintf(title, sizeof title, "%" PRIu32 " JOB RESULTS", delivery->count);
+        }
+        /* Several outcomes get one receipt: count, newest job, then a short
+         * excerpt. The model can read full entries with delegated_tasks. */
+        if (delivery->count > 1U && delivery->result[0] != '\0') {
+            board_excerpt(body, 22U, delivery->title);
+            size_t n = strlen(body);
+            body[n++] = ':';
+            body[n++] = ' ';
+            board_excerpt(body + n, sizeof body - n, delivery->result);
+        } else {
+            board_excerpt(body, sizeof body, delivery->result[0] ? delivery->result : delivery->title);
+        }
+        if (device_show_job_notice_locked(title, body, 0U)) {
+            s_brain_surface.board_notice = true;
+            s_brain_surface.local_owned = true;
+        }
+    }
+    xSemaphoreGive(s_brain_lock);
 }
 
 void board_maybe_poll(uint32_t now)
 {
-    if (s_board_inflight || !atomic_load(&s_tool_diag.worker_ready) ||
-        !jr_tools_is_configured()) {
-        return;
-    }
-    const bool first = s_board_last_poll_ms == 0U;
-    /* A gateway that has not answered the last few calls is probed once per
-     * quarter hour instead of every 90 s (a host that does not resolve failed
-     * the poll all boot long, 2026-11-10). */
-    if (first ? now < BOARD_FIRST_POLL_MS
-              : now - s_board_last_poll_ms < device_gateway_poll_ms()) {
-        return;
-    }
     const uint8_t mood = atomic_load(&s_mood_id);
-    if (mood == (uint8_t)JR_MOOD_WHISPER || mood == (uint8_t)JR_MOOD_DREAM) {
-        return;                       /* resting glass keeps Wi-Fi in min-modem */
+    const bool resting = mood == (uint8_t)JR_MOOD_WHISPER || mood == (uint8_t)JR_MOOD_DREAM;
+    board_notice_tick(now, resting);
+    if (resting) {
+        s_board_waking = true;
+        return;
+    }
+    if (s_board_inflight || s_board_delivery != NULL ||
+        !atomic_load(&s_tool_diag.worker_ready) || !jr_tools_is_configured()) return;
+
+    const uint32_t interval = device_gateway_poll_ms();
+    if (s_board_last_poll_ms == 0U) {
+        if (now < BOARD_FIRST_POLL_MS) return;
+    } else if (now - s_board_last_poll_ms < interval &&
+               !(s_board_waking && interval == JR_GW_POLL_MS_NORMAL &&
+                 now - s_board_last_poll_ms >= BOARD_FIRST_POLL_MS)) {
+        return;
     }
     jr_net_status_t net = {0};
-    if (jr_net_get_status(&net) != ESP_OK || !net.sta_connected) {
-        return;
+    if (jr_net_get_status(&net) != ESP_OK || !net.sta_connected) return;
+
+    if (!s_board_checkpoint_loaded) board_load_checkpoint();
+    char project[JR_TOOLS_BOARD_PROJECT_CAP];
+    jr_tools_copy_board_project(project);
+    if (strcmp(project, s_board_checkpoint.project) != 0) {
+        s_board_checkpoint = (board_checkpoint_t){0};
+        strlcpy(s_board_checkpoint.project, project, sizeof s_board_checkpoint.project);
+        s_board_seeded = false;
     }
-    jr_tool_job_t job = {
+
+    char args[64];
+    if (s_board_seeded) {
+        snprintf(args, sizeof args, "{\"cursor\":\"%" PRIu64 ":%" PRIu64 "\"}",
+                 s_board_checkpoint.sequence, s_board_checkpoint.through_ms);
+    } else {
+        strcpy(args, "{\"cursor\":\"seed\"}");
+    }
+    const jr_tool_job_t job = {
         .call_id = LOCAL_BOARD_CALL_ID,
         .call_id_text = LOCAL_BOARD_CALL_TEXT,
         .name = "board_poll",
-        .args_json = "{}",
-        .session_gen = JR_TOOLS_SESSION_ANY,   /* the device's own poll */
+        .args_json = args,
+        .session_gen = JR_TOOLS_SESSION_ANY,
     };
     if (jr_tools_submit(&job) == ESP_OK) {
         s_board_inflight = true;
-        s_board_last_poll_ms = now;        /* also rate-limits a failing poll */
+        s_board_last_poll_ms = now;
+        s_board_waking = false;
     }
 }
 

@@ -48,71 +48,38 @@ knowledge on demand rather than carrying the company vault on-device.
 
 ## Hands elsewhere: the delegation loop (2026-09-02)
 
-The device never runs the work, and since the evening of 2026-09-02 no
-other host does either. A spoken job becomes one work item on the durable
-coordination board; the device's own 90-second poll is the scheduler's
-heartbeat, and the gateway does the work inside that same call; the device
-announces the result. Two rules carry the design: the tool returns in one
-round trip (the 30 s sandbox and the unanswered-utterance watchdog both
-forbid waiting), and the result comes back by the device's own poll, so
-nothing ever needs a route into the device.
+The Nano drafts a job only when asked for background work. It shows the exact
+job on the glass. The model gets “waiting for your tap,” not a queue receipt.
+A physical tap on **START** submits one item; **CANCEL** or a timeout sends
+nothing. Only the Nano's fixed approved program can create the item.
+An external fleet runner claims and settles it, independent of the Nano.
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    participant O as Owner (voice)
+    participant O as Owner
     participant D as JarvisNano
-    participant G as Gemini Live
-    participant B as Gateway board
-    participant W as Gateway worker (same call)
-    O->>D: "Have someone find the CO5300 datasheets"
-    D->>G: audio
-    G->>D: toolCall delegate_task{goal}
-    D->>B: coordination.createWorkItem(projectId, title, description, identity)
-    B-->>D: {id, status: open}
-    D->>G: toolResponse {id, title, status}
-    G->>D: "Queued, Sir. I will announce it."
-    loop every 90 s, awake, on Wi-Fi
-        D->>B: board_poll
-        B->>W: one eligible item: claim (or recover an expired lease)
-        alt goal names owner/repo and says repo, branch or PR
-            W->>W: managed Pi sandbox worker, delivery = branch
-        else anything else
-            W->>W: memory.search (owner's notes) → research (cited) → memory.capture
-        end
-        W->>B: completeWorkItem{result.summary ≤300} or blockWorkItem{reason}
-        B-->>D: six newest as {i,s,n,r}
-    end
-    D->>O: "The datasheet hunt is done: …" (or a caption when muted)
-    D->>D: ACTIVITY row TASK
+    participant B as Board
+    participant W as External runner
+    O->>D: Ask for background work
+    D-->>O: Review job · CANCEL or START
+    O->>D: Tap START
+    D->>B: Create once with a device-generated ID
+    B-->>D: Confirm queued
+    W->>B: Claim and settle the job
+    D->>B: Read outcomes after the saved cursor
+    B-->>D: New completed and blocked outcomes
+    D-->>O: Announce newest, or show it on the glass
 ```
 
-- **Device:** `delegate_task(goal)` and `delegated_tasks()` are projected
-  templates in `components/jr_tools`; `board_poll` is the device-owned job
-  (`main/device_tools.c`, `JR_TOOLS_SESSION_ANY`) whose program claims and
-  settles one item per poll (a research item measured 21 s against the
-  gateway's 30 s cap), then lists the six most recently touched items and
-  announces a completed or blocked one once, a 16-entry ring of ids deduping
-  across polls. The first poll after boot only seeds the ring. The project
-  id is `project_id` in `POST /api/tools/config` (default `jarvisnano-desk`),
-  spliced into the templates as a literal.
-- **Two kinds of hands.** A goal that names `owner/repo` and says repo,
-  branch or PR goes to the gateway's managed Pi sandbox worker, which owns
-  the model and GitHub credentials and delivers a branch; the repository
-  must be on the gateway's allowlist or the item is blocked with that
-  reason. Everything else is answered by the gateway's cited research agent,
-  with the top three hits from the owner's own notes prepended as context,
-  the full answer filed into the company brain under `jarvisnano-desk`, and
-  the first 300 characters spoken.
-- **Failure is a blocked item, never silence.** Any error blocks the item
-  with the reason; a lease that expires mid-run (the gateway killed the call)
-  is recovered on a later poll with evidence, per the board's own policy.
-- **`tools/board-worker/worker.py`** remains as a reference for a worker on a
-  machine with a coding agent, for jobs the gateway cannot do. It is not
-  required for any of the above.
-- **Persona:** one rule, in `compose_system_instruction`: answer now what
-  one tool call answers; delegate what needs a browser, a repository, a
-  document, or several steps; never delegate what can be answered now.
+The poll starts shortly after waking, then uses the gateway health cadence.
+It cannot claim, run, or settle work. Outcomes advance a saved cursor once
+announced; the first poll for an untracked project seeds a baseline without
+bringing up old work. In mute or with no conversation, a result stays on the
+glass until dismissed or after a minute of visible screen time. Ask for the
+board to hear the other outcomes.
+
+`tools/board-worker/worker.py` is a reference for a worker running elsewhere,
+not part of the firmware.
 
 ### Open-source device, private gateway
 
@@ -124,15 +91,13 @@ is a contract, and the repository depends only on the contract:
   device's NVS (`POST /api/tools/config`), never in the repository.
 - **Services the device names**, all by method name only:
   `websearch`, `weather`, `wiki`, `time`, `crypto`, `stocks`, `research`,
-  `memory.search` / `memory.capture`, `coordination.{createWorkItem,
-  listWorkItems, claimWorkItem, recoverWorkItem, reportProgress,
-  completeWorkItem, blockWorkItem}`, and optionally
-  `sandboxes.workerSubmit`. The device's allowlist and deny prefixes are its
-  own policy (`components/jr_tools/src/jr_tools_templates.c`).
+  `memory.search` / `memory.capture`, and board reads. `execute_tool` can
+  only use the eight exact coordination read methods. Queue creation is
+  reserved for the physical approval flow.
 - **What another gateway must provide** to run this firmware unchanged: the
   execute endpoint, a `jarvis` object with those methods and the result
-  shapes the templates read (`answer`, `sources[]`, `id`, `status`,
-  `leaseState`, `resultSummary`), and a 30-second call budget or better.
+  shapes the templates read (`id`, `status`, outcome cursors, and result
+  summaries), and a 30-second call budget or better.
   Everything else in JarvisMCP (its catalog, hosts, credentials, sandbox
   fleet) is implementation, and none of it appears here.
 

@@ -3820,7 +3820,7 @@ static const char *brain_surface_kind_name(jr_display_surface_kind_t kind)
 /* Called with s_brain_lock held, including during OTA admission. */
 static void brain_surface_expire_locked(uint32_t now)
 {
-    if (!s_brain_surface.active ||
+    if (!s_brain_surface.active || s_brain_surface.board_notice ||
         (int32_t)(now - s_brain_surface.expires_ms) < 0) {
         return;
     }
@@ -3935,7 +3935,7 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
     bool tapped_dismiss = false;
     bool consent_hold_hint = false;
     if (s_brain_surface.active &&
-        (int32_t)(now - s_brain_surface.expires_ms) < 0) {
+        (s_brain_surface.board_notice || (int32_t)(now - s_brain_surface.expires_ms) < 0)) {
         owned = true;
         int action_index = jr_display_surface_hit_test(x, y);
         const bool is_consent_pair =
@@ -3946,9 +3946,12 @@ bool brain_surface_handle_tap(uint16_t x, uint16_t y, uint32_t now,
             return true;
         }
         if (s_brain_surface.local_notice) {
-            if (physical) {
+            const bool board = s_brain_surface.board_notice;
+            const uint32_t shown = board ? jr_display_result_visible_since() : 0U;
+            if (physical && (!board || (shown && (int32_t)(emitted_ms - shown) >= 0))) {
                 tapped_action = true;
                 tapped_dismiss = true;
+                if (board) board_notice_dismissed();
                 jr_display_surface_dismiss();
                 s_brain_surface.active = false;
             }
@@ -4065,6 +4068,9 @@ void panic_home_clear_glass(void)
         if (s_brain_surface.local_owned && s_tool_consent.active) {
             device_tool_resolve_consent_locked(TOOL_CONSENT_TIMEOUT);
         } else {
+            if (s_brain_surface.board_notice && jr_display_result_visible_since() != 0U) {
+                board_notice_dismissed();
+            }
             jr_display_surface_dismiss();
             s_brain_surface.active = false;
         }

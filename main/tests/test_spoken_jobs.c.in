@@ -88,6 +88,8 @@ esp_err_t jr_display_set_test_pattern(jr_display_test_pattern_t pattern)
 { (void)pattern; return ESP_OK; }
 bool jr_display_update_visible(void) { return false; }
 bool jr_display_panel_is_on(void) { return true; }
+uint32_t jr_display_result_visible_since(void) { return scan_ms; }
+static void board_notice_dismissed(void) {}
 bool jr_display_canvas_active(void) { return false; }
 bool jr_display_choices_active(void) { return false; }
 bool jr_display_expression_valid(const char *name) { (void)name; return false; }

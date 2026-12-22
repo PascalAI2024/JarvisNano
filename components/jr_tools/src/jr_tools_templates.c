@@ -131,52 +131,47 @@ static const template_desc_t s_templates[] = {
      "title:String(w.title||\"\").slice(0,60),status:String(w.status||\"\"),"
      "result:String(w.resultSummary||w.blockReason||w.blockedReason||w.reason||w.decisionNeeded||\"\").slice(0,120)})),"
      "total:a.length}", "", true},
-    /* The device's own poll (never declared to the model), and the worker.
-     * Every 90 s the device is the scheduler's heartbeat and the gateway does
-     * the work in the same call: one eligible item is claimed (or an expired
-     * lease recovered), then either handed to the managed Pi sandbox worker
-     * (a goal that names owner/repo and says repo/branch/PR — delivery is a
-     * branch) or answered by the gateway's cited research agent with the
-     * owner's own notes as context, filed into the company brain, and
-     * completed with a <=300-char summary; any failure blocks the item with
-     * the reason. Then the six most recently touched items come back as
-     * {i,s,n,r} — id, status, name, result — so the device can announce a
-     * finish once. Measured 21 s for a research item; the 30 s gateway cap
-     * is why it is one item per poll. Nothing runs on any other host. */
-    {"board_poll", "query", 1U, true,
-     "const ID={runtime:\"pi\",agentId:\"jarvisnano-desk-worker\",hostId:\"jarvismcp\",sessionId:new Date().toISOString().slice(0,10)};"
-     "const C=jarvis.coordination;const B={projectId:PJ,identity:ID};"
-     "const ls=async()=>{const L=await C.listWorkItems({projectId:PJ,detail:\"summary\"});"
-     "const a=(Array.isArray(L)?L:(L&&(L.items||L.workItems))||[]).slice();"
-     "const k=w=>String(w.updatedAt||w.completedAt||w.lastProgressAt||w.createdAt||\"\");"
-     "a.sort((x,y)=>k(y).localeCompare(k(x)));return a};"
-     "let a=await ls();const st=w=>String(w.status||\"\").toLowerCase();"
-     "const act=w=>String(w.leaseState||\"\")===\"active\";"
-     "const c=a.find(w=>st(w)===\"open\"&&!act(w))||a.find(w=>st(w)===\"in_progress\"&&String(w.leaseState||\"\")===\"expired\");"
-     "let did=\"\";if(c){const id=c.id,goal=String(c.title||\"\");try{"
-     "if(st(c)===\"open\")await C.claimWorkItem({...B,workItemId:id,leaseSeconds:180});"
-     "else await C.recoverWorkItem({...B,workItemId:id,recoveryId:\"rec-\"+id,idempotencyKey:\"rec-\"+id+\"-\"+Date.now().toString(36),reason:\"lease expired mid-run\",evidence:[\"board_poll reconciler\"],leaseSeconds:180});"
-     "const m=goal.match(/\\b([A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)\\b/);"
-     "if(m&&/\\b(repo|github|branch|pull request|PR)\\b/i.test(goal)){"
-     "const j=await jarvis.sandboxes.workerSubmit({idempotencyKey:\"jn-\"+id,kind:\"pi\",delivery:\"branch\",repo:m[1],task:goal,maxRuntimeSeconds:1800});"
-     "const s=String(j.status||\"\");"
-     "if(s===\"succeeded\")await C.completeWorkItem({...B,workItemId:id,result:{summary:\"Delivered on \"+m[1]+(j.delivery&&j.delivery.branch?\", branch \"+j.delivery.branch:\"\")+\".\",evidence:[\"worker \"+j.jobId]}});"
-     "else if(s===\"failed\"||s===\"canceled\")await C.blockWorkItem({...B,workItemId:id,reason:\"worker \"+s,evidence:[\"worker \"+j.jobId]});"
-     "else await C.reportProgress({...B,workItemId:id,message:\"worker \"+s,evidence:[\"worker \"+j.jobId]});did=s;"
-     "}else{"
-     "let ctx=\"\";try{const h=await jarvis.memory.search(goal,{limit:3});const hs=Array.isArray(h)?h:(h&&h.results)||[];"
-     "ctx=hs.map(x=>String(x.snippet||x.excerpt||x.content||\"\").replace(/\\s+/g,\" \").slice(0,300)).filter(Boolean).join(\" | \")}catch(e){}"
-     "const r=await jarvis.research((ctx?\"Context from the owner's own notes: \"+ctx+\"\\n\\nTask: \":\"\")+goal,{queries:2,maxSources:5});"
-     "const ans=String(r&&r.answer||\"\").replace(/\\[\\d+\\]/g,\"\").replace(/[#*_`>|]+/g,\"\").replace(/\\s+/g,\" \").trim();"
-     "if(!ans)throw new Error(\"research returned nothing\");const src=(r.sources||[]).slice(0,6);"
-     "try{await jarvis.memory.capture({type:\"note\",source:\"jarvisnano-desk\",title:goal.slice(0,60),body:String(r.answer)+\"\\n\\nSources:\\n\"+src.map(s=>\"[\"+s.n+\"] \"+s.title+\" \"+s.url).join(\"\\n\")})}catch(e){}"
-     "await C.completeWorkItem({...B,workItemId:id,result:{summary:ans.slice(0,300),evidence:src.map(s=>String(s.url)).slice(0,5)}});did=\"done\";"
-     "}}catch(e){try{await C.blockWorkItem({...B,workItemId:id,reason:String(e&&e.message||e).slice(0,160)})}catch(e2){}did=\"blocked\"}"
-     "a=await ls();}"
-     "return {d:did,t:a.slice(0,6).map(w=>({i:String(w.id||\"\").slice(0,40),"
-     "s:String(w.status||\"\").slice(0,12),n:String(w.title||\"\").slice(0,48),"
-     "r:String(w.resultSummary||w.blockReason||w.decisionNeeded||\"\").slice(0,120)}))}",
-     "", true},
+    /* The maximum cursor reads the current head without replaying history.
+     * On a retention gap, snapshot the terminal items and finish reading the
+     * feed afterwards so concurrent outcomes overlap rather than disappear. */
+    {"board_poll", "cursor", 33U, false, "const K=",
+     ";const seed=K==='seed',parts=K.split(':'),ok=x=>Number.isSafeInteger(x)&&x>=0;"
+     "if(!seed&&(parts.length!==2||parts.some(x=>!ok(+x)||String(+x)!==x)))throw Error('invalid board cursor');"
+     "const C=jarvis.coordination,B={projectId:PJ},bad=()=>{throw Error('invalid board briefing')};"
+     "const time=x=>typeof x==='number'?x:Date.parse(x),old=seed?0:+parts[1];"
+     "const clean=(x,n)=>{const t=String(x||'').replace(/[\\uD800-\\uDFFF]/gu,'\\uFFFD')"
+     ".replace(/[\\u0000-\\u001f\\u007f\\s]+/g,' ').trim();"
+     "if(t.length<=n)return t;const a=t.slice(0,n+1),e=a.slice(0,n).match(/^.*[.!?](?=\\s)/);"
+     "return (e?e[0]:a.lastIndexOf(' ')>0?a.slice(0,a.lastIndexOf(' ')):a.slice(0,n)).replace(/[\\uD800-\\uDBFF]$/,'')};"
+     "let q=seed?Number.MAX_SAFE_INTEGER:+parts[0],m=old,c=0,d=0,w=null,items=null,read=0;"
+     "const seen=new Set(),key=(id,s,t)=>JSON.stringify([id,s,t]);"
+     "const add=(id,s,t,r,n)=>{c++;if(s==='completed')d++;"
+     "if(!w||t>=w.t)w={id,s,t,r,n}};"
+     "for(let page=0;page<6;page++){"
+     "const b=await C.coordinatorBriefing({...B,afterSequence:q,limit:200});"
+     "if(!ok(b?.nextCursor)||!Array.isArray(b.entries)||b.entries.length>200||typeof b.hasMore!=='boolean')bad();"
+     "const now=time(b.generatedAt);if(!ok(now)||(read+=b.entries.length)>1000)bad();m=Math.max(m,now);"
+     "if(seed){if(b.hasMore||b.entries.length)bad();q=b.nextCursor;break}"
+     "if(b.nextCursor<q||(b.hasMore&&b.nextCursor===q))bad();"
+     "let prev=q;for(const e of b.entries){"
+     "const seq=e.sequence;if(!ok(seq)||seq<=prev||seq>b.nextCursor)bad();prev=seq;"
+     "const s=e.type==='work_item.completed'?'completed':e.type==='work_item.blocked'?'blocked':'';"
+     "if(!s)continue;const t=time(e.at),id=e.workItemId,a=e.details;"
+     "if(!ok(t)||typeof id!=='string'||!id)bad();"
+     "seen.add(key(id,s,t));add(id,s,t,s==='completed'?a?.result?.summary:a?.reason)}"
+     "if(b.hasMore&&prev!==b.nextCursor)bad();q=b.nextCursor;"
+     "if(b.cursorGap){if(items!==null||page===5)bad();"
+     "items=await C.listWorkItems({...B,detail:'summary',status:['completed','blocked']});"
+     "if(!Array.isArray(items))bad();continue}"
+     "if(!b.hasMore)break;if(page===5)bad()}"
+     "if(items)for(const a of items){const s=a.status,id=a.id;"
+     "if(s!=='completed'&&s!=='blocked')continue;"
+     "const t=time(s==='completed'?a.completedAt:a.blockedAt);"
+     "if(!ok(t)||t<=old||t>m||seen.has(key(id,s,t)))continue;"
+     "add(id,s,t,s==='completed'?a.resultSummary:a.blockReason||a.decisionNeeded,a.title)}"
+     "let n=w?.n;if(w&&n==null){const a=await C.listWorkItems({...B,workItemId:w.id,detail:'summary'});"
+     "if(!Array.isArray(a))bad();n=a[0]?.title}"
+     "return {p:PJ,q,m,c,d,s:w?.s||'',n:clean(n,56),r:clean(w?.r,160)}", true},
 };
 
 /* The execute_tool program, generated from components/jr_tools/js/exec_tool.js
@@ -467,6 +462,20 @@ static jr_tool_template_status_t reject(jr_tool_rejection_t *out,
                                            : JR_TOOL_TEMPLATE_INVALID_ARGS;
 }
 
+static bool valid_board_cursor(const char *value)
+{
+    static const char max_safe[] = "9007199254740991";
+    if (strcmp(value, "seed") == 0) return true;
+    for (unsigned i = 0; i < 2U; ++i) {
+        const size_t n = strspn(value, "0123456789");
+        if (n == 0U || n >= sizeof max_safe || (n > 1U && *value == '0') ||
+            (n == sizeof max_safe - 1U && strncmp(value, max_safe, n) > 0) ||
+            value[n] != (i == 0U ? ':' : '\0')) return false;
+        if (i == 0U) value += n + 1U;
+    }
+    return true;
+}
+
 jr_tool_template_status_t jr_tools_build_code(const char *name,
                                               const char *args_json,
                                               char *out, size_t out_cap,
@@ -609,6 +618,14 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
         return JR_TOOL_TEMPLATE_INVALID_ARGS;
     }
     if (strcmp(desc->name, "remember") == 0 && !valid_panel_note(value)) {
+        cJSON_Delete(args);
+        return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
+    }
+
+    /* cJSON exposes NUL-terminated strings; reject a JSON NUL rather than
+     * accepting a cursor or parameter name truncated at the escape. */
+    if (strcmp(desc->name, "board_poll") == 0 &&
+        (!valid_board_cursor(value) || strstr(json, "\\u0000") != NULL)) {
         cJSON_Delete(args);
         return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
     }

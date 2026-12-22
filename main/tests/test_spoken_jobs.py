@@ -28,13 +28,15 @@ def main():
             r'typedef (?:struct|enum) \{[^{}]*?\} ' + typedef + ';', app).group()
     helpers = '\n'.join(extract_function(device, signature) for signature in (
         'static local_tool_result_t *device_tool_queue_slot(', 'static void device_tool_queue_error(',
-        'void device_tool_queue_local_error(', 'static bool device_show_job_notice_locked(',
-        'static void device_job_notice_tick(', 'static bool device_job_voice_open(',
+        'void device_tool_queue_local_error(',
+        'static bool device_show_job_notice_locked(const char *title, const char *body,\n'
+        '                                          uint32_t expires_ms)\n{',
+        'static void device_job_notice_tick(', 'static bool device_job_voice_open(jr_app_t *a)\n{',
         'static void device_spoken_job_result(', 'void device_tool_resolve_consent_locked(',
         'static bool spoken_job_json_has_nul(', 'bool device_tool_present_consent(',
         'bool device_tool_cancel_pending_consent(', 'void device_tool_abort_pending_consent('))
-    notices = device[device.index('typedef struct {\n    const char *title;\n    const char *body;\n    const char *say;'):
-                     device.index('static bool device_job_voice_open(')]
+    notices_start = device.index('typedef struct {\n    const char *title;\n    const char *body;\n    const char *say;')
+    notices = device[notices_start:device.index('static bool device_job_voice_open(', notices_start)]
     handlers = '\n'.join(extract_function(routes, signature) for signature in (
         'static void brain_surface_expire_locked(', 'bool brain_surface_commit_consent_allow(',
         'bool brain_surface_handle_tap(', 'static esp_err_t brain_inbox_handler('))
