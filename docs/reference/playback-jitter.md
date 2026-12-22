@@ -8,6 +8,24 @@
 
 ## Findings & gotchas
 
+**[2026-12-22] Refill has its own deadline.** The initial prime still has a
+2 s backstop. After a dropout, `components/jr_audio/src/playback_gate.h`
+rebuilds 500–525 ms of lead (with the existing escalation on repeated
+holes), but resumes after at most 1280 ms on the gate's clock if speech is
+queued. The live `refill` override still selects the lead, not the deadline.
+`host/test_jitter.c` replays clean, bursty, and slow packet arrivals, including
+a synthetic trace shaped like the long reply. A shorter cap reduced individual
+holds but split that trace into more pauses; no tested trace got more silent
+time or more pauses with 1280 ms.
+
+**TCP receive diagnostics.** `/api/device/health` → `tcp` reports the stock
+lwIP counts for received and dropped TCP segments; `counter_bits` gives the
+wrap width (0 means unavailable). Drops are device-wide and include several
+causes besides an already-refused receive buffer. This is not a mailbox-full
+count, a count of retransmissions by the peer, or a per-reply attribution.
+The receive mailbox is 14 entries for the 16 KiB window, up from six. Replay
+does not establish whether TCP pressure caused the recorded stalls.
+
 **[2026-11-10] A hole the DAC tail covers is no longer booked.** A return inside the 80 ms tail leaves no audible gap, yet it stepped the pre-roll (18 ms and 107 ms holes did in the logged session). `JR_JITTER_HOLE_MIN_MS` (130 ms) now separates them; shorter ones count as `holes_ignored`. New health counters: `holes_ignored`, `feeder_stall_max_ms`, `refill_holds`, `refill_hold_max_ms`, `refill_hold_total_ms`. The refill hold after a hole is unchanged and is probably the larger audible cost. See [voice-loop-2026-11-10.md](./voice-loop-2026-11-10.md).
 
 **[2026-09-05] The mute earcon was booked as a reply and cost every real reply 300 ms.**

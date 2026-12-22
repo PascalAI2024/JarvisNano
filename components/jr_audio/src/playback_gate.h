@@ -10,8 +10,9 @@
 #include <stdint.h>
 #include <string.h>
 
-#define PB_REFILL_MS_DEFAULT  900u
-#define PB_REFILL_MS_MIN      750u
+#define PB_REFILL_MS_DEFAULT  525u
+#define PB_REFILL_MS_MIN      500u
+#define PB_REFILL_MAX_WAIT_MS 1280u
 #define PB_PRIME_MAX_WAIT_MS 2000u
 
 typedef struct {
@@ -59,7 +60,7 @@ static inline bool jr_pb_complete(jr_pb_gate_t *g, size_t avail)
     return g->final;
 }
 
-/* Rebuild 750–900 ms of lead. A longer outage suggests the next burst may
+/* Rebuild 500–525 ms of lead. A longer outage suggests the next burst may
  * also be late. A zero gap asks for the nominal lead (health reporting).
  * A bench override always selects its exact lead, including zero. */
 static inline uint32_t jr_pb_refill_target(uint32_t gap_ms, int32_t refill_ms)
@@ -118,8 +119,10 @@ static inline jr_pb_pass_t jr_pb_step(jr_pb_gate_t *g, uint32_t now_ms,
         const uint32_t elapsed = now_ms - g->since_ms;
         pass.full = avail >= g->target;
         if (!pass.full && !g->final) {
-            if (elapsed < PB_PRIME_MAX_WAIT_MS) {
-                pass.wait_ms = PB_PRIME_MAX_WAIT_MS - elapsed;
+            const uint32_t max_wait = g->phase == PB_REFILL_WAIT
+                ? PB_REFILL_MAX_WAIT_MS : PB_PRIME_MAX_WAIT_MS;
+            if (elapsed < max_wait) {
+                pass.wait_ms = max_wait - elapsed;
                 return pass;
             }
             pass.timed_out = true;

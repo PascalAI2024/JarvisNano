@@ -16,8 +16,10 @@
 #include "jr_dsp/audio_power.h"
 #include "jr_probe/gpio_probe.h"
 #include "esp_core_dump.h"
+#include "esp_netif.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include "lwip/stats.h"
 #include <stddef.h>
 
 /* THE FPS FLOOR FOLLOWS THE CADENCE. Health and probation both ask for a
@@ -1699,6 +1701,24 @@ static esp_err_t voice_history_reply(httpd_req_t *req)
     return err == ESP_OK ? httpd_resp_sendstr_chunk(req, NULL) : err;
 }
 
+typedef struct {
+    unsigned counter_bits, rx_segments, rx_drops;
+} tcp_health_t;
+
+#if TCP_STATS
+/* lwIP's counters are owned by the TCP/IP thread. The drop count includes
+ * packets discarded while refused_data is still queued, but is not a count
+ * of full receive mailboxes or peer retransmits. */
+static esp_err_t sample_tcp_health(void *ctx)
+{
+    tcp_health_t *stats = ctx;
+    stats->counter_bits = 8U * sizeof(lwip_stats.tcp.recv);
+    stats->rx_segments = lwip_stats.tcp.recv;
+    stats->rx_drops = lwip_stats.tcp.drop;
+    return ESP_OK;
+}
+#endif
+
 static esp_err_t device_health_handler(httpd_req_t *req)
 {
     if (!agent_require_auth(req)) {
@@ -1744,6 +1764,10 @@ static esp_err_t device_health_handler(httpd_req_t *req)
     jr_audio_power_stats(&audio_power);
     jr_ws_rx_diag_t rx = {0};
     jr_gemini_ws_rx_diag(&rx);
+    tcp_health_t tcp = {0};
+#if TCP_STATS
+    (void)esp_netif_tcpip_exec(sample_tcp_health, &tcp);
+#endif
 
     const char *verdict = "ok";
     bool repairable = false;
@@ -1798,6 +1822,7 @@ static esp_err_t device_health_handler(httpd_req_t *req)
         "\"refill_hold_total_ms\":%u},"
         "\"rx\":{\"frames\":%u,\"max_gap_ms\":%u,\"queue_wait_max_ms\":%u,"
         "\"queue_hwm\":%u,\"drops\":%u},"
+        "\"tcp\":{\"counter_bits\":%u,\"rx_segments\":%u,\"rx_drops\":%u},"
         "\"display\":{\"fps\":%u,\"flush_errors\":%u},"
         "\"ota\":{\"active\":%s,\"running\":\"%s\",\"boot\":\"%s\","
         "\"state\":\"%s\",\"received\":%u,\"total\":%u,"
@@ -1838,6 +1863,7 @@ static esp_err_t device_health_handler(httpd_req_t *req)
         (unsigned)rx.frames, (unsigned)rx.max_gap_ms,
         (unsigned)rx.queue_wait_max_ms, (unsigned)rx.queue_hwm,
         (unsigned)rx.drops,
+        tcp.counter_bits, tcp.rx_segments, tcp.rx_drops,
         (unsigned)display.actual_fps, (unsigned)display.flush_errors,
         atomic_load(&s_ota_active) ? "true" : "false",
         running != NULL ? running->label : "unknown",

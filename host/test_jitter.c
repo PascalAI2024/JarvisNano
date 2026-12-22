@@ -347,7 +347,7 @@ static void test_playback_refill_wakes_at_target_or_completion_and_retries_power
     feed(&g, 1000, 0, true);
     TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, 0, 96, true));
     TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1500, 96, false).take);
-    const size_t target = 875 * 24; /* 500 ms outage */
+    const size_t target = 520 * 24; /* 500 ms outage */
     TEST_ASSERT_FALSE(jr_pb_needs_wake(&g, 96, target - 97, true));
     TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, target - 1, 1, true));
     TEST_ASSERT_FALSE(jr_pb_needs_wake(&g, target, 1, true));
@@ -383,8 +383,8 @@ static void test_playback_real_gap_rebuilds_lead_and_respects_pins(void)
 {
     jr_pb_gate_t g = {.phase = PB_PLAYING};
     feed(&g, 1000, 0, true);
-    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1794, 900*24-1, false).take);
-    jr_pb_pass_t p = feed(&g, 1810, 900*24, false);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, 1794, 525*24-1, false).take);
+    jr_pb_pass_t p = feed(&g, 1810, 525*24, false);
     TEST_ASSERT_TRUE(p.full);
     TEST_ASSERT_EQUAL_UINT32(16, p.refill_held_ms);
     feed(&g, 2000, 0, true);
@@ -406,7 +406,7 @@ static void test_playback_repeat_holes_adapt_only_within_the_reply(void)
 {
     jr_pb_gate_t g = {.phase = PB_PLAYING};
     const uint32_t gaps[] = {615, 301, 637, 475, 220};
-    const uint32_t leads[] = {900, 1125, 900, 1168, 1105};
+    const uint32_t leads[] = {525, 812, 525, 819, 809};
     uint32_t now = 1000;
     for (unsigned i = 0; i < 5; ++i) {
         feed(&g, now, 0, true);
@@ -436,8 +436,8 @@ static void test_playback_repeat_holes_adapt_only_within_the_reply(void)
     feed(&g, now + 1660, 0, true);
     TEST_ASSERT_TRUE(feed(&g, now + 2260, 900*24, false).full);
     feed(&g, now + 3160, 0, true);
-    TEST_ASSERT_EQUAL_UINT(0, feed(&g, now + 3760, 1200*24 - 1, false).take);
-    TEST_ASSERT_TRUE(feed(&g, now + 3770, 1200*24, false).full);
+    TEST_ASSERT_EQUAL_UINT(0, feed(&g, now + 3760, 825*24 - 1, false).take);
+    TEST_ASSERT_TRUE(feed(&g, now + 3770, 825*24, false).full);
 }
 
 static void test_playback_terminal_drains_once_and_never_primes_next_reply(void)
@@ -496,12 +496,31 @@ static void test_playback_timeout_and_gap_survive_clock_wrap(void)
     TEST_ASSERT_EQUAL_UINT(100, feed(&g, 10, 100, true).take);
     feed(&g, UINT32_MAX - 600, 0, true);
     TEST_ASSERT_EQUAL_UINT(0, feed(&g, UINT32_MAX - 100, 100, false).take);
-    TEST_ASSERT_EQUAL_UINT32(1, feed(&g, 1898, 100, false).wait_ms);
-    jr_pb_pass_t p = feed(&g, 1899, 100, false);
+    const uint32_t deadline = UINT32_MAX - 100u + PB_REFILL_MAX_WAIT_MS;
+    TEST_ASSERT_EQUAL_UINT32(1, feed(&g, deadline - 1, 100, false).wait_ms);
+    jr_pb_pass_t p = feed(&g, deadline, 100, false);
     TEST_ASSERT_EQUAL_UINT(100, p.take);
     TEST_ASSERT_TRUE(p.timed_out);
-    TEST_ASSERT_EQUAL_UINT32(2000, p.refill_held_ms);
-    TEST_ASSERT_FALSE(feed(&g, 1900, 100, true).timed_out);
+    TEST_ASSERT_EQUAL_UINT32(PB_REFILL_MAX_WAIT_MS, p.refill_held_ms);
+    TEST_ASSERT_FALSE(feed(&g, deadline + 1, 100, true).timed_out);
+}
+
+static void test_playback_refill_pin_keeps_its_lead_not_the_startup_deadline(void)
+{
+    jr_pb_gate_t g = {0};
+    TEST_ASSERT_EQUAL_UINT32(2000, feed(&g, 0, 100, false).wait_ms);
+    TEST_ASSERT_EQUAL_UINT32(1, feed(&g, 1999, 100, false).wait_ms);
+    jr_pb_pass_t p = feed(&g, 2000, 100, false);
+    TEST_ASSERT_TRUE(p.timed_out);
+    TEST_ASSERT_EQUAL_UINT32(0, p.refill_held_ms);
+
+    feed(&g, 2100, 0, false);
+    p = jr_pb_step(&g, 2300, 900 * 24, 768, false, 600, 3000);
+    TEST_ASSERT_EQUAL_UINT32(PB_REFILL_MAX_WAIT_MS, p.wait_ms);
+    TEST_ASSERT_TRUE(jr_pb_needs_wake(&g, 900 * 24, 2100 * 24, true));
+    p = jr_pb_step(&g, 2300 + PB_REFILL_MAX_WAIT_MS, 900 * 24, 768, false, 600, 3000);
+    TEST_ASSERT_TRUE(p.timed_out);
+    TEST_ASSERT_EQUAL_UINT(768, p.take);
 }
 
 static void test_playback_ring_copy_preserves_order_across_every_split(void)
@@ -553,14 +572,14 @@ static void test_jitter_terminal_closes_reply_before_next_turn(void)
 }
 
 typedef struct { uint32_t at_ms, pcm_ms; } arrival_t;
-typedef struct { uint32_t gaps, total_ms, max_ms; } silence_t;
+typedef struct { uint32_t gaps, total_ms, max_ms, hold_ms, hold_max_ms; } silence_t;
 
 /* Ideal feeder, 24 samples/ms, real admission gate, DAC can queue 80 ms.
  * Run at one-ms resolution so policy, not simulated scheduler jitter, is
  * the variable. Count only unfilled time between PCM segments (not startup
  * pre-roll or the final tail). Last packet also delivers generationComplete.
  * Returns false if the trace did not fully drain by its simulated deadline. */
-static bool replay(const arrival_t *trace, size_t count, uint32_t min_lead_ms,
+static bool replay(const arrival_t *trace, size_t count, int32_t refill_ms,
                    silence_t *out)
 {
     jr_pb_gate_t gate = {0};
@@ -580,7 +599,9 @@ static bool replay(const arrival_t *trace, size_t count, uint32_t min_lead_ms,
          * ring is observable even while buffered PCM remains audible. */
         if (queued && audio_end > now + JR_JITTER_TAIL_MS - 32u) continue;
         const jr_pb_pass_t pass = jr_pb_step(&gate, now, queued, 768, now < audio_end,
-                                             JR_JITTER_PREROLL_FLOOR_MS, min_lead_ms);
+                                             JR_JITTER_PREROLL_FLOOR_MS, refill_ms);
+        out->hold_ms += pass.refill_held_ms;
+        if (pass.refill_held_ms > out->hold_max_ms) out->hold_max_ms = pass.refill_held_ms;
         if (pass.take) {
             if (started && now > audio_end) {
                 const uint32_t gap = now - audio_end;
@@ -614,8 +635,8 @@ static void test_replay_counts_network_and_hold_as_one_audible_gap(void)
 
 static void test_replay_refill_leads_on_synthetic_traces(void)
 {
-    enum { N = 80 };
-    arrival_t traces[4][N];
+    enum { N = 80, LONG = 143 };
+    arrival_t traces[4][N], morning[LONG];
     for (uint32_t i = 0; i < N; ++i) {
         const uint32_t at = i * 100u;
         /* One delayed packet on an ordered socket holds back later packets. */
@@ -632,18 +653,36 @@ static void test_replay_refill_leads_on_synthetic_traces(void)
     for (uint32_t i = 20; i < N - 3; ++i) {
         traces[1][i] = (arrival_t){2650 + (i - 20) * 100, 100};
     }
-    const size_t counts[] = {N, N - 3, N, N};
-    const char *names[] = {"late packet", "800 ms burst", "5% jitter", "slow server"};
-    const uint32_t leads[] = {200, 384, 600, 750, 900};
-    puts("trace | lead_ms | gaps | total_ms | longest_ms");
-    for (size_t i = 0; i < 4; ++i) {
-        for (size_t j = 0; j < sizeof leads / sizeof leads[0]; ++j) {
-            silence_t s;
-            TEST_ASSERT_TRUE(replay(traces[i], counts[i], leads[j], &s));
-            if (i == 2) TEST_ASSERT_EQUAL_UINT32(0, s.gaps);
-            printf("%s | %lu | %lu | %lu | %lu\n", names[i], (unsigned long)leads[j],
-                   (unsigned long)s.gaps, (unsigned long)s.total_ms, (unsigned long)s.max_ms);
-        }
+    /* Dec 22-shaped synthetic reply, not a packet capture: 920 ms starting
+     * buffer, three droughts (longest wire interval 1509 ms), thin recovery
+     * after the second one, and a burst at the end of the third. Under the
+     * old gate it produces three audible pauses and hits the 2 s hold. */
+    uint32_t at = 0;
+    morning[0] = (arrival_t){0, 920};
+    for (size_t i = 1; i < LONG; ++i) {
+        at += i == 30 ? 1076u : i == 72 ? 1509u : i == 112 ? 1320u : 100u;
+        const uint32_t pcm = i >= 72 && i < 93 ? 40u : i == 112 ? 850u : 100u;
+        morning[i] = (arrival_t){at, pcm};
+    }
+
+    const arrival_t *cases[] = {traces[0], traces[1], traces[2], traces[3], morning};
+    const size_t counts[] = {N, N - 3, N, N, LONG};
+    const char *names[] = {"late packet", "800 ms burst", "5% jitter", "slow server", "Dec 22-shaped"};
+    /* Same traces replayed with the old 750–900 ms target and 2 s backstop.
+     * Cap the gap count as well as total silence: a lower total is not a win
+     * if it replaces each pause with several stops and starts. */
+    const uint32_t max_gaps[] = {1, 1, 0, 3, 3};
+    const uint32_t max_total_ms[] = {300, 650, 0, 2590, 4445};
+    puts("trace | gaps | total_ms | longest_ms | hold_total_ms | hold_max_ms");
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        silence_t s;
+        TEST_ASSERT_TRUE(replay(cases[i], counts[i], -1, &s));
+        printf("%s | %lu | %lu | %lu | %lu | %lu\n", names[i],
+               (unsigned long)s.gaps, (unsigned long)s.total_ms, (unsigned long)s.max_ms,
+               (unsigned long)s.hold_ms, (unsigned long)s.hold_max_ms);
+        TEST_ASSERT_TRUE(s.gaps <= max_gaps[i]);
+        TEST_ASSERT_TRUE(s.total_ms <= max_total_ms[i]);
+        TEST_ASSERT_TRUE(s.hold_max_ms < 2000u);
     }
 }
 
@@ -659,6 +698,7 @@ void jitter_tests_run(void)
     RUN_TEST(test_playback_terminal_drains_once_and_never_primes_next_reply);
     RUN_TEST(test_playback_earcon_cannot_drain_or_prime_speech_behind_it);
     RUN_TEST(test_playback_timeout_and_gap_survive_clock_wrap);
+    RUN_TEST(test_playback_refill_pin_keeps_its_lead_not_the_startup_deadline);
     RUN_TEST(test_playback_ring_copy_preserves_order_across_every_split);
     RUN_TEST(test_jitter_hole_the_tail_covers_is_not_booked);
     RUN_TEST(test_jitter_hole_you_can_hear_is_still_booked);

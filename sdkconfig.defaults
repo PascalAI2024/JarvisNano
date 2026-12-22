@@ -82,10 +82,14 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 
 # --- lwIP TCP: triple the send buffer + window to 16 KB (default 5760 B). A
 #     Wi-Fi RTT spike must be absorbed, not surfaced as a would-block that the
-#     L2 framer would otherwise have to treat as backpressure. PSRAM is
-#     plentiful so the per-socket memory is free. ---
+#     L2 framer would otherwise have to treat as backpressure.
+#     Receive mailbox: ceil(TCP_WND / TCP_MSS) + 2 = ceil(16384 / 1440) + 2.
+#     Entries are internal FreeRTOS queue pointers; payloads keep their
+#     existing allocation policy. Stock protocol counters feed device health. ---
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
 CONFIG_LWIP_TCP_WND_DEFAULT=16384
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=14
+CONFIG_LWIP_STATS=y
 
 # --- OTA rollback: a new slot stays pending until app_main reaches the full
 #     boot checkpoint (display/network/audio/http/tools/wake initialization).
