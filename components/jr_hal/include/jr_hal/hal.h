@@ -43,6 +43,13 @@ jr_clock_t   jr_hal_clock(void);
 jr_display_t jr_hal_display(void);
 jr_input_t   jr_hal_input(void);
 
+/* Register before starting the input worker. The worker calls it on IRQ
+ * receipt and while sampling a gesture, before reading the touch bus. */
+void jr_hal_touch_set_activity_cb(void (*cb)(void));
+bool jr_hal_touch_irq_ready(void);
+/* Light-sleep EXT1 may consume the edge that normally wakes the worker. */
+void jr_hal_touch_wake_from_isr(void);
+
 /* Board probe for GET /api/diag/board. With watch_ms == 0 it only reports what
  * is known statically. Otherwise it arms the touch worker for watch_ms
  * (<= 4000): the worker, which owns the CST9217 bus traffic, reads the raw

@@ -613,6 +613,16 @@ extern _Atomic uint32_t s_sleep_timer_s;
 extern int s_boot_wake_cause;
 
 void cpu_gear_set(int mhz);
+void power_rest_request(bool enable);
+void power_rest_poll(jr_mood_t mood, bool idle, bool probation);
+void power_rest_inhibit(void);
+void power_rest_touch(void);
+void power_rest_http(bool busy);
+typedef struct {
+    bool enabled;
+    uint32_t entries, elapsed_ms;
+} paused_sleep_stats_t;
+paused_sleep_stats_t power_rest_stats(void);
 const char *wake_cause_name(int cause);
 bool image_in_probation(void);
 bool phone_consume_boot(void);

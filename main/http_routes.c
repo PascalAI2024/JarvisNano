@@ -906,6 +906,12 @@ static esp_err_t gain_get_handler(httpd_req_t *req)
     if (cpu == 0 || cpu == 80 || cpu == 160 || cpu == 240) {
         atomic_store(&s_cpu_force, cpu);   /* bench: force a gear, 0 = auto */
     }
+    char light_sleep[8];
+    if (query_str(req, "light_sleep", light_sleep, sizeof light_sleep)) {
+        if (strcmp(light_sleep, "1") == 0) power_rest_request(true);
+        else if (strcmp(light_sleep, "0") == 0) power_rest_request(false);
+        else return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "use light_sleep=0 or 1");
+    }
     query_int(req, "speakmic", &speakmic);
     query_int(req, "echogate", &echogate);
     query_int(req, "speakgain", &speakgain);
@@ -963,7 +969,8 @@ static esp_err_t gain_get_handler(httpd_req_t *req)
                      "\"preroll\":%d,\"refill\":%d,\"echogate\":%s,"
                      "\"echovol\":%d,\"wakebarge\":%s,"
                      "\"aecmode\":%d,\"aecfilter\":%d,\"aec_us\":%u,"
-                     "\"aec_rebuilds\":%u,\"aec_rebuild_failures\":%u}",
+                     "\"aec_rebuilds\":%u,\"aec_rebuild_failures\":%u,"
+                     "\"light_sleep\":%s}",
                      jr_audio_mic_db(), jr_audio_ref_db(), jr_audio_out_vol(),
                      jr_audio_speak_mic_db(), jr_audio_speak_gain_percent(),
                      s_local_barge_enabled ? "true" : "false",
@@ -976,7 +983,8 @@ static esp_err_t gain_get_handler(httpd_req_t *req)
                      jr_audio_aec_mode(), jr_audio_aec_filter(),
                      (unsigned)jr_audio_last_aec_us(),
                      (unsigned)jr_audio_aec_reconfigs(),
-                     (unsigned)jr_audio_aec_reconfig_fails());
+                     (unsigned)jr_audio_aec_reconfig_fails(),
+                     power_rest_stats().enabled ? "true" : "false");
     if (n < 0 || (size_t)n >= buf_cap) {
         free(buf);
         httpd_resp_set_type(req, "application/json");
@@ -1742,6 +1750,7 @@ static esp_err_t device_health_handler(httpd_req_t *req)
     jr_audio_playback_stats(&playback);
     jr_audio_power_stats_t audio_power = {0};
     jr_audio_power_stats(&audio_power);
+    const paused_sleep_stats_t rest = power_rest_stats();
     jr_ws_rx_diag_t rx = {0};
     jr_gemini_ws_rx_diag(&rx);
 
@@ -1787,6 +1796,7 @@ static esp_err_t device_health_handler(httpd_req_t *req)
         "\"brightness_actual\":%u},"
         "\"audio_power\":{\"mic\":%s,\"adc\":%s,\"dac\":%s,\"pa\":%s,"
         "\"reads\":%u,\"silent\":%u,\"failures\":%u,\"gain_failures\":%u},"
+        "\"light_sleep\":{\"enabled\":%s,\"entries\":%lu,\"elapsed_ms\":%lu},"
         "\"memory\":{\"largest_internal\":%u,\"free_psram\":%u},"
         "\"transport\":{\"model\":\"%s\",\"setups\":%u,"
         "\"would_block\":%u,\"drops\":%u,\"deaths\":%u},"
@@ -1821,6 +1831,8 @@ static esp_err_t device_health_handler(httpd_req_t *req)
         audio_power.pa_on ? "true" : "false",
         (unsigned)audio_power.hardware_reads, (unsigned)audio_power.silent_frames,
         (unsigned)audio_power.failures, (unsigned)audio_power.gain_failures,
+        rest.enabled ? "true" : "false", (unsigned long)rest.entries,
+        (unsigned long)rest.elapsed_ms,
         (unsigned)largest, (unsigned)free_psram,
         s_app.cfg.model, (unsigned)atomic_load(&s_gemini_setups),
         (unsigned)s_app.client.live.tx_would_block,
@@ -7164,6 +7176,18 @@ static esp_err_t phone_mode_handler(httpd_req_t *req)
 
 #define JR_HTTP_ROUTE_SLOTS 73
 
+/* Even read-only polling prevents light sleep. Keep this separate from the
+ * CPU/radio boost policy and cover the whole handler, including all exits. */
+static esp_err_t dispatch_with_sleep_fence(httpd_req_t *req)
+{
+    const httpd_uri_t *route = req->user_ctx;
+    req->user_ctx = route->user_ctx;
+    power_rest_http(true);
+    const esp_err_t err = route->handler(req);
+    power_rest_http(false);
+    return err;
+}
+
 void start_diag_http(void)
 {
     httpd_handle_t server = NULL;
@@ -7179,7 +7203,7 @@ void start_diag_http(void)
         ESP_LOGE(TAG, "diag httpd failed to start");
         return;
     }
-    httpd_uri_t routes[] = {
+    static const httpd_uri_t routes[] = {
         { .uri = "/",                .method = HTTP_GET, .handler = dashboard_handler },
         { .uri = "/api/cockpit",     .method = HTTP_GET, .handler = cockpit_handler },
         { .uri = "/api/gemini/live", .method = HTTP_GET, .handler = diag_get_handler },
@@ -7312,7 +7336,10 @@ void start_diag_http(void)
     _Static_assert(sizeof routes / sizeof routes[0] <= JR_HTTP_ROUTE_SLOTS,
                    "route table outgrew JR_HTTP_ROUTE_SLOTS");
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; ++i) {
-        esp_err_t err = httpd_register_uri_handler(server, &routes[i]);
+        httpd_uri_t route = routes[i];
+        route.user_ctx = (void *)&routes[i];
+        route.handler = dispatch_with_sleep_fence;
+        esp_err_t err = httpd_register_uri_handler(server, &route);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "diag route registration failed uri=%s err=%s",
                      routes[i].uri, esp_err_to_name(err));

@@ -50,6 +50,71 @@ python scripts/check-idle.py --all
 
 Run `bash scripts/host-tests.sh` to repeat the C and protocol tests. The sleep coordinator tests include requests arriving during the sleep caption, panel handoff, audio shutdown and IMU preparation. The [Bluetooth handoff](../main/phone.c) reserves time for the HTTP reply and uses the same admission lock as sleep. A 202 queues a transition. The voice task can refuse if a task becomes active.
 
+## Paused-state light sleep: same-image A/B
+
+`jarvisctl tune light_sleep=0` (default) or `jarvisctl tune light_sleep=1` changes
+one runtime-only setting. It resets to off at boot. Keep `cpu=0` (automatic).
+The opt-in requires voice paused, mic/ADC/DAC/amp off, no queued PCM, a fresh
+on-battery sample, a validated image with no OTA in progress, no ringing timer,
+WHISPER or DREAM at 80 MHz, and five seconds without touch or HTTP traffic.
+It does not defer or disable the normal deep-sleep schedule.
+
+1. Use the same installed image and board. Start each arm at a comparable
+   state of charge, ideally 45–65% and within three percentage points of the
+   paired arm. Wait until OTA validation has finished. Disconnect USB, mute
+   voice, keep the unit face-up, and use the same watch face, brightness and
+   Wi-Fi access point. Disable scheduled alarms and close dashboard/phone
+   clients. Touch once before each arm to reset the stillness clock.
+2. Set the arm with `jarvisctl tune light_sleep=0` or `light_sleep=1`. At the
+   start and after **20 minutes**, read battery percent/voltage and uptime
+   from the paired cockpit GET, and `light_sleep.enabled`, `entries`,
+   `elapsed_ms`, and `audio_power` from the paired `/api/device/health` GET.
+   Log reset reason and Wi-Fi reconnects. Do not poll in between: even a
+   read-only GET restarts the five-second light-sleep quiet window. Stop
+   before 25 minutes of stillness (the normal face-up deep-sleep boundary).
+   Discard any run with a reboot, USB insertion, or a differing power/voice/
+   screen state. Repeat at least three pairs, alternating which setting goes
+   first.
+3. Report each arm's battery percentage points per hour, voltage change,
+   and the counter deltas, not just the setting. With the switch off, both
+   light-sleep deltas must be zero. A nonzero on-arm `entries` delta and SDK
+   elapsed time are evidence of automatic sleep; a zero delta means the
+   workload or a driver lock prevented it. Whole-percent fuel-gauge readings
+   are coarse and cannot measure current. Prefer a supply-side logger for
+   energy and peak draw.
+4. Separately test a tap/hold, lift, an HTTP request, USB plug and unplug, a
+   timer expiry/chime, and unpause from eligible rest. Check for a missed
+   gesture, delayed wake, broken glass transfer, Wi-Fi reconnect, or lost
+   first audio frame. Return the setting to `0` afterward.
+
+**Why this may work.** The paused audio power policy closes both sides of
+duplex I²S once playback drains and turns the amp off. In IDF 5.5.6,
+`i2s_channel_enable` acquires its PM lock and `i2s_channel_disable` releases
+it; enabled capture would veto automatic sleep even when no samples are
+being read. The CPU stays at the existing fixed gear when awake, with an
+explicit `NO_LIGHT_SLEEP` fence on touch/HTTP and other ineligible states.
+The SPI LCD and shared I²C transaction drivers hold their own PM locks. The
+CST9217 uses GPIO11 low-level EXT1 wake without replacing its normal GPIO
+edge interrupt; the wake callback hands the contact back to the existing
+touch worker. The QMI8658 still samples motion on FreeRTOS deadlines; its
+INT1 wake-on-motion setup is for **deep** sleep only. Wi-Fi keeps the
+existing modem-sleep policy and IDF radio locks. Power and motion changes
+are seen at the existing sampler/voice-loop cadence, not asynchronously at
+the external chips. See [ESP-IDF power management](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/api-reference/system/power_management.html).
+
+**Remaining idle work.** In WHISPER/DREAM the voice loop polls as often as
+once per 100 ms (20 ms when not fully idle); IMU is 20 samples/s at 21 Hz
+low-power accel ODR (100 samples/s at 125 Hz awake); the PMIC polls the key
+every 500 ms and the battery every 1 s. The renderer targets 6/3 fps, and
+already suppresses redundant transfers for stable selected scenes; internal
+panel scan is not measured. The idle feeder now waits for notification
+when the codecs are reconciled instead of waking once per second. Failed
+codec transitions retain their retry. Sampling and frame-rate policy are
+unchanged so touch, lift, alarm and same-image comparisons stay meaningful.
+
+No board measurements of light sleep, wake behavior, or battery savings
+have been made for this change.
+
 ## Why these choices
 
 The search covered JarvisMCP, Alexandria’s paper index, Firecrawl, arXiv, implementation guides and ESP32 community reports. The shortlist favours work that applies to the existing S3 board and can be checked without replacing its panel, wake engine or battery. Several sources are preprints. Measurements from different processors are kept separate.

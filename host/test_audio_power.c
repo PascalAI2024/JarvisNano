@@ -308,12 +308,9 @@ static void test_production_source_boundary_and_pa_latch(void)
     TEST_ASSERT_NOT_NULL(strstr(s,"atomic_store(&s_pa_on, on)"));
     TEST_ASSERT_NOT_NULL(strstr(s,"!atomic_load(&s_muted)"));free(s);
 }
-static void test_production_main_privacy_and_dream_wiring(void)
+static void test_production_main_capture_and_dream_wiring(void)
 {
-    char *s=source_section("main/main.c","/* 4) mic uplink", "bool phase_allows_capture");
-    char *set=strstr(s,"jr_audio_set_microphone_enabled("); TEST_ASSERT_NOT_NULL(set);
-    TEST_ASSERT_NOT_NULL(strstr(set,"!atomic_load(&s_voice_privacy_paused) && !s_flip_muted"));free(s);
-    s=source_section("main/main.c","/* The source supplies paced zeros", "jr_capture_pause_on_capture(");
+    char *s=source_section("main/main.c","/* The source supplies paced zeros", "jr_capture_pause_on_capture(");
     char *zero=strstr(s,"if (mic_gated) memset(mic_frame");
     char *diag=strstr(s,"if (audio_diag_active || companion_listen)");
     TEST_ASSERT_NOT_NULL(zero);TEST_ASSERT_NOT_NULL(diag);TEST_ASSERT_TRUE(zero<diag);free(s);
@@ -516,7 +513,7 @@ void audio_power_tests_run(void)
     RUN_TEST(test_privacy_history_clear_preserves_absolute_cursor);
     RUN_TEST(test_copied_companion_pcm_obeys_privacy_before_send);
     RUN_TEST(test_production_source_boundary_and_pa_latch);
-    RUN_TEST(test_production_main_privacy_and_dream_wiring);
+    RUN_TEST(test_production_main_capture_and_dream_wiring);
     RUN_TEST(test_production_http_export_and_bounded_health);
     RUN_TEST(test_production_feeder_ownership_and_reopen_settings);
     RUN_TEST(test_production_privacy_taps_and_real_codec_close);

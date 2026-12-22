@@ -12,6 +12,7 @@
 #include "power_app.h"
 #else
 #include "app.h"
+#include "jr_core/paused_sleep.h"
 #endif
 
 static const char *TAG = "jarvis_v5";
@@ -102,7 +103,8 @@ static void sleep_save_timer_rtc(uint32_t wake_delay_s) { (void)wake_delay_s; }
  *
  * The owner: "are we optimizing the megahertz for battery?" We were not: 240
  * from boot to deep sleep. Now the mood picks a gear, max pinned to min so
- * nothing scales underneath a running peripheral and light sleep stays out.
+ * nothing scales underneath a running peripheral. Light sleep is a separate
+ * opt-in at 80 MHz; a NO_LIGHT_SLEEP lock fences realtime activity.
  * LIVE (240) whenever active/speaking/OTA/leased/HTTP burst, REST (160) in
  * resting AMBIENT, and DEEP_REST (80, keeping 80 MHz APB) in quiet WHISPER/
  * DREAM or muted USB Nightstand rest. */
@@ -110,18 +112,212 @@ _Atomic int s_cpu_mhz;
 _Atomic int s_cpu_force;   /* bench: /api/debug/gain?cpu=80|160|240; 0 = auto */
 _Atomic bool s_power_off_req;   /* PWR long, or /api/debug/sleep?off=1 */
 
+static esp_err_t pm_configure_gear(int mhz, bool light_sleep)
+{
+    const esp_pm_config_t cfg = {
+        .max_freq_mhz = mhz,
+        .min_freq_mhz = mhz,
+        .light_sleep_enable = light_sleep,
+    };
+    return esp_pm_configure(&cfg);
+}
+
+#ifndef JR_POWER_HOST_TEST
+/* Configuration and release belong to jr_voice. HTTP and the touch worker
+ * may take back permission immediately, before they block on network/I2C.
+ * Serialize uses of this PM lock handle; the IDF exit callback must not
+ * acquire this mux or any PM lock (it already holds the SDK switch mux). */
+static portMUX_TYPE s_rest_mux = portMUX_INITIALIZER_UNLOCKED;
+static esp_pm_lock_handle_t s_rest_lock;
+static _Atomic bool s_rest_enabled = JR_PAUSED_SLEEP_DEFAULT;
+static _Atomic bool s_rest_allowed;
+static _Atomic uint32_t s_rest_entries, s_rest_elapsed_ms;
+static bool s_rest_configured, s_rest_init_tried;
+static bool s_rest_http_busy;
+static uint32_t s_rest_http_ms, s_rest_touch_ms;
+
+static void rest_hold_locked(void)
+{
+    if (atomic_load_explicit(&s_rest_allowed, memory_order_relaxed)) {
+        ESP_ERROR_CHECK(esp_pm_lock_acquire(s_rest_lock));
+        atomic_store_explicit(&s_rest_allowed, false, memory_order_relaxed);
+    }
+}
+
+void power_rest_inhibit(void)
+{
+    if (!atomic_load_explicit(&s_rest_allowed, memory_order_relaxed)) return;
+    portENTER_CRITICAL(&s_rest_mux);
+    rest_hold_locked();
+    portEXIT_CRITICAL(&s_rest_mux);
+}
+
+void power_rest_request(bool enable)
+{
+    portENTER_CRITICAL(&s_rest_mux);
+    atomic_store(&s_rest_enabled, enable);
+    if (!enable) rest_hold_locked();
+    portEXIT_CRITICAL(&s_rest_mux);
+}
+
+void power_rest_touch(void)
+{
+    portENTER_CRITICAL(&s_rest_mux);
+    s_rest_touch_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    rest_hold_locked();
+    portEXIT_CRITICAL(&s_rest_mux);
+}
+
+void power_rest_http(bool busy)
+{
+    portENTER_CRITICAL(&s_rest_mux);
+    s_rest_http_busy = busy;
+    s_rest_http_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    rest_hold_locked();
+    portEXIT_CRITICAL(&s_rest_mux);
+}
+
+paused_sleep_stats_t power_rest_stats(void)
+{
+    return (paused_sleep_stats_t){
+        .enabled = atomic_load(&s_rest_enabled),
+        .entries = atomic_load(&s_rest_entries),
+        .elapsed_ms = atomic_load(&s_rest_elapsed_ms),
+    };
+}
+
+static esp_err_t rest_woke(int64_t slept_us, void *arg)
+{
+    (void)arg;
+    if (slept_us <= 0) return ESP_OK; /* callback can run without an attempt */
+    const uint32_t causes = esp_sleep_get_wakeup_causes();
+    if (causes == 0 || (causes & (1u << ESP_SLEEP_WAKEUP_UNDEFINED))) return ESP_OK;
+    atomic_fetch_add_explicit(&s_rest_entries, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_rest_elapsed_ms, (uint32_t)(slept_us / 1000),
+                              memory_order_relaxed);
+    if (causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) jr_hal_touch_wake_from_isr();
+    return ESP_OK;
+}
+
+static bool rest_init(void)
+{
+    if (s_rest_init_tried) return s_rest_lock != NULL;
+    s_rest_init_tried = true;
+    esp_pm_lock_handle_t lock = NULL;
+    esp_pm_sleep_cbs_register_config_t cb = { .exit_cb = rest_woke };
+    esp_err_t err = esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "jr_paused", &lock);
+    if (err == ESP_OK) err = esp_pm_light_sleep_register_cbs(&cb);
+    if (err != ESP_OK) {
+        if (lock != NULL) (void)esp_pm_lock_delete(lock);
+        ESP_LOGW(TAG, "paused light sleep unavailable: %s", esp_err_to_name(err));
+        return false;
+    }
+    ESP_ERROR_CHECK(esp_pm_lock_acquire(lock));
+    /* The acquired lock stays owned by the gate; only the voice task can
+     * publish allowed=true and let the two IDLE tasks sleep. */
+    s_rest_lock = lock;
+    return true;
+}
+
+static void rest_clear_wake(void)
+{
+    (void)esp_sleep_disable_ext1_wakeup_io(1ULL << SLEEP_WAKE_TOUCH_GPIO);
+    s_rest_configured = false;
+}
+
+static void rest_stop(void)
+{
+    if (!s_rest_configured) return;
+    power_rest_inhibit();
+    /* Disable before deep sleep configures its own timer and EXT1. The SDK
+     * removes the auto-light-sleep timer when the configuration turns off. */
+    ESP_ERROR_CHECK(pm_configure_gear(atomic_load(&s_cpu_mhz), false));
+    rest_clear_wake();
+}
+
+static bool rest_admit_locked(jr_paused_sleep_in_t *in)
+{
+    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    in->enabled = atomic_load(&s_rest_enabled);
+    in->touch_quiet = jr_paused_sleep_quiet(now, s_rest_touch_ms);
+    in->http_quiet = !s_rest_http_busy && jr_paused_sleep_quiet(now, s_rest_http_ms);
+    return jr_paused_sleep_allowed(in);
+}
+
+void power_rest_poll(jr_mood_t mood, bool idle, bool probation)
+{
+    if (!atomic_load(&s_rest_enabled)) {
+        rest_stop();
+        return;
+    }
+    if (!idle || probation || atomic_load(&s_cpu_mhz) != CPU_MHZ_DEEP_REST) {
+        power_rest_inhibit();
+        return;
+    }
+    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    jr_audio_power_stats_t audio;
+    jr_audio_power_stats(&audio);
+    jr_power_t bat;
+    const bool on_battery = jr_power_read(&bat) == ESP_OK && bat.present &&
+        bat.sample_seq && bat.age_ms <= SLEEP_POWER_MAX_AGE_MS && !bat.usb_present;
+    jr_paused_sleep_in_t in = {
+        .paused = atomic_load(&s_voice_privacy_paused),
+        .idle = idle, .probation = probation, .mood = mood, .rest_gear = true,
+        .mic_on = audio.microphone_enabled, .adc_on = audio.adc_open,
+        .dac_on = audio.dac_open, .amp_on = audio.pa_on,
+        .playback_pending = jr_audio_playback_pending(),
+        .on_battery = on_battery, .updating = atomic_load(&s_ota_active),
+        .ringing = jr_timer_any_ringing(&s_timers),
+        .wake_ready = jr_hal_touch_irq_ready() && gpio_get_level(SLEEP_WAKE_TOUCH_GPIO),
+        .realtime_owner = operator_lease_active(now) || phone_request_pending() ||
+            atomic_load(&s_audio_diag_until_ms) != 0u || !jr_net_power_save_active(),
+    };
+    portENTER_CRITICAL(&s_rest_mux);
+    const bool ready = rest_admit_locked(&in);
+    if (!ready) rest_hold_locked();
+    portEXIT_CRITICAL(&s_rest_mux);
+    if (!ready) return;
+
+    if (!s_rest_configured) {
+        if (!rest_init()) return;
+        esp_err_t err = esp_sleep_enable_ext1_wakeup_io(
+            1ULL << SLEEP_WAKE_TOUCH_GPIO, ESP_EXT1_WAKEUP_ANY_LOW);
+        if (err == ESP_OK) {
+            err = pm_configure_gear(CPU_MHZ_DEEP_REST, true);
+            if (err != ESP_OK) rest_clear_wake();
+        }
+        if (err != ESP_OK) {
+            power_rest_request(false);
+            ESP_LOGW(TAG, "paused light sleep refused: %s", esp_err_to_name(err));
+            return;
+        }
+        s_rest_configured = true;
+    }
+    portENTER_CRITICAL(&s_rest_mux);
+    /* Configuration may have crossed an HTTP or touch edge. Both record
+     * activity under this mux before doing any work. */
+    if (rest_admit_locked(&in) &&
+        !atomic_load_explicit(&s_rest_allowed, memory_order_relaxed)) {
+        ESP_ERROR_CHECK(esp_pm_lock_release(s_rest_lock));
+        atomic_store_explicit(&s_rest_allowed, true, memory_order_relaxed);
+    }
+    portEXIT_CRITICAL(&s_rest_mux);
+}
+#endif
+
 void cpu_gear_set(int mhz)
 {
     if (atomic_load(&s_cpu_mhz) == mhz) {
         return;
     }
-    esp_pm_config_t cfg = {
-        .max_freq_mhz = mhz,
-        .min_freq_mhz = mhz,
-        .light_sleep_enable = false,
-    };
-    const esp_err_t err = esp_pm_configure(&cfg);
+#ifndef JR_POWER_HOST_TEST
+    power_rest_inhibit();
+#endif
+    const esp_err_t err = pm_configure_gear(mhz, false);
     if (err == ESP_OK) {
+#ifndef JR_POWER_HOST_TEST
+        if (s_rest_configured) rest_clear_wake();
+#endif
         atomic_store(&s_cpu_mhz, mhz);
         ESP_LOGI(TAG, "cpu gear: %d MHz", mhz);
     } else {
@@ -223,6 +419,9 @@ void enter_deep_sleep(const char *why, uint32_t timer_s)
         atomic_store(&s_sleep_force, false);
         return;
     }
+#ifndef JR_POWER_HOST_TEST
+    rest_stop();
+#endif
     timer_s = sleep_clamp_timer_wake_s(timer_s);
     const esp_err_t timer_err =
         esp_sleep_enable_timer_wakeup((uint64_t)timer_s * 1000000ULL);

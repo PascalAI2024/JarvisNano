@@ -5521,6 +5521,7 @@ static void voice_task(void *arg)
             jr_timer_events_t tev;
             jr_timer_step(&s_timers, (uint32_t)now, &tev);
             if (tev.expired) {
+                power_rest_inhibit();
                 jr_mood_poke_awake(&s_mood, (uint32_t)now);
                 companion_attention((uint32_t)now);
                 jr_display_rest_set(JR_DISPLAY_REST_NONE, false, false);
@@ -6689,8 +6690,9 @@ static void voice_task(void *arg)
          * there can synthesize SpeechStarted/activityStart and cancel the
          * model reply before its first audio chunk. Server VAD intentionally
          * keeps streaming through Thinking. This matches the proven v4 lane. */
-        jr_audio_set_microphone_enabled(
-            !atomic_load(&s_voice_privacy_paused) && !s_flip_muted);
+        const bool mic_enabled = !atomic_load(&s_voice_privacy_paused) && !s_flip_muted;
+        if (mic_enabled) power_rest_inhibit();
+        jr_audio_set_microphone_enabled(mic_enabled);
         /* PRIVACY EDGE FOR THE WAKE WORKER. Every mute (tap, long press, API,
          * flip, shade) is stored by this task above, so one look here sees it
          * before any frame of this iteration is pushed. While the microphone
@@ -7190,6 +7192,7 @@ capture_complete:
                 atomic_load(&s_level_brightness_request) < 0 &&
                 (idle_mood == (uint8_t)JR_MOOD_WHISPER ||
                  idle_mood == (uint8_t)JR_MOOD_DREAM);
+            power_rest_poll(s_mood.mood, deep_idle, !s_ota_validation_complete);
             vTaskDelay(pdMS_TO_TICKS(deep_idle ? 100 : 20));
         }
     }
@@ -7519,6 +7522,7 @@ void app_main(void)
     }
     restore_holo_enabled();
     jr_display_set_tilt_source(tilt_source);
+    jr_hal_touch_set_activity_cb(power_rest_touch);
     s_app.input   = jr_hal_input();
 
     /* idle face immediately (Phase-0 acceptance target) */

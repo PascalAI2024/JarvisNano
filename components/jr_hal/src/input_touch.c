@@ -12,6 +12,7 @@
 #include "jr_hal/hal.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -86,6 +87,27 @@ typedef struct {
 static const char *TAG = "jr_hal_touch";
 static touch_input_ctx_t s_input;
 static portMUX_TYPE s_input_lock = portMUX_INITIALIZER_UNLOCKED;
+static _Atomic(SemaphoreHandle_t) s_touch_irq_sem;
+static void (*s_touch_activity_cb)(void);
+
+void jr_hal_touch_set_activity_cb(void (*cb)(void))
+{
+    s_touch_activity_cb = cb;
+}
+
+bool jr_hal_touch_irq_ready(void)
+{
+    return atomic_load_explicit(&s_touch_irq_sem, memory_order_acquire) != NULL;
+}
+
+void jr_hal_touch_wake_from_isr(void)
+{
+    SemaphoreHandle_t sem = atomic_load_explicit(&s_touch_irq_sem, memory_order_acquire);
+    if (sem == NULL) return;
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(sem, &woken);
+    if (woken) portYIELD_FROM_ISR();
+}
 
 static uint16_t touch_abs_delta(int16_t value)
 {
@@ -376,6 +398,7 @@ static void touch_worker(void *arg)
         ESP_LOGI(TAG, "touch: mirror_y %s", merr == ESP_OK ? "on" : esp_err_to_name(merr));
     }
     SemaphoreHandle_t irq_sem = (SemaphoreHandle_t)touch->config.user_data;
+    atomic_store_explicit(&s_touch_irq_sem, irq_sem, memory_order_release);
 
     if (irq_sem != NULL) {
         ESP_LOGI(TAG, "touch ready; IRQ-driven input enabled");
@@ -414,6 +437,7 @@ static void touch_worker(void *arg)
             vTaskDelay(pdMS_TO_TICKS(TOUCH_ACTIVE_POLL_MS));
         }
 
+        if (irq_sem != NULL && s_touch_activity_cb != NULL) s_touch_activity_cb();
         uint16_t x = last_x;
         uint16_t y = last_y;
         bool touching = touch_read_point(touch, &x, &y);

@@ -2,17 +2,19 @@
 #include "jr_ports/input.h"
 #include <inttypes.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 typedef void *QueueHandle_t, *TaskHandle_t, *SemaphoreHandle_t;
 typedef unsigned TickType_t;
-typedef int portMUX_TYPE, esp_err_t;
+typedef int BaseType_t, portMUX_TYPE, esp_err_t;
 typedef struct { struct { void *user_data; } config; } panel_t;
 typedef panel_t *esp_lcd_touch_handle_t;
 static panel_t panel;
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define pdTRUE 1
+#define pdFALSE 0
 #define pdMS_TO_TICKS(ms) (ms)
 #define portTICK_PERIOD_MS 1
 #define ESP_OK 0
@@ -25,6 +27,8 @@ static panel_t panel;
 #define touch_acquire_with_retry() (&panel)
 #define touch_probe_step(t) ((void)(t))
 #define xSemaphoreTake(s, t) ((void)0)
+#define xSemaphoreGiveFromISR(s, w) ((void)(s), (void)(w))
+#define portYIELD_FROM_ISR() ((void)0)
 #define vTaskDelay(t) ((void)0)
 #define xQueueReceive(q, e, t) ((void)(e))
 static void log_stub(const char *tag, ...) { (void)tag; }

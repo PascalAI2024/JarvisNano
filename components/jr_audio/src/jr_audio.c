@@ -1246,7 +1246,10 @@ static void feeder_task(void *arg)
             pb_spec_clear_if_active();
             const bool retry = !ready && !atomic_load(&s_muted) &&
                                !atomic_load(&s_sleeping) && jr_audio_playback_pending();
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retry ? 20 : 1000));
+            /* All ready-state transitions that can need work notify us.
+             * Only a failed codec reconciliation needs a timed retry. */
+            ulTaskNotifyTake(pdTRUE, ready ? portMAX_DELAY
+                                           : pdMS_TO_TICKS(retry ? 20 : 1000));
             continue;
         }
         const int32_t req = atomic_exchange(&s_pb_preroll_req, -1);

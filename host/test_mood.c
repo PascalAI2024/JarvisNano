@@ -5,6 +5,7 @@
  */
 #include "unity.h"
 #include "jr_core/mood.h"
+#include "jr_core/paused_sleep.h"
 #include <string.h>
 
 /* Execute the real sleep coordinator with fake peripherals. Guard ordering
@@ -400,8 +401,78 @@ static void test_mood_poke_awake_resets_still(void)
     TEST_ASSERT_EQUAL(JR_MOOD_AWAKE, jr_mood_step(&s, &in).mood);
 }
 
+static const jr_paused_sleep_in_t paused_rest = {
+    .enabled = true, .paused = true, .idle = true, .on_battery = true,
+    .mood = JR_MOOD_WHISPER, .touch_quiet = true, .http_quiet = true,
+    .wake_ready = true, .rest_gear = true,
+};
+
+static void test_paused_sleep_allowed_in_whisper_and_dream(void)
+{
+    jr_paused_sleep_in_t in = paused_rest;
+    TEST_ASSERT_TRUE(jr_paused_sleep_allowed(&in));
+    in.mood = JR_MOOD_DREAM;
+    TEST_ASSERT_TRUE(jr_paused_sleep_allowed(&in));
+}
+
+#define SLEEP_REFUSAL(name, field, value) \
+    static void test_sleep_refuses_##name(void) \
+    { \
+        jr_paused_sleep_in_t in = paused_rest; \
+        in.field = value; \
+        TEST_ASSERT_FALSE(jr_paused_sleep_allowed(&in)); \
+    }
+
+SLEEP_REFUSAL(default_off, enabled, JR_PAUSED_SLEEP_DEFAULT)
+SLEEP_REFUSAL(voice_not_paused, paused, false)
+SLEEP_REFUSAL(not_idle, idle, false)
+SLEEP_REFUSAL(mic_enabled, mic_on, true)
+SLEEP_REFUSAL(adc_open, adc_on, true)
+SLEEP_REFUSAL(dac_open, dac_on, true)
+SLEEP_REFUSAL(amp_on, amp_on, true)
+SLEEP_REFUSAL(queued_pcm, playback_pending, true)
+SLEEP_REFUSAL(not_on_battery, on_battery, false)
+SLEEP_REFUSAL(ota_active, updating, true)
+SLEEP_REFUSAL(ota_probation, probation, true)
+SLEEP_REFUSAL(timer_ringing, ringing, true)
+SLEEP_REFUSAL(recent_touch, touch_quiet, false)
+SLEEP_REFUSAL(recent_http, http_quiet, false)
+SLEEP_REFUSAL(touch_wake_unavailable, wake_ready, false)
+SLEEP_REFUSAL(not_at_rest_clock, rest_gear, false)
+SLEEP_REFUSAL(realtime_owner, realtime_owner, true)
+SLEEP_REFUSAL(awake_screen, mood, JR_MOOD_AWAKE)
+SLEEP_REFUSAL(ambient_screen, mood, JR_MOOD_AMBIENT)
+
+static void test_paused_sleep_activity_guard_across_clock_wrap(void)
+{
+    TEST_ASSERT_TRUE(jr_paused_sleep_quiet(200, 0));
+    TEST_ASSERT_FALSE(jr_paused_sleep_quiet(3998, UINT32_MAX - 1000));
+    TEST_ASSERT_TRUE(jr_paused_sleep_quiet(3999, UINT32_MAX - 1000));
+}
+
 void mood_tests_run(void)
 {
+    RUN_TEST(test_paused_sleep_allowed_in_whisper_and_dream);
+    RUN_TEST(test_sleep_refuses_default_off);
+    RUN_TEST(test_sleep_refuses_voice_not_paused);
+    RUN_TEST(test_sleep_refuses_not_idle);
+    RUN_TEST(test_sleep_refuses_mic_enabled);
+    RUN_TEST(test_sleep_refuses_adc_open);
+    RUN_TEST(test_sleep_refuses_dac_open);
+    RUN_TEST(test_sleep_refuses_amp_on);
+    RUN_TEST(test_sleep_refuses_queued_pcm);
+    RUN_TEST(test_sleep_refuses_not_on_battery);
+    RUN_TEST(test_sleep_refuses_ota_active);
+    RUN_TEST(test_sleep_refuses_ota_probation);
+    RUN_TEST(test_sleep_refuses_timer_ringing);
+    RUN_TEST(test_sleep_refuses_recent_touch);
+    RUN_TEST(test_sleep_refuses_recent_http);
+    RUN_TEST(test_sleep_refuses_touch_wake_unavailable);
+    RUN_TEST(test_sleep_refuses_not_at_rest_clock);
+    RUN_TEST(test_sleep_refuses_realtime_owner);
+    RUN_TEST(test_sleep_refuses_awake_screen);
+    RUN_TEST(test_sleep_refuses_ambient_screen);
+    RUN_TEST(test_paused_sleep_activity_guard_across_clock_wrap);
     RUN_TEST(test_sleep_probation_refuses_before_audio_or_rtc);
     RUN_TEST(test_sleep_failed_audio_preserves_rtc_and_recovers_panel);
     RUN_TEST(test_sleep_quiesces_audio_then_records_and_arms_wake);
