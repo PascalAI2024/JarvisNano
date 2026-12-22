@@ -13172,7 +13172,19 @@ static int apps_scroll(int page, uint32_t now)
 static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
 {
     static uint32_t security_room_frame;
-    if (y1 == 0) security_room_frame = atomic_load(&s_security_room_word);
+    static jr_display_security_wifi_t security_wifi_frame;
+    if (y1 == 0) {
+        security_room_frame = atomic_load(&s_security_room_word);
+        if (atomic_load(&s_security_wifi_active) || security_wifi_frame.phase != JR_DISPLAY_SECURITY_WIFI_OFF) {
+            taskENTER_CRITICAL(&s_surface_mux);
+            security_wifi_frame = s_security_wifi;
+            taskEXIT_CRITICAL(&s_surface_mux);
+        }
+    }
+    if (security_wifi_frame.phase != JR_DISPLAY_SECURITY_WIFI_OFF) {
+        security_wifi_rows(ctx, y1, y2, pixels, &security_wifi_frame);
+        return true;
+    }
     if (security_room_frame) {
         security_room_rows(ctx, y1, y2, pixels, security_room_frame);
         return true;
@@ -13877,6 +13889,7 @@ static bool presenter_backdrop_tick(jr_display_ctx_t *ctx, uint32_t request)
                       !jr_display_surface_is_active() && !jr_display_boot_ignition_active() &&
                       diag_load(&ctx->test_pattern) == JR_DISPLAY_TEST_OFF;
     const bool wave = !s_dial_blit && (atomic_load(&s_security_room_word) ||
+                                       atomic_load(&s_security_wifi_active) ||
                                        talk || voice_wave_covers_face(request));
     const bool tank = park != PARK_DATA && !wave && presenter_tank_covers_face();
     const bool want = wave || ((park == PARK_DATA || tank) && !(request & JR_DISPLAY_CMD_BLANK) &&

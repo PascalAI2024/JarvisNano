@@ -230,12 +230,35 @@ typedef enum {
     JR_DISPLAY_SECURITY_ROOM_STARTING,
     JR_DISPLAY_SECURITY_ROOM_LIVE,
     JR_DISPLAY_SECURITY_ROOM_ERROR,
+    JR_DISPLAY_SECURITY_ROOM_SWITCHING,
 } jr_display_security_room_phase_t;
 
 /* Opaque, panel-only demo screen. Counts in order: phones, earbuds, watches,
  * other, each at most 127. Data latches at the first strip of a scan. */
 void jr_display_security_room_set(jr_display_security_room_phase_t phase,
                                   const uint16_t counts[4], bool limited);
+
+#define JR_DISPLAY_SECURITY_WIFI_KEY_CAP 13U
+typedef enum {
+    JR_DISPLAY_SECURITY_WIFI_OFF,
+    JR_DISPLAY_SECURITY_WIFI_STARTING,
+    JR_DISPLAY_SECURITY_WIFI_WAITING,
+    JR_DISPLAY_SECURITY_WIFI_JOINED,
+    JR_DISPLAY_SECURITY_WIFI_ERROR,
+} jr_display_security_wifi_phase_t;
+
+typedef struct {
+    jr_display_security_wifi_phase_t phase;
+    bool opened;
+    char ssid[33];
+    char key[JR_DISPLAY_SECURITY_WIFI_KEY_CAP];
+    char host[16];
+    char hostname[33], vendor_class[33], language[33];
+    const char *system, *browser; /* static labels, never raw HTTP text */
+} jr_display_security_wifi_t;
+
+/* Copies the volatile view. NULL clears credentials and participant data. */
+void jr_display_security_wifi_set(const jr_display_security_wifi_t *view);
 
 /* Software mirror of the exact byte-swapped RGB565 strips submitted to the
  * CO5300. This is deliberately labelled a mirror, not panel readback. The

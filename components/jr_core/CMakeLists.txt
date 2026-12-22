@@ -27,6 +27,7 @@ idf_component_register(
         "src/gist.c"
         "src/aquarium.c"
         "src/security_room.c"
+        "src/security_net.c"
     INCLUDE_DIRS "include"
     REQUIRES jr_ports jr_dsp
 )

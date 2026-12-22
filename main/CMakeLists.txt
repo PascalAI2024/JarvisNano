@@ -8,7 +8,7 @@
 # it sits at the top of the dependency graph; nothing depends on it.
 idf_component_register(
     SRCS "main.c" "http_routes.c" "power.c" "device_tools.c" "voice_navigation.c" "phone.c"
-         "security_demo.c"
+         "security_demo.c" "security_demo_wifi.c"
     INCLUDE_DIRS "."
     REQUIRES
         jr_ble
@@ -36,9 +36,20 @@ idf_component_register(
         json
         esp_driver_gpio
         esp_driver_tsens
+    PRIV_REQUIRES
+        bootloader_support
+        esp_event
+        esp_netif
+        esp_wifi
+        lwip
     EMBED_TXTFILES
         "diagnostics.html"
 )
+
+# IDF's stock DHCP server calls the hook without changing its decision.
+idf_component_get_property(jr_lwip lwip COMPONENT_LIB)
+target_compile_definitions(${jr_lwip} PRIVATE
+    ESP_IDF_LWIP_HOOK_FILENAME="${CMAKE_CURRENT_SOURCE_DIR}/security_demo_lwip_hooks.h")
 
 if(CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_core_dump_write")

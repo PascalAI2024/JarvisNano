@@ -7,6 +7,7 @@
 #include "jr_ble/jr_ble.h"
 
 #define SECURITY_ROOM_MAGIC 0x53454331U
+#define SECURITY_WIFI_MAGIC 0x53454333U
 #define SECURITY_IDLE_MS 120000U
 
 static RTC_NOINIT_ATTR uint32_t s_demo_once;
@@ -79,47 +80,69 @@ static void room_show(jr_display_security_room_phase_t phase, jr_security_room_v
     jr_display_security_room_set(phase, counts, view.limited);
 }
 
+jr_input_direction_t security_demo_input(const jr_input_t *input, uint32_t *last_touch,
+                                         bool allow_next)
+{
+    const uint32_t now = demo_now();
+    jr_input_direction_t direction = JR_INPUT_DIRECTION_NONE;
+    jr_input_event_t event;
+    while (jr_input_poll(input, &event)) {
+        if ((event.flags & JR_INPUT_FLAG_SYNTHETIC) || (int32_t)(now - event.emitted_ms) > 500) continue;
+        *last_touch = now;
+        if (event.kind != JR_INPUT_SWIPE) continue;
+        if (event.direction == JR_INPUT_DIRECTION_DOWN) return JR_INPUT_DIRECTION_DOWN;
+        if (allow_next && event.direction == JR_INPUT_DIRECTION_LEFT) direction = JR_INPUT_DIRECTION_LEFT;
+    }
+    return now - *last_touch >= SECURITY_IDLE_MS ? JR_INPUT_DIRECTION_DOWN : direction;
+}
+
 void security_demo_boot(void)
 {
     const uint32_t requested = s_demo_once;
     s_demo_once = 0;
-    if (requested != SECURITY_ROOM_MAGIC || esp_reset_reason() != ESP_RST_SW || image_in_probation()) return;
+    if ((requested != SECURITY_ROOM_MAGIC && requested != SECURITY_WIFI_MAGIC) ||
+        esp_reset_reason() != ESP_RST_SW || image_in_probation()) return;
 
     /* No normal board bring-up, codec, NVS, mirror, voice task, network or
      * remote routes. The input adapter initializes only the touch device. */
     s_security_boot = true;
     esp_log_level_set("*", ESP_LOG_NONE);
-    room_show(JR_DISPLAY_SECURITY_ROOM_STARTING, (jr_security_room_view_t){0});
+    if (requested == SECURITY_WIFI_MAGIC) {
+        const jr_display_security_wifi_t starting = {.phase = JR_DISPLAY_SECURITY_WIFI_STARTING};
+        jr_display_security_wifi_set(&starting);
+    } else {
+        room_show(JR_DISPLAY_SECURITY_ROOM_STARTING, (jr_security_room_view_t){0});
+    }
     jr_display_set_render_fps(12U);
     jr_display_t display;
     if (jr_display_start(&display) != ESP_OK) esp_restart();
     const jr_input_t input = jr_hal_input();
     for (int i = 0; i < 100 && !jr_display_is_ready(); ++i) vTaskDelay(pdMS_TO_TICKS(50));
     if (!jr_display_is_ready() || !input.poll) esp_restart();
+    if (requested == SECURITY_WIFI_MAGIC) {
+        security_demo_wifi_run(&input);
+        esp_restart();
+    }
 
     const bool scan_started = jr_ble_room_start() == ESP_OK;
     const uint32_t start = demo_now();
     uint32_t touched = start;
-    for (;;) {
-        const uint32_t now = demo_now();
-        jr_input_event_t event;
-        bool exit = false;
-        while (jr_input_poll(&input, &event)) {
-            if ((event.flags & JR_INPUT_FLAG_SYNTHETIC) || now - event.emitted_ms > 500U) continue;
-            exit = event.kind == JR_INPUT_SWIPE && event.direction == JR_INPUT_DIRECTION_DOWN;
-            if (exit) break;
-            touched = now;
-        }
-        if (exit || now - touched >= SECURITY_IDLE_MS) break;
-
+    jr_input_direction_t direction;
+    while ((direction = security_demo_input(&input, &touched, true)) == JR_INPUT_DIRECTION_NONE) {
         jr_security_room_view_t view = {0};
         const bool live = scan_started && jr_ble_room_view(&view);
         room_show(live ? JR_DISPLAY_SECURITY_ROOM_LIVE :
-                  (!scan_started || now - start >= 5000U) ? JR_DISPLAY_SECURITY_ROOM_ERROR :
+                  (!scan_started || demo_now() - start >= 5000U) ? JR_DISPLAY_SECURITY_ROOM_ERROR :
                   JR_DISPLAY_SECURITY_ROOM_STARTING, view);
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     if (scan_started) jr_ble_room_stop();
-    room_show(JR_DISPLAY_SECURITY_ROOM_OFF, (jr_security_room_view_t){0});
+    if (direction == JR_INPUT_DIRECTION_LEFT) {
+        room_show(JR_DISPLAY_SECURITY_ROOM_SWITCHING, (jr_security_room_view_t){0});
+        vTaskDelay(pdMS_TO_TICKS(600));
+        s_demo_once = SECURITY_WIFI_MAGIC;
+    } else {
+        room_show(JR_DISPLAY_SECURITY_ROOM_OFF, (jr_security_room_view_t){0});
+    }
     esp_restart();
 }

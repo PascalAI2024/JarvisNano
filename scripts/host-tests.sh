@@ -41,6 +41,7 @@
 #   jr_probe_board_json_tests components/jr_probe/tests     the board probe's JSON, real encoder
 #   jr_host_tests             host/                         jr_core + jr_dsp + jr_transport
 #   jr_security_room_tests    host/                         passive Bluetooth room counts
+#   jr_security_net_tests     host/                         demo DHCP and HTTP metadata
 #   jr_tools_template_tests   components/jr_tools/host      the generated JS template
 #   test_jarvis_desk          scripts/                      the desk CLI (Python)
 #   test_jarvis_doctor        scripts/                      read-only diagnostics
@@ -227,6 +228,7 @@ run_c_suites() {
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_host_tests "$ROOT/host/build/jr_host_tests"
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_security_room_tests "$ROOT/host/build/jr_security_room_tests"
+    run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_security_net_tests "$ROOT/host/build/jr_security_net_tests"
     run_ctest_suite "$ROOT/components/jr_tools/host" "$ROOT/build-tools-host" jr_tools_template_tests
 }
 

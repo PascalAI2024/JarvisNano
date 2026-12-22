@@ -1,6 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Opaque data screen. Latch once per scan, then draw into the normal strips. */
 static _Atomic uint32_t s_security_room_word;
+static _Atomic bool s_security_wifi_active;
+static jr_display_security_wifi_t s_security_wifi;
+
+void jr_display_security_wifi_set(const jr_display_security_wifi_t *view)
+{
+    taskENTER_CRITICAL(&s_surface_mux);
+    s_security_wifi = view ? *view : (jr_display_security_wifi_t){0};
+    atomic_store(&s_security_wifi_active, s_security_wifi.phase != JR_DISPLAY_SECURITY_WIFI_OFF);
+    taskEXIT_CRITICAL(&s_surface_mux);
+}
 
 enum { SECURITY_COUNT_BITS = 7, SECURITY_PHASE_SHIFT = 28 };
 #define SECURITY_COUNT_MASK 0x7fU
@@ -51,11 +61,16 @@ static void security_room_rows(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *
             security_title(&lines[n++], GLASS_FONT_TEXT,
                            total ? "RECENT BLE SIGNALS" : "NO SIGNALS YET", SP_CX, 242, 1, SP_C_GREY);
         } else {
-            const char *status = phase == JR_DISPLAY_SECURITY_ROOM_STARTING ? "STARTING SCAN" : "SCAN UNAVAILABLE";
-            security_title(&lines[n++], GLASS_FONT_VALUE, status, SP_CX, 181, 0, SP_C_INK);
-            security_title(&lines[n++], GLASS_FONT_TEXT, "PASSIVE BLUETOOTH", SP_CX, 229, 0, SP_C_GREY);
+            const bool switching = phase == JR_DISPLAY_SECURITY_ROOM_SWITCHING;
+            const char *status = switching ? "SWITCHING RADIO" :
+                phase == JR_DISPLAY_SECURITY_ROOM_STARTING ? "STARTING SCAN" : "SCAN UNAVAILABLE";
+            security_title(&lines[n++], GLASS_FONT_TEXT, status, SP_CX, 181, 1, SP_C_INK);
+            security_title(&lines[n++], GLASS_FONT_TEXT, switching ? "NEXT: JOIN DEMO WI-FI" : "PASSIVE BLUETOOTH",
+                           SP_CX, 229, 0, SP_C_GREY);
         }
-        security_title(&lines[n++], GLASS_FONT_LABEL, "SWIPE DOWN TO EXIT", SP_CX, 388, 1, SP_C_GREY);
+        if (phase != JR_DISPLAY_SECURITY_ROOM_SWITCHING) {
+            security_title(&lines[n++], GLASS_FONT_LABEL, "LEFT WI-FI    DOWN EXIT", SP_CX, 388, 1, SP_C_GREY);
+        }
     }
     const bool swap = ctx->board.swap_color_bytes;
     memset(pixels, 0, (size_t)(y2 - y1) * HUD_W * sizeof *pixels);
@@ -65,6 +80,79 @@ static void security_room_rows(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *
         uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
         glass_ring_row(row, y, lo, hi, SP_CX * 16, 194 * 16, 101 * 16, 105 * 16,
                        0, GLASS_TURN_Q16, SP_C_GOLD, 88, swap);
+        for (unsigned i = 0; i < n; ++i) sg_txt_row(row, y, lo, hi, swap, &lines[i]);
+    }
+}
+
+static void security_fit(char *text, glass_font_id_t font, int width)
+{
+    size_t n = strlen(text);
+    while (n > 1 && glass_text_width(font, text, n, 0) > width) {
+        text[--n] = '\0';
+        text[n - 1] = '.';
+    }
+}
+
+static void security_wifi_rows(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels,
+                               jr_display_security_wifi_t *frame)
+{
+    static sg_txt_t lines[12];
+    static char system[40], url[26];
+    static unsigned n;
+    if (y1 == 0) {
+        const bool joined = frame->phase == JR_DISPLAY_SECURITY_WIFI_JOINED;
+        const bool waiting = frame->phase == JR_DISPLAY_SECURITY_WIFI_WAITING;
+        memset(system, 0, sizeof system);
+        n = 0;
+        security_title(&lines[n++], GLASS_FONT_LABEL, "SECURITY DEMO", SP_CX, 55, 3, SP_C_GOLD);
+        security_title(&lines[n++], GLASS_FONT_VALUE, "JOIN ME", SP_CX, 89, 1, SP_C_INK);
+        if (joined || waiting) {
+            snprintf(url, sizeof url, "http://%s", frame->host);
+        }
+        if (joined) {
+            const char *sys = frame->system, *browser = frame->browser;
+            snprintf(system, sizeof system, "%s%s%s", sys ? sys : "", sys && browser ? " / " : "",
+                     browser ? browser : "");
+            const bool vendor = !system[0] && frame->vendor_class[0];
+            security_fit(frame->hostname, GLASS_FONT_VALUE, 280);
+            security_fit(frame->vendor_class, GLASS_FONT_TEXT, 300);
+            security_fit(system, GLASS_FONT_TEXT, 300);
+            security_fit(frame->language, GLASS_FONT_TEXT, 280);
+            security_title(&lines[n++], GLASS_FONT_LABEL, "DHCP HOSTNAME", SP_CX, 140, 2, SP_C_GREY);
+            security_title(&lines[n++], GLASS_FONT_VALUE, frame->hostname[0] ? frame->hostname : "NOT SENT",
+                           SP_CX, 158, 0, SP_C_INK);
+            security_title(&lines[n++], GLASS_FONT_LABEL, vendor ? "DHCP CLASS" : "SYSTEM / BROWSER",
+                           SP_CX, 206, 2, SP_C_GREY);
+            security_title(&lines[n++], GLASS_FONT_TEXT, vendor ? frame->vendor_class :
+                           system[0] ? system : frame->opened ? "UNKNOWN" : "OPEN THE PAGE",
+                           SP_CX, 225, 0, SP_C_INK);
+            security_title(&lines[n++], GLASS_FONT_LABEL, "HTTP LANGUAGE", SP_CX, 265, 2, SP_C_GREY);
+            security_title(&lines[n++], GLASS_FONT_TEXT, frame->language[0] ? frame->language :
+                           frame->opened ? "NOT SENT" : "WAITING", SP_CX, 284, 0, SP_C_INK);
+            security_title(&lines[n++], GLASS_FONT_TEXT, url, SP_CX, 334, 0, SP_C_GOLD);
+        } else if (waiting) {
+            security_fit(frame->ssid, GLASS_FONT_VALUE, 315);
+            security_title(&lines[n++], GLASS_FONT_VALUE, frame->ssid, SP_CX, 142, 0, SP_C_INK);
+            security_title(&lines[n++], GLASS_FONT_LABEL, "WI-FI KEY", SP_CX, 195, 2, SP_C_GREY);
+            security_title(&lines[n++], GLASS_FONT_VALUE, frame->key, SP_CX, 215, 1, SP_C_GOLD);
+            security_title(&lines[n++], GLASS_FONT_TEXT, url, SP_CX, 269, 0, SP_C_INK);
+            security_title(&lines[n++], GLASS_FONT_TEXT, "JOIN TO SHARE DEVICE DETAILS", SP_CX, 314, 0, SP_C_GREY);
+            security_title(&lines[n++], GLASS_FONT_LABEL, "ON GLASS ONLY", SP_CX, 343, 2, SP_C_GREY);
+        } else {
+            security_title(&lines[n++], GLASS_FONT_VALUE,
+                           frame->phase == JR_DISPLAY_SECURITY_WIFI_STARTING ? "STARTING WI-FI" : "WI-FI UNAVAILABLE",
+                           SP_CX, 200, 0, SP_C_INK);
+        }
+        security_title(&lines[n++], GLASS_FONT_LABEL, "SWIPE DOWN TO EXIT", SP_CX, 388, 1, SP_C_GREY);
+    }
+    const bool swap = ctx->board.swap_color_bytes;
+    memset(pixels, 0, (size_t)(y2 - y1) * HUD_W * sizeof *pixels);
+    for (int y = y1; y < y2; ++y) {
+        int lo = 0, hi = HUD_W - 1;
+        if (!sp_clip(y, &lo, &hi)) continue;
+        uint16_t *row = pixels + (size_t)(y - y1) * HUD_W;
+        glass_ring_row(row, y, lo, hi, SP_CX * 16, SP_CY * 16, 181 * 16, 183 * 16,
+                       0, GLASS_TURN_Q16, SP_C_GOLD, 48, swap);
         for (unsigned i = 0; i < n; ++i) sg_txt_row(row, y, lo, hi, swap, &lines[i]);
     }
 }
