@@ -233,10 +233,11 @@ typedef enum {
     JR_DISPLAY_SECURITY_ROOM_SWITCHING,
 } jr_display_security_room_phase_t;
 
-/* Opaque, panel-only demo screen. Counts in order: phones, earbuds, watches,
- * other, each at most 127. Data latches at the first strip of a scan. */
+/* Opaque, panel-only demo screen. Counts in order: phones, Apple (type
+ * unknown), earbuds, watches, other; each at most 127. */
+#define JR_DISPLAY_SECURITY_ROOM_CATEGORIES 5U
 void jr_display_security_room_set(jr_display_security_room_phase_t phase,
-                                  const uint16_t counts[4], bool limited);
+                                  const uint16_t counts[JR_DISPLAY_SECURITY_ROOM_CATEGORIES], bool limited);
 
 #define JR_DISPLAY_SECURITY_WIFI_KEY_CAP 13U
 typedef enum {
@@ -784,10 +785,13 @@ void jr_display_nav_shade(bool open);
 /* Page -1 closes Apps. Nonnegative pages clamp to the last list page.
  * Preview pages read as JR_APPS_CHARACTER_BASE + style. A negative/positive
  * step cycles styles, zero returns to the originating list without saving.
- * Apps hit: 0..8 item, -1 miss or still sliding, -2 close, or a hit below. */
+ * Apps hit: item index, -1 miss or still sliding, -2 close, or a hit below. */
 enum {
-    JR_APPS_CHARACTER_BASE = 3,
-    JR_APPS_HIT_CHARACTER = 9,
+    JR_APPS_PAGE_COUNT = 4,
+    JR_APPS_CHARACTER_BASE = JR_APPS_PAGE_COUNT,
+    JR_APPS_HIT_SECURITY = 9,
+    JR_APPS_ITEM_COUNT,
+    JR_APPS_HIT_CHARACTER = JR_APPS_ITEM_COUNT,
     JR_APPS_HIT_SAVE,
     JR_APPS_HIT_PREVIOUS,
     JR_APPS_HIT_NEXT,

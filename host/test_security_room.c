@@ -7,23 +7,53 @@
 void setUp(void) {}
 void tearDown(void) {}
 
-static void standard_appearance_only(void)
+static void standard_appearance_and_company_are_distinct(void)
 {
     const uint8_t cases[][4] = {
         {3, 0x19, 0x40, 0x00}, /* phone */
         {3, 0x19, 0xc1, 0x00}, /* sports watch */
         {3, 0x19, 0x41, 0x09}, /* earbud */
         {3, 0x19, 0x43, 0x09}, /* headphones are not earbuds */
-        {3, 0xff, 0x4c, 0x00}, /* company ID does not identify a type */
+        {3, 0xff, 0x4c, 0x00}, /* Apple, not necessarily a phone */
+        {3, 0xff, 0x06, 0x00}, /* Microsoft, not necessarily Windows */
+        {3, 0xff, 0xe0, 0x00}, /* Google, not necessarily Android */
+        {3, 0x16, 0x2c, 0xfe}, /* Google-assigned service data, not necessarily Android */
     };
     const jr_security_kind_t expected[] = {
-        JR_SECURITY_PHONE, JR_SECURITY_WATCH, JR_SECURITY_EARBUD, JR_SECURITY_OTHER, JR_SECURITY_OTHER,
+        JR_SECURITY_PHONE, JR_SECURITY_WATCH, JR_SECURITY_EARBUD, JR_SECURITY_OTHER,
+        JR_SECURITY_APPLE, JR_SECURITY_OTHER, JR_SECURITY_OTHER, JR_SECURITY_OTHER,
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         jr_security_kind_t kind;
         TEST_ASSERT_TRUE(jr_security_room_classify(cases[i], sizeof cases[i], &kind));
         TEST_ASSERT_EQUAL_INT(expected[i], kind);
     }
+}
+
+static void apple_types_require_complete_records(void)
+{
+    const uint8_t earbud[31] = {30, 0xff, 0x4c, 0, 0x07, 25, 1};
+    const uint8_t watch[] = {13, 0xff, 0x4c, 0, 0x22, 1, 0x55, 0x10, 5, 0x4a, 0, 0, 0, 0};
+    const uint8_t unknown[] = {6, 0xff, 0x4c, 0, 0x22, 1, 0x55};
+    const uint8_t other_nearby[] = {10, 0xff, 0x4c, 0, 0x10, 5, 0x07, 0, 0, 0, 0};
+    const uint8_t appearance[] = {6, 0xff, 0x4c, 0, 0x22, 1, 0x55, 3, 0x19, 0x40, 0};
+    const uint8_t truncated[] = {4, 0xff, 0x4c, 0, 0x07};
+    const uint8_t overlong[] = {6, 0xff, 0x4c, 0, 0x10, 255, 0xaa};
+    const uint8_t zero_len[] = {5, 0xff, 0x4c, 0, 0x10, 0};
+    jr_security_kind_t kind;
+    TEST_ASSERT_TRUE(jr_security_room_classify(earbud, sizeof earbud, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_EARBUD, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(watch, sizeof watch, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_WATCH, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(unknown, sizeof unknown, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(other_nearby, sizeof other_nearby, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(appearance, sizeof appearance, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_PHONE, kind);
+    TEST_ASSERT_FALSE(jr_security_room_classify(truncated, sizeof truncated, &kind));
+    TEST_ASSERT_FALSE(jr_security_room_classify(overlong, sizeof overlong, &kind));
+    TEST_ASSERT_FALSE(jr_security_room_classify(zero_len, sizeof zero_len, &kind));
 }
 
 static void names_do_not_influence_counts(void)
@@ -71,9 +101,11 @@ static void window_deduplicates_refreshes_and_expires(void)
     jr_security_room_observe(&room, UINT32_MAX - 20, 50, 1, sample, JR_SECURITY_PHONE);
     jr_security_room_observe(&room, UINT32_MAX - 19, 50, 0, sample, JR_SECURITY_OTHER);
     jr_security_room_observe(&room, 5, 50, 1, sample, JR_SECURITY_OTHER);
+    jr_security_room_observe(&room, 5, 50, 1, sample, JR_SECURITY_APPLE);
     jr_security_room_view_t out = jr_security_room_view(&room, 29, 50);
     TEST_ASSERT_EQUAL_UINT16(1, out.count[JR_SECURITY_OTHER]);
     TEST_ASSERT_EQUAL_UINT16(1, out.count[JR_SECURITY_PHONE]);
+    TEST_ASSERT_EQUAL_UINT16(0, out.count[JR_SECURITY_APPLE]);
     out = jr_security_room_view(&room, 30, 50);
     TEST_ASSERT_EQUAL_UINT16(0, out.count[JR_SECURITY_OTHER]);
     TEST_ASSERT_EQUAL_UINT16(1, out.count[JR_SECURITY_PHONE]);
@@ -114,7 +146,8 @@ static void full_table_counts_a_lower_bound_and_reuses_expired_slots(void)
 int main(void)
 {
     UNITY_BEGIN();
-    RUN_TEST(standard_appearance_only);
+    RUN_TEST(standard_appearance_and_company_are_distinct);
+    RUN_TEST(apple_types_require_complete_records);
     RUN_TEST(names_do_not_influence_counts);
     RUN_TEST(malformed_advertising_is_not_classified);
     RUN_TEST(window_deduplicates_refreshes_and_expires);

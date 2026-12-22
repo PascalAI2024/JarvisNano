@@ -63,6 +63,10 @@ Say **next**, **previous**, **repeat** or **stop the tour**. Each step opens a r
 
 The lesson pauses while you practise. It ends when you name another destination, finish, stop or leave it idle for three minutes. Stopping keeps your current view. A tutorial step never starts a Focus session or changes privacy.
 
+## Run the Security Demo
+
+On **Home → Apps**, swipe up to page 4 and physically tap **Security**. The Room counts recent Bluetooth advertisers, not people. Swipe left to switch radios; a volunteer can join the labelled demo Wi-Fi with the key on the glass and open its local page to see what their device reported. Swipe down to return to normal. [What the demo shows and keeps](reference/security-demo.md).
+
 ## Skip to the good bits
 
 | Say | What happens |

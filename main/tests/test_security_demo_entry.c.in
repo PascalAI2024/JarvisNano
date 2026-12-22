@@ -1,0 +1,109 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <assert.h>
+#include <setjmp.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "request_timing.h"
+
+typedef int esp_err_t;
+enum { ESP_OK, ESP_FAIL, HTTP_GET, HTTP_POST, JR_DESK_NORMAL, pdTRUE };
+#define JR_CFG_PAIRING_TOKEN_CAP 65U
+#define SECURITY_ROOM_MAGIC 0x53454331U
+#define pdMS_TO_TICKS(ms) (ms)
+#define portENTER_CRITICAL(mux) ((void)(mux))
+#define portEXIT_CRITICAL(mux) ((void)(mux))
+
+typedef struct { int method, status; const char *uri; } httpd_req_t;
+typedef struct { bool active; } stopwatch_snap_t;
+static struct { atomic_bool consent_active; } s_tool_diag;
+static struct { unsigned count; bool ringing; } s_timer_snap;
+static struct { bool active; } s_brain_surface;
+static struct { int mode; } s_desk_mode = {JR_DESK_NORMAL};
+static _Atomic uint32_t s_demo_request_ms;
+static _Atomic bool s_ota_active;
+static bool s_voice_task_running = true, s_brain_lock = true, s_timer_mux;
+static bool probate, watch, local_pending, s_timers, lock_taken;
+static uint32_t s_demo_once, now = 1000;
+static const char *token = "fixture", *intent = "1";
+static jmp_buf restarted;
+
+static int64_t esp_timer_get_time(void) { return (int64_t)now * 1000; }
+static bool image_in_probation(void) { return probate; }
+static bool phone_request_pending(void) { return local_pending; }
+static void device_stopwatch_snapshot(uint32_t ms, stopwatch_snap_t *out) { (void)ms; out->active = watch; }
+static bool jr_timer_any_active(const bool *t) { return *t; }
+static bool jr_timer_any_ringing(const bool *t) { (void)t; return s_timer_snap.ringing; }
+static bool operator_mode_active(uint32_t ms) { (void)ms; return false; }
+static bool app_voice_turn_busy(void) { return false; }
+static bool jr_display_surface_is_active(void) { return false; }
+static bool jr_display_choices_active(void) { return false; }
+static void jr_display_caption_set(const char *text) { (void)text; }
+static int xSemaphoreTake(bool lock, unsigned delay)
+{ assert(lock && !lock_taken && delay == 100); lock_taken = true; return pdTRUE; }
+static void xSemaphoreGive(bool lock) { assert(lock && lock_taken); lock_taken = false; }
+static void esp_restart(void) { longjmp(restarted, 1); }
+
+static void http_note_activity(void) {}
+static void secure_zero(void *p, size_t size) { memset(p, 0, size); }
+static esp_err_t jr_net_pairing_token_verify(const char *value, bool *ok)
+{ *ok = strcmp(value, "fixture") == 0; return ESP_OK; }
+static const char *header(const char *key)
+{ return !strcmp(key, "X-JarvisNano-Token") ? token : intent; }
+static size_t httpd_req_get_hdr_value_len(httpd_req_t *req, const char *key)
+{ (void)req; return strlen(header(key)); }
+static esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *req, const char *key, char *out, size_t cap)
+{ (void)req; return (size_t)snprintf(out, cap, "%s", header(key)) < cap ? ESP_OK : ESP_FAIL; }
+static void httpd_resp_set_status(httpd_req_t *r, const char *s)
+{ r->status = (s[0] - '0') * 100 + (s[1] - '0') * 10 + s[2] - '0'; }
+static void httpd_resp_set_type(httpd_req_t *r, const char *s) { (void)r; (void)s; }
+static esp_err_t httpd_resp_sendstr(httpd_req_t *r, const char *s) { (void)r; (void)s; return ESP_OK; }
+
+__PRODUCTION__
+
+static unsigned checks;
+#define CHECK(expr) do { ++checks; if (!(expr)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+static int post(void)
+{
+    httpd_req_t req = {.method = HTTP_POST, .uri = "/api/security/demo"};
+    assert(security_demo_handler(&req) == ESP_OK);
+    return req.status;
+}
+
+int main(void)
+{
+    token = ""; CHECK(post() == 401 && !security_demo_request_pending());
+    token = "wrong"; CHECK(post() == 403 && !security_demo_request_pending());
+    token = "fixture"; intent = ""; CHECK(post() == 403 && !security_demo_request_pending());
+    intent = "1"; s_tool_diag.consent_active = true;
+    CHECK(post() == 423 && !security_demo_request_pending());
+    s_tool_diag.consent_active = false;
+    s_ota_active = true; CHECK(post() == 409 && !security_demo_request_pending());
+    s_ota_active = false; probate = true; CHECK(post() == 409 && !security_demo_request_pending());
+    probate = false; s_timer_snap.count = 1; CHECK(post() == 409 && !security_demo_request_pending());
+    s_timer_snap.count = 0; s_timer_snap.ringing = true;
+    CHECK(post() == 409 && !security_demo_request_pending());
+    s_timer_snap.ringing = false; watch = true; CHECK(post() == 409 && !security_demo_request_pending());
+    watch = false; local_pending = true; CHECK(post() == 409 && !security_demo_request_pending());
+    local_pending = false;
+    CHECK(post() == 202 && security_demo_request_pending() && post() == 409);
+    if (!setjmp(restarted)) {
+        now += 599; security_demo_check_request();
+        CHECK(security_demo_request_pending() && !s_demo_once);
+        s_timers = true; ++now; security_demo_check_request();
+        CHECK(!security_demo_request_pending() && !s_demo_once);
+    } else {
+        CHECK(false);
+    }
+    s_timers = false;
+    CHECK(post() == 202);
+    if (!setjmp(restarted)) {
+        now += 600; security_demo_check_request();
+        CHECK(false);
+    }
+    CHECK(s_demo_once == SECURITY_ROOM_MAGIC && !security_demo_request_pending());
+    printf("Security demo entry passed (%u checks)\n", checks);
+    return 0;
+}

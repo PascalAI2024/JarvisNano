@@ -3253,6 +3253,7 @@ static void brightness_pump(void)
  * alternate. Leaving Apps clears both. */
 #define NAV_RETURN_SHIFT  25
 #define NAV_RETURN_MASK   (3u << NAV_RETURN_SHIFT)
+_Static_assert(JR_APPS_PAGE_COUNT <= 4, "launcher return page exceeds its nav field");
 _Static_assert(JR_APPS_CHARACTER_BASE + JR_CHARACTER_COUNT <= 16,
                "character previews exceed the nav word's Apps field");
 #define NAV_STYLE_SHIFT   17
@@ -13171,7 +13172,7 @@ static int apps_scroll(int page, uint32_t now)
 
 static bool apply_foreground_screen(jr_display_ctx_t *ctx, int y1, int y2, uint16_t *pixels)
 {
-    static uint32_t security_room_frame;
+    static uint64_t security_room_frame;
     static jr_display_security_wifi_t security_wifi_frame;
     if (y1 == 0) {
         security_room_frame = atomic_load(&s_security_room_word);
@@ -15488,7 +15489,8 @@ void jr_display_nav_home(void) { nav_step(NAV_OP_HOME, 0u); }
 
 void jr_display_nav_apps(int page)
 {
-    nav_step(NAV_OP_APPS, page < 0 ? UINT32_MAX : (page > 2 ? 2u : (uint32_t)page));
+    nav_step(NAV_OP_APPS, page < 0 ? UINT32_MAX :
+             page >= JR_APPS_PAGE_COUNT ? JR_APPS_PAGE_COUNT - 1u : (uint32_t)page);
 }
 
 void jr_display_nav_character_preview(uint8_t style)
@@ -15548,7 +15550,8 @@ int jr_display_apps_hit(int x, int y)
     if (page != visible) return -1;
     if (x >= 145 && x <= 311 && y >= 42 && y <= 96) return JR_APPS_HIT_CHARACTER;
     if (x < 50 || x > 416 || y < 99 || y > 353) return -1;
-    return page * 3 + (y - 99) / 85;
+    const int item = page * 3 + (y - 99) / 85;
+    return item < JR_APPS_ITEM_COUNT ? item : -1;
 }
 
 void jr_display_nav_set(jr_display_space_t space)

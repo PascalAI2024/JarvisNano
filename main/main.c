@@ -270,7 +270,7 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
                 .type = JR_GEMINI_PT_STRING,
                 .description =
                     "home, watch, weather, desk (Codex), activity (Inbox), status, "
-                    "reef, apps, apps2, apps3, character (skin picker), controls, details, next, previous, "
+                    "reef, apps, apps2, apps3, apps4, character (skin picker), controls, details, next, previous, "
                     "back, next_dial, prev_dial, help, tour, repeat, stop.",
                 .required = false,
             },
@@ -3558,7 +3558,7 @@ static void shell_apps_swipe(jr_input_direction_t direction, bool physical)
         ui_cue(JR_CUE_DISMISS, physical);
     } else if (direction == JR_INPUT_DIRECTION_UP || direction == JR_INPUT_DIRECTION_DOWN) {
         const int next = page + (direction == JR_INPUT_DIRECTION_UP ? 1 : -1);
-        if (next < 0 || next > 2) {
+        if (next < 0 || next >= JR_APPS_PAGE_COUNT) {
             ui_cue(JR_CUE_LIMIT, physical);
         } else {
             jr_display_nav_apps(next);
@@ -3613,6 +3613,15 @@ static void shell_apps_tap(int choice, bool physical, uint32_t now_ms)
         return;
     case 8:
         jr_display_nav_shade(true);
+        break;
+    case JR_APPS_HIT_SECURITY:
+        if (!physical) return;
+        jr_display_nav_apps(-1);
+        if (!security_demo_request()) {
+            jr_display_caption_set("FINISH TASKS FIRST");
+            ui_cue(JR_CUE_LIMIT, physical);
+            return;
+        }
         break;
     default: return;  /* blank glass belongs to the launcher too */
     }
@@ -3746,7 +3755,7 @@ static bool shell_apps_tilt(bool usable, uint32_t now_ms)
     if (abs(lean) < 3) return false;
     lean = 0;
     centred = 0U;
-    if (page + step < 0 || page + step > 2) return false;
+    if (page + step < 0 || page + step >= JR_APPS_PAGE_COUNT) return false;
     jr_display_nav_apps(page + step);
     return true;
 }

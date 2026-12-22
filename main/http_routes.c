@@ -7116,7 +7116,19 @@ static esp_err_t phone_mode_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true,\"queued\":true}");
 }
 
-#define JR_HTTP_ROUTE_SLOTS 73
+static esp_err_t security_demo_handler(httpd_req_t *req)
+{
+    if (!pairing_token_required(req) || !control_intent_required(req)) return ESP_OK;
+    httpd_resp_set_type(req, "application/json");
+    if (!security_demo_request()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"finish active tasks and updates first\"}");
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_sendstr(req, "{\"ok\":true,\"queued\":true}");
+}
+
+#define JR_HTTP_ROUTE_SLOTS 74
 
 void start_diag_http(void)
 {
@@ -7255,6 +7267,8 @@ void start_diag_http(void)
           .handler = debug_sleep_handler },
         { .uri = "/api/phone/local", .method = HTTP_POST,
           .handler = phone_mode_handler },
+        { .uri = "/api/security/demo", .method = HTTP_POST,
+          .handler = security_demo_handler },
         { .uri = "/api/ota/upload", .method = HTTP_POST,
           .handler = ota_upload_handler },
         { .uri = "/api/ota/assets", .method = HTTP_POST,

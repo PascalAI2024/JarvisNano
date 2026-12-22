@@ -7,7 +7,10 @@ static const struct {
     { "WATCH", 0x55FF }, { "WEATHER", 0xFE27 }, { "REEF", 0x36F5 },
     { "INBOX", 0xFBAE }, { "CODEX",   0xB45F }, { "STATUS", 0x5E9F },
     { "FOCUS", 0xFB4D }, { "BREATHE", 0x76F1 }, { "CONTROLS", 0x95BF },
+    [JR_APPS_HIT_SECURITY] = { "SECURITY", 0xFBCD },
 };
+_Static_assert(sizeof launcher_apps / sizeof launcher_apps[0] == JR_APPS_ITEM_COUNT,
+               "painted and touchable launcher rows must agree");
 
 /* Translate the local marks into panel coordinates before glass clips them. */
 typedef struct {
@@ -122,6 +125,11 @@ static void launcher_icon(const launcher_pen_t *p, int app, uint16_t ink, uint16
             launcher_dot(p, x, i * 11, 4, white);
         }
         break;
+    case JR_APPS_HIT_SECURITY:
+        launcher_ring(p, 0, 0, 18, 2, ink);
+        launcher_ring(p, 0, 0, 11, 2, ink);
+        launcher_dot(p, 0, 0, 4, white);
+        break;
     }
 }
 
@@ -130,9 +138,10 @@ static void launcher_rows(uint16_t *pixels, int y1, int y2, bool swap, int scrol
     if (y2 <= y1) return;
     memset(pixels, 0, (size_t)(y2 - y1) * HUD_W * sizeof *pixels);
     if (scroll_q8 < 0) scroll_q8 = 0;
-    if (scroll_q8 > 512) scroll_q8 = 512;
+    const int last_page_q8 = (JR_APPS_PAGE_COUNT - 1) * 256;
+    if (scroll_q8 > last_page_q8) scroll_q8 = last_page_q8;
     const int offset = (scroll_q8 * 255 + 128) >> 8;
-    const char page[] = { (char)('1' + ((scroll_q8 + 128) >> 8)), '/', '3', 0 };
+    const char page[] = { (char)('1' + ((scroll_q8 + 128) >> 8)), '/', '0' + JR_APPS_PAGE_COUNT, 0 };
     const uint16_t accent = 0x66DF;
     sg_txt_t character, count, hint, close;
     sg_txt_make(&character, GLASS_FONT_TEXT, "CHARACTER", 9, 244, 62, 0, 0x0842, 255);
@@ -146,7 +155,7 @@ static void launcher_rows(uint16_t *pixels, int y1, int y2, bool swap, int scrol
         if (y < 99) {
             glass_icon_row(row, y, lo, hi, muted ? GLASS_ICON_MIC_MUTED : GLASS_ICON_MIC,
                            GLASS_ICON_SM, 117, 55, muted ? 0xFBCD : accent, 255, swap);
-            /* The visor stays in the header on all three pages. */
+            /* The visor stays in the header on every page. */
             sp_pill_row(row, y, lo, hi, 228, 69, 80, 24, accent, 255, 0xB7FF, 255, swap);
             sp_pill_row(row, y, lo, hi, 171, 69, 14, 10, 0x0842, 255, 0x0842, 255, swap);
             const launcher_pen_t visor = { row, 171, 69, y, lo, hi, swap };
@@ -160,18 +169,20 @@ static void launcher_rows(uint16_t *pixels, int y1, int y2, bool swap, int scrol
             const int app = (y - 99 + offset) / 85;
             const int cy = 141 + app * 85 - offset;
             const int dy = y - cy;
-            const uint16_t tint = launcher_apps[app].tint;
-            sp_pill_row(row, y, lo, hi, 228, cy, 164, 36, 0x10C4, 255, 0x29A8, 200, swap);
-            if (dy >= -29 && dy <= 29) {
-                const uint16_t base = sp_lerp565(0x0842, tint, 50);
-                const launcher_pen_t pen = { row, 101, cy, y, lo, hi, swap };
-                launcher_dot(&pen, 0, 0, 28, base);
-                if (dy >= -21 && dy <= 21) launcher_icon(&pen, app, tint, base);
-                const char *name = launcher_apps[app].name;
-                glass_text_row(row, y, lo, hi, GLASS_FONT_VALUE, name, strlen(name),
-                               148, cy - 12, 1, SP_C_INK, 255, swap);
-                launcher_diag(&pen, 254, -8, 8, 0x94D4);
-                launcher_diag(&pen, 262, 0, -8, 0x94D4);
+            if (app < JR_APPS_ITEM_COUNT) {
+                const uint16_t tint = launcher_apps[app].tint;
+                sp_pill_row(row, y, lo, hi, 228, cy, 164, 36, 0x10C4, 255, 0x29A8, 200, swap);
+                if (dy >= -29 && dy <= 29) {
+                    const uint16_t base = sp_lerp565(0x0842, tint, 50);
+                    const launcher_pen_t pen = { row, 101, cy, y, lo, hi, swap };
+                    launcher_dot(&pen, 0, 0, 28, base);
+                    if (dy >= -21 && dy <= 21) launcher_icon(&pen, app, tint, base);
+                    const char *name = launcher_apps[app].name;
+                    glass_text_row(row, y, lo, hi, GLASS_FONT_VALUE, name, strlen(name),
+                                   148, cy - 12, 1, SP_C_INK, 255, swap);
+                    launcher_diag(&pen, 254, -8, 8, 0x94D4);
+                    launcher_diag(&pen, 262, 0, -8, 0x94D4);
+                }
             }
             /* Only moving rows cross the outer six pixels. Fade their cut
              * edges beneath the fixed header and footer, never the thumb. */
@@ -182,13 +193,14 @@ static void launcher_rows(uint16_t *pixels, int y1, int y2, bool swap, int scrol
                 for (int x = lo; x <= hi; ++x)
                     row[x] = sp_fade_to_black565(row[x], swap, fade);
             }
-            /* The thumb traverses the rightmost 60 degrees in thirds. */
+            /* The thumb traverses one section of the 60-degree rail per page. */
             const int start = GLASS_TURN_Q16 - 5460;
-            const int pos = start + ((scroll_q8 * 3640) >> 8);
+            const int span = 10920 / JR_APPS_PAGE_COUNT;
+            const int pos = start + ((scroll_q8 * span) >> 8);
             glass_arc_row(row, y, lo, hi, SP_CX * 16, SP_CY * 16, 208 * 16, 211 * 16,
                           start, 10920, 0x2146, 255, swap);
             glass_arc_row(row, y, lo, hi, SP_CX * 16, SP_CY * 16, 207 * 16, 212 * 16,
-                          pos, 3640, accent, 255, swap);
+                          pos, span, accent, 255, swap);
         } else {
             sg_txt_row(row, y, lo, hi, swap, &hint);
             sp_pill_row(row, y, lo, hi, SP_CX, 410, 67, 21, 0x1926, 255, 0x426C, 255, swap);

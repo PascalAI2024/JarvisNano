@@ -538,6 +538,47 @@ static void pv_scene(const char *name)
     for (int i = 0; i < PV_PRE_FRAMES; i++) pv_frame(pv_t_of(s_frame), false, s_pv_fb);
 }
 
+/* Synthetic states, through the same setters the two demo boots use. */
+static bool pv_security(const char *state)
+{
+    jr_display_security_room_phase_t room = JR_DISPLAY_SECURITY_ROOM_OFF;
+    jr_display_security_wifi_t wifi = {0};
+    uint16_t counts[JR_DISPLAY_SECURITY_ROOM_CATEGORIES] = {0};
+    bool limited = false;
+    if (!strcmp(state, "scan-starting")) room = JR_DISPLAY_SECURITY_ROOM_STARTING;
+    else if (!strcmp(state, "switching")) room = JR_DISPLAY_SECURITY_ROOM_SWITCHING;
+    else if (!strcmp(state, "wifi-starting")) wifi.phase = JR_DISPLAY_SECURITY_WIFI_STARTING;
+    else if (!strcmp(state, "room-empty") || !strcmp(state, "room-live") || !strcmp(state, "room-full")) {
+        room = JR_DISPLAY_SECURITY_ROOM_LIVE;
+        if (strcmp(state, "room-empty")) {
+            const uint16_t observed[] = {3, 9, 7, 4, 11};
+            memcpy(counts, observed, sizeof counts);
+        }
+        if (!strcmp(state, "room-full")) {
+            counts[4] = 97;
+            limited = true;
+        }
+    } else if (!strcmp(state, "wifi-waiting") || !strcmp(state, "wifi-long-name") ||
+               !strcmp(state, "wifi-joined") || !strcmp(state, "wifi-page")) {
+        const bool long_name = !strcmp(state, "wifi-long-name");
+        wifi.phase = long_name || !strcmp(state, "wifi-waiting") ?
+            JR_DISPLAY_SECURITY_WIFI_WAITING : JR_DISPLAY_SECURITY_WIFI_JOINED;
+        strcpy(wifi.ssid, long_name ? "JARVIS-WWWWWWWWWWWWWWWWWWWW-DEMO" : "JARVIS-SECURITY-DEMO");
+        strcpy(wifi.key, "LABKEY234XYZ");
+        strcpy(wifi.host, "192.0.2.1");
+        if (wifi.phase == JR_DISPLAY_SECURITY_WIFI_JOINED) strcpy(wifi.hostname, "EXAMPLE-DEVICE");
+        if (!strcmp(state, "wifi-page")) {
+            wifi.opened = true;
+            wifi.system = "Android";
+            wifi.browser = "Chrome";
+            strcpy(wifi.language, "en-GB");
+        }
+    } else if (strcmp(state, "off")) return false;
+    jr_display_security_room_set(room, counts, limited);
+    jr_display_security_wifi_set(&wifi);
+    return true;
+}
+
 /* A staged update from slot 0 to slot 1. Only publish display facts. Leave
  * the underlying surface, caption and voice state intact to test occlusion. */
 static bool pv_ota(const char *args)
@@ -776,6 +817,12 @@ int main(int argc, char **argv)
                     return 2;
                 }
             }
+            else if (!strcmp(k, "security")) {
+                if (!pv_security(v)) {
+                    fprintf(stderr, "%s:%d: invalid Security Demo state: %s\n", script, s->line, v);
+                    return 2;
+                }
+            }
             else if (!strcmp(k, "ota")) {
                 if (!pv_ota(v)) {
                     fprintf(stderr, "%s:%d: invalid OTA stage or percent: %s\n", script, s->line, v);
@@ -794,7 +841,8 @@ int main(int argc, char **argv)
                 else jr_display_nav_character_preview((uint8_t)style);
             }
             else if (!strcmp(k, "apps") && !strcmp(v, "off")) jr_display_nav_apps(-1);
-            else if (!strcmp(k, "apps") && strlen(v) == 1 && v[0] >= '0' && v[0] <= '2') jr_display_nav_apps(v[0] - '0');
+            else if (!strcmp(k, "apps") && strlen(v) == 1 && v[0] >= '0' &&
+                     v[0] < '0' + JR_APPS_PAGE_COUNT) jr_display_nav_apps(v[0] - '0');
             else if (!strcmp(k, "space") && !strcmp(v, "weather")) jr_display_nav_set(JR_DISPLAY_SPACE_WEATHER);
             else if (!strcmp(k, "holo") && (!strcmp(v, "on") || !strcmp(v, "off"))) jr_display_holo_set(!strcmp(v, "on"));
             else if (!strcmp(k, "voice")) {

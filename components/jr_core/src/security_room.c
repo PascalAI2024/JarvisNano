@@ -3,19 +3,51 @@
 
 #include <string.h>
 
-/* Bluetooth SIG Assigned Numbers, Common Data Types and Appearance Values. */
+/* Bluetooth SIG Assigned Numbers: Common Data Types, Appearance Values and
+ * Company Identifiers. The Apple record shapes are historic observations. */
 enum {
     AD_APPEARANCE = 0x19,
+    AD_MANUFACTURER = 0xff,
+    COMPANY_APPLE = 0x004c,
     APPEARANCE_CATEGORY = 0xffc0,
     APPEARANCE_PHONE = 0x0040,
     APPEARANCE_WATCH = 0x00c0,
     APPEARANCE_EARBUD = 0x0941,
 };
 
+static uint16_t le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | (uint16_t)p[1] << 8;
+}
+
+static bool apple_kind(const uint8_t *p, size_t len, jr_security_kind_t *kind)
+{
+    jr_security_kind_t hint = JR_SECURITY_APPLE;
+    while (len) {
+        if (len < 2) return false;
+        const uint8_t type = p[0], size = p[1];
+        p += 2;
+        len -= 2;
+        if (!size || size > len) return false;
+        if (type == 0x07 && size == 25 && p[0] == 0x01) {
+            hint = JR_SECURITY_EARBUD;
+        } else if (type == 0x10 && size == 5 && (p[0] & 0x0fU) == 0x0aU && hint != JR_SECURITY_EARBUD) {
+            /* Only recognize the watch discriminator. No other status or
+             * activity is interpreted, and no tag or suffix is read. */
+            hint = JR_SECURITY_WATCH;
+        }
+        p += size;
+        len -= size;
+    }
+    if (*kind == JR_SECURITY_OTHER || hint == JR_SECURITY_EARBUD ||
+        (*kind == JR_SECURITY_APPLE && hint == JR_SECURITY_WATCH)) *kind = hint;
+    return true;
+}
+
 bool jr_security_room_classify(const uint8_t *data, size_t len, jr_security_kind_t *kind)
 {
     *kind = JR_SECURITY_OTHER;
-    jr_security_kind_t parsed = JR_SECURITY_OTHER;
+    jr_security_kind_t appearance = JR_SECURITY_OTHER, manufacturer = JR_SECURITY_OTHER;
     bool seen = false;
     while (len) {
         const uint8_t size = *data++;
@@ -32,15 +64,18 @@ bool jr_security_room_classify(const uint8_t *data, size_t len, jr_security_kind
         if (data[0] == AD_APPEARANCE) {
             if (size != 3 || seen) return false;
             seen = true;
-            uint16_t value = (uint16_t)data[1] | (uint16_t)data[2] << 8;
-            if ((value & APPEARANCE_CATEGORY) == APPEARANCE_PHONE) parsed = JR_SECURITY_PHONE;
-            else if ((value & APPEARANCE_CATEGORY) == APPEARANCE_WATCH) parsed = JR_SECURITY_WATCH;
-            else if (value == APPEARANCE_EARBUD) parsed = JR_SECURITY_EARBUD;
+            const uint16_t value = le16(data + 1);
+            if ((value & APPEARANCE_CATEGORY) == APPEARANCE_PHONE) appearance = JR_SECURITY_PHONE;
+            else if ((value & APPEARANCE_CATEGORY) == APPEARANCE_WATCH) appearance = JR_SECURITY_WATCH;
+            else if (value == APPEARANCE_EARBUD) appearance = JR_SECURITY_EARBUD;
+        } else if (data[0] == AD_MANUFACTURER) {
+            if (size < 3) return false;
+            if (le16(data + 1) == COMPANY_APPLE && !apple_kind(data + 3, size - 3U, &manufacturer)) return false;
         }
         data += size;
         len -= size;
     }
-    *kind = parsed;
+    *kind = appearance != JR_SECURITY_OTHER ? appearance : manufacturer;
     return true;
 }
 
@@ -59,7 +94,8 @@ void jr_security_room_observe(jr_security_room_t *room, uint32_t now, uint32_t w
             if (!slot) slot = entry;
         } else if (entry->address_type == address_type && !memcmp(entry->address, address, 6)) {
             entry->last_ms = now;
-            if (kind != JR_SECURITY_OTHER) entry->kind = kind;
+            if (kind != JR_SECURITY_OTHER &&
+                (kind != JR_SECURITY_APPLE || entry->kind == JR_SECURITY_OTHER)) entry->kind = kind;
             return;
         }
     }

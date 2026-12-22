@@ -52,17 +52,22 @@ Touch thresholds (`components/jr_hal/src/input_touch.c`): tap/hold drift slop = 
 
 **[Talk](TOUR.md#talk-mode).** Tap the character during a reply to interrupt. Hold the centre to mute. Taps and swipes on the face stay with Talk, even if your finger lifts after the previous screen returns. Wait for the app to reappear before using its controls.
 
-**Apps.** On Home, tap **Apps** while muted, idle or waiting between voice turns. An active conversation, timer or stopwatch can take its place. Swipe up to advance, down to go back, or sideways to close. Tap **Close** for the same exit. Tap a row once to select it. The list ignores row taps while moving. [Character](#character) stays at the top of all three pages.
+**Apps.** On Home, tap **Apps** while muted, idle or waiting between voice turns. An active conversation, timer or stopwatch can take its place. Swipe up to advance, down to go back, or sideways to close. Tap **Close** for the same exit. Tap a row once to select it. The list ignores row taps while moving. [Character](#character) stays at the top of every page.
 
 | Page | Top | Middle | Bottom |
 |---|---|---|---|
 | 1 | Watch | Weather | Reef |
 | 2 | Inbox | Codex | Status |
 | 3 | Focus (25 min) | Breathe (4 cycles) | Controls |
+| 4 | Security | — | — |
 
 Focus and Breathe require a physical tap. To change pages one-handed, hold the display steady for about 0.4 s, lower the right edge for the next page or the left for the previous page, then return to centre. Hold the lean for about 0.3 s. A lean can only change pages. Swipe controls work even without a motion sensor.
 
 **Glass 3 shade.** Tap the upper or lower part of the left arc to raise or lower volume by 10. The right arc does the same for brightness. Tap the microphone to toggle privacy or a blank area to dismiss. The shortcut buttons appear when the panel is clear. A physical tap on Focus starts a silent 25-minute session. Breathe starts four silent box breathing cycles. An active desk mode or ringing timer takes precedence.
+
+#### Security Demo
+
+Tap **Security** on Apps page 4 to reboot into the passive Bluetooth Room view. Swipe left to reboot into the opt-in demo Wi-Fi, or swipe down from either view to reboot normally. The microphone and voice services are off throughout. The tile requires a physical tap; a paired operator can use the [guarded request route](reference/security-demo.md).
 
 #### Character
 

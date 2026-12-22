@@ -1,0 +1,29 @@
+# Synthetic states only. This does not start either radio.
+scene home
+set glass auto
+set mute on
+set apps 3
+wait 1000
+set apps off
+set security scan-starting
+wait 1000
+set security room-empty
+wait 1000
+set security room-live
+wait 1000
+set security room-full
+wait 1000
+set security switching
+wait 1000
+set security wifi-starting
+wait 1000
+set security wifi-waiting
+wait 1000
+set security wifi-joined
+wait 1000
+set security wifi-page
+wait 1000
+set security wifi-waiting
+wait 1000
+set security wifi-long-name
+wait 1000

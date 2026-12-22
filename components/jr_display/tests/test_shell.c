@@ -259,10 +259,10 @@ static void test_apps_navigation(void)
     const uint32_t home = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
     jr_display_nav_shade(true);
     jr_display_nav_apps(99);
-    CHECK(jr_display_apps_page() == 2 && jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_APPS &&
+    CHECK(jr_display_apps_page() == 3 && jr_display_nav_overlay() == JR_DISPLAY_OVERLAY_APPS &&
           !sp_shade_open(), "opening the last page replaces the shade");
     const uint32_t word = __atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE);
-    CHECK((word & ~(NAV_OVL_MASK | (3u << 21))) == home && ((word >> 21) & 3u) == 2u,
+    CHECK((word & ~(NAV_OVL_MASK | (3u << 21))) == home && ((word >> 21) & 3u) == 3u,
           "page bits 21..22 must preserve style, space, previous space, direction and serial");
     jr_display_nav_character_preview(EX_CYBER);
     jr_display_nav_character_step(-1);
@@ -273,9 +273,9 @@ static void test_apps_navigation(void)
     jr_display_nav_character_step(0);
     CHECK(__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) == word, "cancel restores exact starting page");
     const unsigned wakes = s_stub_notifies;
-    jr_display_nav_apps(2);
+    jr_display_nav_apps(3);
     jr_display_nav_shade(false);
-    CHECK(s_stub_notifies == wakes && jr_display_apps_page() == 2,
+    CHECK(s_stub_notifies == wakes && jr_display_apps_page() == 3,
           "same page or stale shade dismissal neither restarts nor closes Apps");
     jr_display_nav_apps(-1);
     CHECK(__atomic_load_n(&s_nav_word, __ATOMIC_ACQUIRE) == home, "close clears both page bits");
@@ -8838,7 +8838,7 @@ static void test_apps_render_and_hits(void)
     CHECK(jr_display_apps_button_hit(SP_CX, 327) && !jr_display_apps_button_hit(SP_CX, 233) &&
           jr_display_apps_hit(SP_CX, 141) == -1, "only the visible Home button opens Apps");
 
-    for (int page = 0; page < 3; ++page) {
+    for (int page = 0; page < JR_APPS_PAGE_COUNT; ++page) {
         jr_display_nav_apps(page);
         CHECK(!jr_display_apps_button_hit(SP_CX, 327) && jr_display_apps_hit(SP_CX, 141) == -1,
               "page %d cannot claim taps before its scan", page);
@@ -8858,9 +8858,10 @@ static void test_apps_render_and_hits(void)
         CHECK(!page || memcmp(last, whole, bytes), "page %d did not finish moving", page);
         for (int row = 0; row < 3; ++row) {
             const int top = 99 + 85 * row, app = 3 * page + row;
-            CHECK(jr_display_apps_hit(101, top + 42) == app && jr_display_apps_hit(233, top) == app &&
-                  jr_display_apps_hit(357, top + 84) == app,
-                  "icon, first and last scanline resolve to item %d", app);
+            const int expected = app < JR_APPS_ITEM_COUNT ? app : -1;
+            CHECK(jr_display_apps_hit(101, top + 42) == expected && jr_display_apps_hit(233, top) == expected &&
+                  jr_display_apps_hit(357, top + 84) == expected,
+                  "page %d row %d: icon and scanlines agree with visible items", page, row);
         }
         CHECK(jr_display_apps_hit(49, 226) == -1 && jr_display_apps_hit(417, 226) == -1 &&
               jr_display_apps_hit(SP_CX, 98) == -1 && jr_display_apps_hit(SP_CX, 354) == -1 &&

@@ -13,6 +13,7 @@ config JR_SECURITY_WIFI_NAME
     default "SECURITY"
     help
         The network always starts with JARVIS- and ends with -DEMO. Use
-        up to 20 characters so the complete name fits in the Wi-Fi SSID.
+        up to 20 uppercase ASCII letters, digits or hyphens so it can
+        be entered exactly as shown on the glass.
 
 endmenu

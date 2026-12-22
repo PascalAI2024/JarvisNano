@@ -36,10 +36,17 @@ bool security_demo_request_pending(void)
 
 bool security_demo_request(void)
 {
-    if (!s_voice_task_running || atomic_load(&s_ota_active) || image_in_probation() ||
-        !s_brain_lock || xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
-    uint32_t expected = 0;
+    if (!s_voice_task_running || atomic_load(&s_ota_active) || image_in_probation()) return false;
+    portENTER_CRITICAL(&s_timer_mux);
+    const bool timer = s_timer_snap.count || s_timer_snap.ringing;
+    portEXIT_CRITICAL(&s_timer_mux);
+    if (timer) return false;
     const uint32_t now = demo_now();
+    stopwatch_snap_t watch = {0};
+    device_stopwatch_snapshot(now, &watch);
+    if (watch.active || !s_brain_lock ||
+        xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    uint32_t expected = 0;
     const bool queued = !phone_request_pending() && !atomic_load(&s_ota_active) &&
         atomic_compare_exchange_strong(&s_demo_request_ms, &expected, now ? now : UINT32_MAX);
     xSemaphoreGive(s_brain_lock);
@@ -55,7 +62,7 @@ void security_demo_check_request(void)
         !atomic_compare_exchange_strong(&s_demo_request_ms, &when, 0U)) return;
     stopwatch_snap_t watch = {0};
     device_stopwatch_snapshot(now, &watch);
-    if (now - when > 2000U || watch.active || jr_timer_any_active(&s_timers) ||
+    if (now - when > 2000U || watch.active || jr_timer_any_active(&s_timers) || jr_timer_any_ringing(&s_timers) ||
         operator_mode_active(now) || s_desk_mode.mode != JR_DESK_NORMAL || app_voice_turn_busy() ||
         image_in_probation() || !s_brain_lock ||
         xSemaphoreTake(s_brain_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
@@ -74,8 +81,10 @@ void security_demo_check_request(void)
 
 static void room_show(jr_display_security_room_phase_t phase, jr_security_room_view_t view)
 {
-    const uint16_t counts[] = {view.count[JR_SECURITY_PHONE], view.count[JR_SECURITY_EARBUD],
-                               view.count[JR_SECURITY_WATCH], view.count[JR_SECURITY_OTHER]};
+    const uint16_t counts[JR_DISPLAY_SECURITY_ROOM_CATEGORIES] = {
+        view.count[JR_SECURITY_PHONE], view.count[JR_SECURITY_APPLE], view.count[JR_SECURITY_EARBUD],
+        view.count[JR_SECURITY_WATCH], view.count[JR_SECURITY_OTHER],
+    };
     _Static_assert(JR_SECURITY_ROOM_CAP <= 127, "room display stores seven bits per category");
     jr_display_security_room_set(phase, counts, view.limited);
 }

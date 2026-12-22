@@ -24,6 +24,7 @@ enum { LESSON_COUNT = sizeof lessons / sizeof lessons[0] };
 unsigned voice_tour_steps(void) { return LESSON_COUNT; }
 static int lesson = -1;
 static uint32_t last_lesson_ms;
+static const char *const apps_pages[JR_APPS_PAGE_COUNT] = {"apps", "apps2", "apps3", "apps4"};
 
 const char *voice_glass_view(void)
 {
@@ -32,7 +33,7 @@ const char *voice_glass_view(void)
     case JR_DISPLAY_OVERLAY_APPS: {
         const int page = jr_display_apps_page();
         if (page >= JR_APPS_CHARACTER_BASE) return "character";
-        return page == 2 ? "apps3" : page == 1 ? "apps2" : "apps";
+        return apps_pages[page < 0 ? 0 : page];
     }
     case JR_DISPLAY_OVERLAY_SHADE: return "controls";
     case JR_DISPLAY_OVERLAY_DETAIL: return "details";
@@ -54,6 +55,8 @@ static const char *screen_tip(const char *screen)
         return "Tap to hear the details, or swipe down to close them.";
     if (!strcmp(screen, "character"))
         return "After this reply, swipe left or right to preview faces. Tap the face to save or swipe down to cancel.";
+    if (!strcmp(screen, "apps4"))
+        return "Tap Security on the glass to reboot into the radio demo. Swipe sideways to close Apps.";
     for (int i = 0; i < LESSON_COUNT; ++i)
         if (!strcmp(screen, lessons[i].screen)) return lessons[i].tip;
     return "Double-tap the centre for Home.";
@@ -90,14 +93,19 @@ static bool go_to_screen(const char *dest, const char *style)
     const bool preview = current >= JR_APPS_CHARACTER_BASE;
     const bool controls = !strcasecmp(dest, "controls"), details = !strcasecmp(dest, "details");
     const int step = !strcasecmp(dest, "next_dial") ? 1 : !strcasecmp(dest, "prev_dial") ? -1 : 0;
-    int page = !strcasecmp(dest, "apps") ? 0 : !strcasecmp(dest, "apps2") ? 1 :
-               !strcasecmp(dest, "apps3") ? 2 : -1;
+    int page = -1;
+    for (int p = 0; p < JR_APPS_PAGE_COUNT; ++p) {
+        if (!strcasecmp(dest, apps_pages[p])) {
+            page = p;
+            break;
+        }
+    }
     if (!ring && !next && !prev && !back && !reef_view && !controls && !details &&
         !character && !step && page < 0)
         return false;
     if ((next || prev) && current >= 0 && !preview) {
         page = current + (next ? 1 : -1);
-        if (page < 0 || page > 2) return false;
+        if (page < 0 || page >= JR_APPS_PAGE_COUNT) return false;
     }
 
     /* No side effects before the whole request has been validated. */

@@ -1,4 +1,4 @@
-# Stay muted throughout. Enter the launcher, browse all three pages,
+# Stay muted throughout. Enter the launcher, browse all four pages,
 # return to page one and open Weather without a cut back to Home.
 scene home
 set glass auto
@@ -13,6 +13,10 @@ set apps 1
 wait 1125
 set apps 2
 wait 1125
+set apps 3
+wait 1125
+set apps 2
+wait 625
 set apps 1
 wait 625
 set apps 0

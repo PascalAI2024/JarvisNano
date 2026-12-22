@@ -45,7 +45,8 @@ One step per line; `#` starts a comment. Scripts live in `components/jr_display/
 | `set glass auto`, `set glass classic` | Select the automatic Glass 3 or classic compositor. |
 | `set holo on\|off` | Use `set glass auto` and `set holo on` for the selected character on Home. [Talk](../TOUR.md#talk-mode) works with either `holo` setting. |
 | `set character NAME`, `set preview NAME` | Select a character for this run or open the picker without applying a change. Use `cyber` (default), `vintage`, `clay`, `nova`, `ruby`, `vega` or `iris`. |
-| `set apps 0`, `set apps 1`, `set apps 2`, `set apps off` | Open a launcher page, scroll to a different one or close Apps. |
+| `set apps 0` through `set apps 3`, `set apps off` | Open a launcher page, scroll to a different one or close Apps. |
+| `set security STATE` | Publish a synthetic [Security Demo](security-demo.md) state from `security-demo.script`; `off` clears it. Neither radio starts. |
 | `set expression NAME [CAPTION]`, `set expression off` | Show an expression with an optional caption, or dismiss it. Use a bare mood for Cyber (`set expression proud All green!`) or a [style prefix](../CODEX.md#send-an-expression-or-a-picture) for the other six styles (`set expression iris.wink Nice one`). |
 | `tilt X Y`, `tilt orbit MS MG` | Supply simulated in-plane gravity in milli-g, or make one circular movement over MS milliseconds, then return to neutral. |
 | `set face idle\|listening\|thinking\|speaking\|muted\|error` | Present the requested face and clear any synthetic voice input. Use `set mute on` as well as `set face muted` to model deliberate privacy. |
@@ -103,7 +104,7 @@ The probe supplies synthetic amplitude and bands through the same display APIs u
 ### Browsing the launcher
 
 Run `python scripts/glass-preview.py --script apps --fps 16 --check --gif-only --out apps.gif`.
-The seven-second loop opens Apps on a muted Home, moves through three pages in both directions and opens Weather. The script drives page changes directly. The [input harness](../../main/tests/test_shell_input.py) separately tests taps, swipes and accelerometer samples. Use `--script waveform` to inspect the speech animation across a pause.
+The loop opens Apps on a muted Home, moves through four pages in both directions and opens Weather. The script drives page changes directly. The [input harness](../../main/tests/test_shell_input.py) separately tests taps, swipes and accelerometer samples. Use `--script waveform` to inspect the speech animation across a pause.
 
 ### Rendering the expressions
 

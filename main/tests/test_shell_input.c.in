@@ -121,6 +121,12 @@ static bool s_brain_lock = true, lock_contended, lock_held;
 static unsigned style_writes;
 static unsigned character_attempts;
 static bool character_busy;
+static unsigned demo_requests;
+static bool security_demo_request(void)
+{
+    ++demo_requests;
+    return true;
+}
 static bool shell_set_character(uint8_t style)
 {
     ++character_attempts;
@@ -374,10 +380,12 @@ static void test_launcher(void)
           "swipe up advances");
     CHECK(shell_apps_input(&event, true, 1500) && jr_display_apps_page() == 2,
           "second swipe advances");
-    CHECK(shell_apps_input(&event, true, 1600) && jr_display_apps_page() == 2,
+    CHECK(shell_apps_input(&event, true, 1550) && jr_display_apps_page() == 3,
+          "third swipe reaches Security");
+    CHECK(shell_apps_input(&event, true, 1600) && jr_display_apps_page() == 3,
           "last page clamps");
     event.direction = JR_INPUT_DIRECTION_DOWN;
-    CHECK(shell_apps_input(&event, true, 1700) && jr_display_apps_page() == 1,
+    CHECK(shell_apps_input(&event, true, 1700) && jr_display_apps_page() == 2,
           "swipe down goes back");
     event.direction = JR_INPUT_DIRECTION_RIGHT;
     CHECK(shell_apps_input(&event, true, 1800) && jr_display_apps_page() == -1,
@@ -416,6 +424,16 @@ static void test_launcher(void)
         CHECK(jr_display_apps_page() == -1, "tile %d closes Apps", i);
     }
     jr_display_nav_home();
+    jr_display_nav_apps(3);
+    atomic_store(&s_apps_visible, 3);
+    event.y = 226;
+    CHECK(shell_apps_input(&event, true, 6600) && !demo_requests && jr_display_apps_page() == 3,
+          "blank fourth-page slots cannot open Security");
+    event.y = 141;
+    CHECK(shell_apps_input(&event, false, 6700) && !demo_requests && jr_display_apps_page() == 3,
+          "injected taps cannot reboot into Security");
+    CHECK(shell_apps_input(&event, true, 6800) && demo_requests == 1 && jr_display_apps_page() == -1,
+          "physical tap queues Security and closes Apps");
     jr_display_nav_apps(0);
     event.y = 394;
     CHECK(shell_apps_input(&event, true, 7100) && jr_display_apps_page() == -1,
@@ -459,10 +477,13 @@ static void test_launcher_tilt(void)
     CHECK(lean_for(-160, 400, true, 3) == 1 && jr_display_apps_page() == 2,
           "re-centre arms another step");
     lean_for(160, 400, true, 2);
-    CHECK(!lean_for(-160, 400, true, 5) && jr_display_apps_page() == 2,
+    CHECK(lean_for(-160, 400, true, 3) == 1 && jr_display_apps_page() == 3,
+          "tilt can reach Security without launching");
+    lean_for(160, 400, true, 2);
+    CHECK(!lean_for(-160, 400, true, 5) && jr_display_apps_page() == 3,
           "tilt cannot wrap the last page");
     lean_for(160, 400, true, 2);
-    CHECK(lean_for(490, 400, true, 3) == 1 && jr_display_apps_page() == 1,
+    CHECK(lean_for(490, 400, true, 3) == 1 && jr_display_apps_page() == 2,
           "lower left edge to return");
     lean_for(160, 400, true, 2);
     lean_for(480, 400, true, 2);
@@ -808,7 +829,9 @@ static void test_voice_tour(void)
     INVALID(SCREEN("previous"));
     NAV("next", "apps2", 0, NULL);
     NAV("next", "apps3", 0, NULL);
+    NAV("next", "apps4", 0, "Security");
     INVALID(SCREEN("next"));
+    NAV("previous", "apps3", 0, NULL);
     NAV("previous", "apps2", 0, NULL);
     const unsigned attempts = character_attempts;
     const int face = jr_display_character();

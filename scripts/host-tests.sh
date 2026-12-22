@@ -30,6 +30,7 @@
 #   jr_display_http_tests     main/tests/                   actual transfer timing JSON
 #   jr_crash_http_tests       main/tests/                   crash JSON and flash map limits
 #   jr_aquarium_http_tests    main/tests/                   paired feeding and mirror coordinates
+#   jr_security_demo_entry_tests main/tests/                paired demo entry and reboot refusals
 #   jr_companion_main_tests   main/tests/                   actual companion orchestration
 #   jr_companion_integration_tests main/tests/              orchestration to actual renderer
 #   jr_power_sleep_tests      main/tests/                   actual sleep entry coordinator
@@ -214,6 +215,7 @@ run_c_suites() {
     run_production_python_c_suite jr_display_http_tests main/tests/test_display_http.py
     run_production_python_c_suite jr_crash_http_tests main/tests/test_crash_http.py
     run_production_python_c_suite jr_aquarium_http_tests main/tests/test_aquarium_http.py
+    run_production_python_c_suite jr_security_demo_entry_tests main/tests/test_security_demo_entry.py
     run_production_python_c_suite jr_companion_main_tests main/tests/test_companion_main.py
     run_production_python_c_suite jr_companion_integration_tests main/tests/test_companion_integration.py
     run_production_python_c_suite jr_power_sleep_tests main/tests/test_power_sleep.py

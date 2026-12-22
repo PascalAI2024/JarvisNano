@@ -153,6 +153,11 @@ static esp_err_t demo_page(httpd_req_t *req)
 
 static httpd_handle_t demo_ap_start(char *key)
 {
+    /* The glass atlas renders uppercase. Do not broadcast an SSID that
+     * cannot be entered exactly as displayed, even with a custom label. */
+    for (const char *p = CONFIG_JR_SECURITY_WIFI_NAME; *p; ++p) {
+        if (!(*p >= 'A' && *p <= 'Z') && !(*p >= '0' && *p <= '9') && *p != '-') return NULL;
+    }
     /* Enable the hardware entropy source before RF starts. The demo board
      * does not start ADC, I2S or any other radio in this boot. */
     static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -215,7 +220,7 @@ static httpd_handle_t demo_ap_start(char *key)
 void security_demo_wifi_run(const jr_input_t *input)
 {
     jr_display_security_wifi_t view = {.phase = JR_DISPLAY_SECURITY_WIFI_STARTING};
-    char key[JR_DISPLAY_SECURITY_WIFI_KEY_CAP];
+    char key[JR_DISPLAY_SECURITY_WIFI_KEY_CAP] = {0};
     httpd_handle_t server = demo_ap_start(key);
     uint32_t touched = wifi_demo_now();
     for (;;) {

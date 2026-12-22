@@ -13,6 +13,7 @@ typedef enum {
     JR_SECURITY_PHONE,
     JR_SECURITY_EARBUD,
     JR_SECURITY_WATCH,
+    JR_SECURITY_APPLE,
     JR_SECURITY_KIND_COUNT,
 } jr_security_kind_t;
 
@@ -36,8 +37,9 @@ typedef struct {
     bool dropped;
 } jr_security_room_t;
 
-/* Parse the standard Appearance AD field. Names and proprietary fields are
- * not read. Return false on invalid framing; absent appearance means OTHER. */
+/* Classify Appearance or a recognized Apple manufacturer record. Only the
+ * category survives: no name, model, battery, identifier or activity state.
+ * Return false on invalid framing; unidentified reports count as OTHER. */
 bool jr_security_room_classify(const uint8_t *data, size_t len, jr_security_kind_t *kind);
 
 /* A zeroed table is empty. Calls use one monotonically advancing modular
