@@ -146,3 +146,11 @@ const char *jr_security_http_page(void)
            "<p>Look at the Nano to see the network and browser details your device sent. "
            "Nothing is saved. Disconnect from the demo Wi-Fi when you are done.</p></html>";
 }
+
+bool jr_security_wifi_expired(jr_security_wifi_lifetime_t *session, uint32_t now,
+                              uint32_t idle_ms, uint32_t max_ms, bool activity)
+{
+    if (now - session->started_ms >= max_ms) return true;
+    if (activity) session->active_ms = now;
+    return now - session->active_ms >= idle_ms;
+}

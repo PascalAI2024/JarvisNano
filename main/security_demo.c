@@ -8,7 +8,7 @@
 
 #define SECURITY_ROOM_MAGIC 0x53454331U
 #define SECURITY_WIFI_MAGIC 0x53454333U
-#define SECURITY_IDLE_MS 120000U
+#define SECURITY_ROOM_IDLE_MS 120000U
 
 static RTC_NOINIT_ATTR uint32_t s_demo_once;
 static _Atomic uint32_t s_demo_request_ms;
@@ -89,20 +89,21 @@ static void room_show(jr_display_security_room_phase_t phase, jr_security_room_v
     jr_display_security_room_set(phase, counts, view.limited);
 }
 
-jr_input_direction_t security_demo_input(const jr_input_t *input, uint32_t *last_touch,
+jr_input_direction_t security_demo_input(const jr_input_t *input, bool *touched,
                                          bool allow_next)
 {
+    *touched = false;
     const uint32_t now = demo_now();
     jr_input_direction_t direction = JR_INPUT_DIRECTION_NONE;
     jr_input_event_t event;
     while (jr_input_poll(input, &event)) {
         if ((event.flags & JR_INPUT_FLAG_SYNTHETIC) || (int32_t)(now - event.emitted_ms) > 500) continue;
-        *last_touch = now;
+        *touched = true;
         if (event.kind != JR_INPUT_SWIPE) continue;
         if (event.direction == JR_INPUT_DIRECTION_DOWN) return JR_INPUT_DIRECTION_DOWN;
         if (allow_next && event.direction == JR_INPUT_DIRECTION_LEFT) direction = JR_INPUT_DIRECTION_LEFT;
     }
-    return now - *last_touch >= SECURITY_IDLE_MS ? JR_INPUT_DIRECTION_DOWN : direction;
+    return direction;
 }
 
 void security_demo_boot(void)
@@ -135,13 +136,18 @@ void security_demo_boot(void)
 
     const bool scan_started = jr_ble_room_start() == ESP_OK;
     const uint32_t start = demo_now();
-    uint32_t touched = start;
+    uint32_t last_touch = start;
     jr_input_direction_t direction;
-    while ((direction = security_demo_input(&input, &touched, true)) == JR_INPUT_DIRECTION_NONE) {
+    for (;;) {
+        bool touched;
+        direction = security_demo_input(&input, &touched, true);
+        const uint32_t now = demo_now();
+        if (touched) last_touch = now;
+        if (direction != JR_INPUT_DIRECTION_NONE || now - last_touch >= SECURITY_ROOM_IDLE_MS) break;
         jr_security_room_view_t view = {0};
         const bool live = scan_started && jr_ble_room_view(&view);
         room_show(live ? JR_DISPLAY_SECURITY_ROOM_LIVE :
-                  (!scan_started || demo_now() - start >= 5000U) ? JR_DISPLAY_SECURITY_ROOM_ERROR :
+                  (!scan_started || now - start >= 5000U) ? JR_DISPLAY_SECURITY_ROOM_ERROR :
                   JR_DISPLAY_SECURITY_ROOM_STARTING, view);
         vTaskDelay(pdMS_TO_TICKS(100));
     }

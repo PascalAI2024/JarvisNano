@@ -24,6 +24,7 @@ _Static_assert(JR_SECURITY_NET_TEXT_CAP == sizeof ((jr_display_security_wifi_t *
 
 static portMUX_TYPE s_join_mux = portMUX_INITIALIZER_UNLOCKED;
 static _Atomic bool s_capture_enabled;
+static _Atomic bool s_network_activity;
 static struct {
     bool joined, opened;
     uint32_t generation, since_ms;
@@ -82,6 +83,7 @@ static void demo_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *
         s_join.joined = true;
         s_join.since_ms = wifi_demo_now();
         memcpy(s_join.mac, event->mac, sizeof s_join.mac);
+        atomic_store(&s_network_activity, true);
     } else if (id == WIFI_EVENT_AP_STOP ||
                (id == WIFI_EVENT_AP_STADISCONNECTED &&
                 !memcmp(((const wifi_event_ap_stadisconnected_t *)data)->mac, s_join.mac, sizeof s_join.mac))) {
@@ -141,6 +143,7 @@ static esp_err_t demo_page(httpd_req_t *req)
         if (s_join.joined && s_join.generation == generation && !s_join.opened) {
             s_join.http = facts;
             s_join.opened = true;
+            atomic_store(&s_network_activity, true);
         }
         portEXIT_CRITICAL(&s_join_mux);
         explicit_bzero(&facts, sizeof facts);
@@ -221,10 +224,15 @@ void security_demo_wifi_run(const jr_input_t *input)
 {
     jr_display_security_wifi_t view = {.phase = JR_DISPLAY_SECURITY_WIFI_STARTING};
     char key[JR_DISPLAY_SECURITY_WIFI_KEY_CAP] = {0};
+    const uint32_t start = wifi_demo_now();
+    jr_security_wifi_lifetime_t session = {.started_ms = start, .active_ms = start};
     httpd_handle_t server = demo_ap_start(key);
-    uint32_t touched = wifi_demo_now();
     for (;;) {
+        bool touched;
         if (security_demo_input(input, &touched, false) != JR_INPUT_DIRECTION_NONE) break;
+        const bool activity = atomic_exchange(&s_network_activity, false) || touched;
+        if (jr_security_wifi_expired(&session, wifi_demo_now(), CONFIG_JR_SECURITY_WIFI_IDLE_S * 1000U,
+                                     CONFIG_JR_SECURITY_WIFI_MAX_S * 1000U, activity)) break;
         if (server) {
             portENTER_CRITICAL(&s_join_mux);
             view = (jr_display_security_wifi_t){.phase = s_join.joined ?

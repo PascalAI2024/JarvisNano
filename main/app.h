@@ -622,7 +622,7 @@ bool security_demo_request_pending(void);
 void security_demo_check_request(void);
 void security_demo_boot(void);
 void security_demo_wifi_run(const jr_input_t *input);
-jr_input_direction_t security_demo_input(const jr_input_t *input, uint32_t *last_touch,
+jr_input_direction_t security_demo_input(const jr_input_t *input, bool *touched,
                                          bool allow_next);
 void enter_deep_sleep(const char *why, uint32_t timer_s);
 unsigned power_restore_rtc_timers(uint32_t now_ms);

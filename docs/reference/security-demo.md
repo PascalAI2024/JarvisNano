@@ -16,7 +16,7 @@ The Bluetooth SIG Appearance field can label a phone, earbud or watch. The room 
 
 **[2026-12-22] Join the named demo network deliberately.** Swipe left from the Room. Connect to the label and random key on the glass; then open the local HTTP address shown there. Nano accepts one station and does not supply an internet route or DNS override. The server exposes one read-only page with no form or login. It does not answer another hostname or intercept internet connectivity checks. DHCP hostname and class are optional. Platform/browser and language are what the browser chose to report, not verified fingerprints. Missing values stay missing. Device details clear on disconnect.
 
-**[2026-12-22] Exit without changing setup.** Swipe down to reboot into the normal Nano; the demo also exits after two minutes without touch. Demo data is in RAM, not NVS, logs, a mirror endpoint or a flash core dump. No saved Wi-Fi or provision settings are touched. A new demo AP boot generates a new key.
+**[2026-12-22] Exit without changing setup.** Swipe down from either screen to return to the normal Nano. The Room exits after two minutes without touch. **Join Me** defaults to five minutes idle: a touch, a volunteer joining, or their first local page open restarts that timer. The whole Wi-Fi session ends after 15 minutes by default, even with repeated joins. Both Wi-Fi limits are build settings. Demo data is in RAM, not NVS, logs, a mirror endpoint or a flash core dump. No saved Wi-Fi or provision settings are touched. A new demo AP boot generates a new key.
 
 ---
 

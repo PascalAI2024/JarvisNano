@@ -16,4 +16,20 @@ config JR_SECURITY_WIFI_NAME
         up to 20 uppercase ASCII letters, digits or hyphens so it can
         be entered exactly as shown on the glass.
 
+config JR_SECURITY_WIFI_IDLE_S
+    int "Wi-Fi demo idle timeout (seconds)"
+    range 30 1800
+    default 300
+    help
+        A touch, association, or first local page open refreshes the idle
+        timeout. The session cap below still applies.
+
+config JR_SECURITY_WIFI_MAX_S
+    int "Wi-Fi demo maximum session length (seconds)"
+    range 60 3600
+    default 900
+    help
+        Always end the Wi-Fi demo after this long, including during
+        repeated joins or page opens.
+
 endmenu

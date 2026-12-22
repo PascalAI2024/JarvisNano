@@ -120,6 +120,53 @@ static void only_the_local_read_only_page_is_a_demo_target(void)
     TEST_ASSERT_NULL(strstr(jr_security_http_page(), "<script"));
 }
 
+enum { WIFI_IDLE_MS = 300000, WIFI_MAX_MS = 900000 };
+
+static void wifi_exits_without_activity(void)
+{
+    jr_security_wifi_lifetime_t session = {.started_ms = 1000, .active_ms = 1000};
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, 300999, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+    TEST_ASSERT_TRUE(jr_security_wifi_expired(&session, 301000, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+}
+
+static void wifi_late_join_restarts_idle(void)
+{
+    jr_security_wifi_lifetime_t session = {0};
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, WIFI_IDLE_MS - 1, WIFI_IDLE_MS, WIFI_MAX_MS, true));
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, 2 * WIFI_IDLE_MS - 2, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+    TEST_ASSERT_TRUE(jr_security_wifi_expired(&session, 2 * WIFI_IDLE_MS - 1, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+}
+
+static void wifi_first_page_open_restarts_idle(void)
+{
+    jr_security_wifi_lifetime_t session = {0};
+    /* Associate, then open the page just before the renewed deadline. */
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, 250000, WIFI_IDLE_MS, WIFI_MAX_MS, true));
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, 549999, WIFI_IDLE_MS, WIFI_MAX_MS, true));
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, 849998, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+    TEST_ASSERT_TRUE(jr_security_wifi_expired(&session, 849999, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+}
+
+static void wifi_rejoins_cannot_reset_session_cap(void)
+{
+    jr_security_wifi_lifetime_t session = {0};
+    for (uint32_t t = 60000; t < WIFI_MAX_MS; t += 60000) {
+        TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, t, WIFI_IDLE_MS, WIFI_MAX_MS, true));
+    }
+    TEST_ASSERT_TRUE(jr_security_wifi_expired(&session, WIFI_MAX_MS, WIFI_IDLE_MS, WIFI_MAX_MS, true));
+}
+
+static void wifi_deadlines_survive_clock_wrap(void)
+{
+    const uint32_t start = UINT32_MAX - 1000;
+    jr_security_wifi_lifetime_t session = {.started_ms = start, .active_ms = start};
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, start + 999, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, start + WIFI_IDLE_MS - 10, WIFI_IDLE_MS, WIFI_MAX_MS, true));
+    TEST_ASSERT_FALSE(jr_security_wifi_expired(&session, start + 2 * WIFI_IDLE_MS - 11, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+    TEST_ASSERT_TRUE(jr_security_wifi_expired(&session, start + 2 * WIFI_IDLE_MS - 10, WIFI_IDLE_MS, WIFI_MAX_MS, false));
+    TEST_ASSERT_TRUE(jr_security_wifi_expired(&session, start + WIFI_MAX_MS, WIFI_IDLE_MS, WIFI_MAX_MS, true));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -129,5 +176,10 @@ int main(void)
     RUN_TEST(http_facts_use_bounded_non_nul_terminated_values);
     RUN_TEST(http_ignores_truncated_hostile_and_excess_values);
     RUN_TEST(only_the_local_read_only_page_is_a_demo_target);
+    RUN_TEST(wifi_exits_without_activity);
+    RUN_TEST(wifi_late_join_restarts_idle);
+    RUN_TEST(wifi_first_page_open_restarts_idle);
+    RUN_TEST(wifi_rejoins_cannot_reset_session_cap);
+    RUN_TEST(wifi_deadlines_survive_clock_wrap);
     return UNITY_END();
 }

@@ -32,4 +32,14 @@ jr_security_http_facts_t jr_security_http_facts(const char *ua, size_t ua_len,
 bool jr_security_http_page_target(const char *uri, const char *host, const char *ap_host);
 const char *jr_security_http_page(void);
 
+typedef struct {
+    uint32_t started_ms;
+    uint32_t active_ms;
+} jr_security_wifi_lifetime_t;
+
+/* Initialize both timestamps at session start. Activity is a touch, join or
+ * first page open. The maximum lifetime takes priority over fresh activity. */
+bool jr_security_wifi_expired(jr_security_wifi_lifetime_t *session, uint32_t now,
+                              uint32_t idle_ms, uint32_t max_ms, bool activity);
+
 #endif
