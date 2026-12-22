@@ -53,6 +53,7 @@ static const cfg_field_desc_t s_cfg_fields[JR_CFG_FIELD_COUNT] = {
     /* Pairing tokens are write-only and stored as SHA-256, not plaintext. */
     [JR_CFG_PAIRING_TOKEN]  = {"pairing_token",  JR_CFG_PAIRING_TOKEN_CAP, true},
     [JR_CFG_BOARD_PROJECT]  = {"board_project",  JR_CFG_BOARD_PROJECT_CAP, false},
+    [JR_CFG_JOB_TAGS]       = {"job_tags",       JR_CFG_JOB_TAGS_CAP, false},
 };
 
 static EventGroupHandle_t s_wifi_events;
@@ -196,6 +197,28 @@ esp_err_t jr_cfg_validate(jr_cfg_field_t field, const char *value)
             }
         }
         break;
+    case JR_CFG_JOB_TAGS: {
+        size_t tag_len = 0U;
+        unsigned tags = 1U;
+        for (size_t i = 0; i < len; ++i) {
+            const char ch = value[i];
+            if (ch == ',') {
+                if (tag_len == 0U || ++tags > 4U) {
+                    return ESP_ERR_INVALID_ARG;
+                }
+                tag_len = 0U;
+            } else if (!((ch >= 'a' && ch <= 'z') ||
+                         (ch >= '0' && ch <= '9') ||
+                         ch == '.' || ch == '_' || ch == '-') ||
+                       ++tag_len > 32U) {
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+        if (tag_len == 0U) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        break;
+    }
     default:
         return ESP_ERR_INVALID_ARG;
     }
@@ -315,6 +338,7 @@ static const char *cfg_value(const jr_net_config_t *config, jr_cfg_field_t field
     case JR_CFG_JARVIS_MCP_KEY: return config->jarvis_mcp_key;
     case JR_CFG_PAIRING_TOKEN:  return config->pairing_token;
     case JR_CFG_BOARD_PROJECT:  return config->board_project;
+    case JR_CFG_JOB_TAGS:       return config->job_tags;
     default:                    return NULL;
     }
 }
@@ -332,6 +356,7 @@ static char *cfg_value_mut(jr_net_config_t *config, jr_cfg_field_t field,
     case JR_CFG_JARVIS_MCP_KEY: return config->jarvis_mcp_key;
     case JR_CFG_PAIRING_TOKEN:  return config->pairing_token;
     case JR_CFG_BOARD_PROJECT:  return config->board_project;
+    case JR_CFG_JOB_TAGS:       return config->job_tags;
     default:                    return NULL;
     }
 }

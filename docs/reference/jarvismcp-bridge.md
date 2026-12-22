@@ -244,15 +244,21 @@ The NVS field names are each within ESP-IDF's 15-character key limit:
 
 - `jarvis_mcp_url`
 - `jarvis_mcp_key`
+- `board_project`: the project to queue and watch
+- `job_tags`: optional comma-separated fleet tags, up to four tags and 63
+  characters total. Each tag is 1–32 characters from `a-z`, `0-9`, `.`, `_`,
+  and `-`. The queued item gets these as `skills`; an empty setting omits
+  `skills`.
 
-An empty field is a supported unconfigured state. The device still boots and
+An empty gateway URL or key is a supported unconfigured state. The device still boots and
 returns a structured `not_configured` result to Gemini. Do not interpret a
 successful firmware build as proof that production gateway credentials have
 been provisioned.
 
-After a physical pairing claim, configuration is managed through
-`GET/POST /api/tools/config`. Both methods require the pairing token and
-`X-JarvisNano-Control: 1`. GET exposes only configured and route-kind booleans.
-POST accepts exactly `{url,key}`; the URL must be HTTPS and end in
-`/device/v1/invoke` or `/act`. Two empty strings clear both values. The worker
-reloads the NVS values without returning or logging them.
+After a physical pairing claim, `GET /api/tools/config` reports availability,
+route kind, `project_id`, and `job_tags`. `PUT` (or the existing `POST`) can
+set either or both board settings without sending credentials. To replace the
+gateway credentials, send both `url` and `key`; the URL must be HTTPS and end
+in `/device/v1/invoke` or `/act`. Two empty strings clear the pair. All three
+methods require the pairing token and `X-JarvisNano-Control: 1`. Replies never
+include the URL or key.

@@ -136,6 +136,7 @@ static struct {
     cancel_entry_t cancelled[JR_TOOLS_CANCEL_SLOTS];
     char mcp_url[JR_CFG_MCP_URL_CAP];
     char mcp_key[JR_CFG_MCP_KEY_CAP];
+    char job_tags[JR_CFG_JOB_TAGS_CAP];
 } s_tools = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
 };
@@ -286,7 +287,7 @@ static void publish_result(const jr_tool_result_t *result, jr_tool_result_t *dis
 }
 
 static bool snapshot_config(char *url, size_t url_cap, char *key, size_t key_cap,
-                            uint32_t *out_gen)
+                            uint32_t *out_gen, char *job_tags)
 {
     bool copied;
     uint32_t gen;
@@ -294,6 +295,7 @@ static bool snapshot_config(char *url, size_t url_cap, char *key, size_t key_cap
     copied = copy_bounded(url, url_cap, s_tools.mcp_url) &&
              copy_bounded(key, key_cap, s_tools.mcp_key);
     gen = s_tools.config_gen;
+    if (job_tags != NULL) strcpy(job_tags, s_tools.job_tags);
     taskEXIT_CRITICAL(&s_tools.lock);
     if (out_gen != NULL) {
         *out_gen = gen;
@@ -544,7 +546,10 @@ static jr_tool_status_t post_tool(const owned_job_t *job, char *code,
     char key[JR_CFG_MCP_KEY_CAP] = {0};
     char auth[JR_CFG_MCP_KEY_CAP + 8U] = {0};
     uint32_t cfg_gen = 0U;
-    if (!snapshot_config(url, sizeof(url), key, sizeof(key), &cfg_gen)) {
+    char job_tags[JR_CFG_JOB_TAGS_CAP];
+    _Static_assert(JR_CFG_JOB_TAGS_CAP == JR_TOOLS_JOB_TAGS_CAP, "job tags must fit the program");
+    if (!snapshot_config(url, sizeof(url), key, sizeof(key), &cfg_gen,
+                         spoken ? job_tags : NULL)) {
         secure_zero(key, sizeof(key));
         mcp_client_close();
         return JR_TOOL_STATUS_NOT_CONFIGURED;
@@ -571,7 +576,7 @@ static jr_tool_status_t post_tool(const owned_job_t *job, char *code,
         }
         if (jr_tools_build_spoken_job_code(job->spoken.project_id,
                                           job->spoken.goal, work_item_id,
-                                          code, code_cap) != JR_TOOL_TEMPLATE_OK) {
+                                          job_tags, code, code_cap) != JR_TOOL_TEMPLATE_OK) {
             secure_zero(key, sizeof key);
             return JR_TOOL_STATUS_INTERNAL_ERROR;
         }
@@ -1053,7 +1058,8 @@ static void tools_task(void *arg)
     }
 }
 
-static esp_err_t apply_config(const char *url, const char *key, const char *project_id)
+static esp_err_t apply_config(const char *url, const char *key,
+                              const char *project_id, const char *job_tags)
 {
     char next_url[JR_CFG_MCP_URL_CAP] = {0};
     char next_key[JR_CFG_MCP_KEY_CAP] = {0};
@@ -1066,16 +1072,26 @@ static esp_err_t apply_config(const char *url, const char *key, const char *proj
     if (err == ESP_OK) {
         err = jr_cfg_validate(JR_CFG_JARVIS_MCP_KEY, next_key);
     }
+    if (err == ESP_OK && job_tags != NULL) {
+        err = jr_cfg_validate(JR_CFG_JOB_TAGS, job_tags);
+    }
     if (err != ESP_OK) {
         secure_zero(next_key, sizeof(next_key));
         return err;
     }
     taskENTER_CRITICAL(&s_tools.lock);
-    memcpy(s_tools.mcp_url, next_url, sizeof(next_url));
-    secure_zero(s_tools.mcp_key, sizeof(s_tools.mcp_key));
-    memcpy(s_tools.mcp_key, next_key, sizeof(next_key));
-    if (project_id != NULL) (void)jr_tools_set_board_project(project_id);
-    s_tools.config_gen++;
+    const char *project = project_id && !*project_id ? JR_TOOLS_BOARD_PROJECT_DEFAULT : project_id;
+    if (strcmp(s_tools.mcp_url, next_url) != 0 || strcmp(s_tools.mcp_key, next_key) != 0 ||
+        (project != NULL && strcmp(jr_tools_board_project(), project) != 0)) {
+        memcpy(s_tools.mcp_url, next_url, sizeof next_url);
+        secure_zero(s_tools.mcp_key, sizeof s_tools.mcp_key);
+        memcpy(s_tools.mcp_key, next_key, sizeof next_key);
+        if (project != NULL) (void)jr_tools_set_board_project(project);
+        s_tools.config_gen++;
+    }
+    /* Tags are read at send time. A tags-only update neither drops an already
+     * approved queue entry nor changes a request already being retried. */
+    if (job_tags != NULL) strcpy(s_tools.job_tags, job_tags);
     taskEXIT_CRITICAL(&s_tools.lock);
     secure_zero(next_key, sizeof(next_key));
     return ESP_OK;
@@ -1117,7 +1133,8 @@ esp_err_t jr_tools_init(const jr_tools_config_t *config)
         return ESP_ERR_NO_MEM;
     }
 
-    esp_err_t err = apply_config(url, key, need_stored ? stored.board_project : NULL);
+    esp_err_t err = apply_config(url, key, need_stored ? stored.board_project : NULL,
+                                 need_stored ? stored.job_tags : NULL);
     if (err != ESP_OK) {
         tools_queue_delete(s_tools.jobs);
         tools_queue_delete(s_tools.results);
@@ -1192,7 +1209,7 @@ esp_err_t jr_tools_reload_config(void)
     esp_err_t err = jr_cfg_load(&stored, JR_CFG_VIEW_INTERNAL);
     if (err == ESP_OK) {
         err = apply_config(stored.jarvis_mcp_url, stored.jarvis_mcp_key,
-                           stored.board_project);
+                           stored.board_project, stored.job_tags);
     }
     secure_zero(&stored, sizeof(stored));
     return err;
@@ -1209,7 +1226,7 @@ bool jr_tools_is_configured(void)
 {
     char url[JR_CFG_MCP_URL_CAP];
     char key[JR_CFG_MCP_KEY_CAP];
-    bool configured = snapshot_config(url, sizeof(url), key, sizeof(key), NULL);
+    bool configured = snapshot_config(url, sizeof(url), key, sizeof(key), NULL, NULL);
     secure_zero(key, sizeof(key));
     return configured;
 }

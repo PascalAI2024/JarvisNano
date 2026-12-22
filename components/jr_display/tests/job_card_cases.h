@@ -19,11 +19,11 @@ static void job_widest(char goal[JR_DISPLAY_JOB_GOAL_CAP])
 
 static const jr_display_surface_t job_queued = {
     .kind = JR_DISPLAY_SURFACE_RESULT,
-    .title = "JOB QUEUED", .body = "I will let you know when it is ready.",
+    .title = "JOB QUEUED", .body = "AN AGENT CAN PICK IT UP",
 };
 static const jr_display_surface_t job_failed = {
     .kind = JR_DISPLAY_SURFACE_RESULT,
-    .title = "JOB FAILED", .body = "Could not send the job.",
+    .title = "JOB FAILED", .body = "BOARD DID NOT CONFIRM",
 };
 
 #endif

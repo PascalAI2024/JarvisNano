@@ -281,6 +281,7 @@ static jr_tool_template_status_t json_string_literal(const char *value,
 jr_tool_template_status_t jr_tools_build_spoken_job_code(const char *project_id,
                                                          const char *goal,
                                                          const char *work_item_id,
+                                                         const char *job_tags,
                                                          char *out, size_t out_cap)
 {
     if (!out || !out_cap) return JR_TOOL_TEMPLATE_INVALID_ARGS;
@@ -290,17 +291,24 @@ jr_tool_template_status_t jr_tools_build_spoken_job_code(const char *project_id,
         !board_id_length(work_item_id, JR_TOOLS_WORK_ITEM_ID_CAP)) {
         return JR_TOOL_TEMPLATE_INVALID_ARGS;
     }
-    if (strnlen(goal, JR_TOOLS_SPOKEN_GOAL_CAP) >= JR_TOOLS_SPOKEN_GOAL_CAP) {
+    if (strnlen(goal, JR_TOOLS_SPOKEN_GOAL_CAP) >= JR_TOOLS_SPOKEN_GOAL_CAP ||
+        (job_tags && strnlen(job_tags, JR_TOOLS_JOB_TAGS_CAP) >= JR_TOOLS_JOB_TAGS_CAP)) {
         return JR_TOOL_TEMPLATE_TOO_LARGE;
     }
 
     char *goal_json = NULL;
     const jr_tool_template_status_t status = json_string_literal(goal, &goal_json);
     if (status != JR_TOOL_TEMPLATE_OK) return status;
+    char *tags_json = NULL;
+    if (job_tags && *job_tags &&
+        json_string_literal(job_tags, &tags_json) != JR_TOOL_TEMPLATE_OK) {
+        free(goal_json);
+        return JR_TOOL_TEMPLATE_INTERNAL_ERROR;
+    }
     /* The input, including the identity tuple, stays the same even if a
      * retry crosses midnight. Both ids are fixed before the first POST. */
     const int n = snprintf(out, out_cap,
-        "const g=%s,id=\"%s\",projectId=\"%s\",C=jarvis.coordination;"
+        "const g=%s,id=\"%s\",projectId=\"%s\",t=%s,C=jarvis.coordination;"
         "const unavailable=async()=>{try{"
         "const a=await C.listProjects({includeArchived:true});"
         "if(!Array.isArray(a))return \"unreachable\";"
@@ -308,14 +316,16 @@ jr_tool_template_status_t jr_tools_build_spoken_job_code(const char *project_id,
         "return !p?\"unknown_project\":p.archivedAt||p.lifecycleState===\"archived\"?\"archived_project\":\"\";"
         "}catch(e){return \"unreachable\"}};"
         "const state=await unavailable();if(state)return {state};"
-        "let r;try{r=await C.createWorkItem({projectId,"
+        "const item={projectId,"
         "title:g.match(/^.{1,80}/su)[0],"
         "description:g+\"\\n\\nAsked by voice on the JarvisNano and started by a tap on the device.\","
         "priority:\"normal\",workItemId:id,requestId:id,"
-        "identity:{runtime:\"pi\",agentId:\"jarvisnano\",hostId:\"jarvisnano\",sessionId:id}})}catch(e){}"
+        "identity:{runtime:\"pi\",agentId:\"jarvisnano\",hostId:\"jarvisnano\",sessionId:id}};"
+        "if(t)item.skills=t.split(\",\");let r;try{r=await C.createWorkItem(item)}catch(e){}"
         "return r&&!r.error&&(r.id===id||r.workItemId===id)"
         "?{id,status:\"queued\"}:{state:(await unavailable())||\"not_confirmed\"};",
-        goal_json, work_item_id, project_id);
+        goal_json, work_item_id, project_id, tags_json ? tags_json : "\"\"");
+    free(tags_json);
     free(goal_json);
     if (n < 0 || (size_t)n >= out_cap) {
         out[0] = '\0';

@@ -12,6 +12,7 @@
 #define MALLOC_CAP_8BIT 2
 #define JR_CFG_MCP_URL_CAP 256
 #define JR_CFG_MCP_KEY_CAP 256
+#define JR_CFG_JOB_TAGS_CAP JR_TOOLS_JOB_TAGS_CAP
 #define JR_TOOLS_HTTP_TIMEOUT_MS 35000
 #define JR_TOOLS_HTTP_BODY_CAP  32768U
 #define JR_TOOLS_HTTP_BODY_CAP_FALLBACK 8192U
@@ -35,7 +36,7 @@ static int socket_fixture;
 static esp_http_client_handle_t s_mcp_client;
 static uint32_t s_mcp_client_gen;
 static int64_t s_mcp_client_last_used_us;
-static const char *response, *endpoint;
+static const char *response, *endpoint, *stored_tags = "tag-one,tag-two";
 static char requests[2][4096];
 
 #define CHECK(c) do { ++checks; if (!(c)) { \
@@ -51,11 +52,13 @@ static void note_oversize(const char *tool, const char *args, int64_t h, size_t 
 { (void)tool; (void)args; (void)h; (void)n; (void)cap; (void)r; CHECK(false); }
 static bool response_from_mcp(const char *body, jr_tool_result_t *r)
 { (void)body; (void)r; CHECK(false); return false; }
-static bool snapshot_config(char *url, size_t url_cap, char *key, size_t key_cap, uint32_t *gen)
+static bool snapshot_config(char *url, size_t url_cap, char *key, size_t key_cap,
+                            uint32_t *gen, char *job_tags)
 {
     strlcpy(url, endpoint, url_cap);
     strlcpy(key, "test-only", key_cap);
     *gen = 7;
+    if (job_tags) strcpy(job_tags, stored_tags);
     return true;
 }
 static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *cfg)
@@ -86,6 +89,7 @@ static int64_t esp_http_client_fetch_headers(esp_http_client_handle_t h)
 {
     (void)h;
     CHECK(written > 0); /* Timeout happens after the complete request was sent. */
+    if (attempts <= timeouts) stored_tags = "tag-new";
     return attempts <= timeouts ? -1 : (int64_t)strlen(response);
 }
 static int esp_http_client_get_status_code(esp_http_client_handle_t h)
@@ -121,7 +125,9 @@ int main(void)
     cJSON *request = cJSON_Parse(requests[0]);
     const cJSON *program = cJSON_GetObjectItemCaseSensitive(request, "code");
     CHECK(cJSON_IsString(program) && strstr(program->valuestring, "nano-test-1") &&
-          strstr(program->valuestring, "workItemId:id"));
+          strstr(program->valuestring, "workItemId:id") &&
+          strstr(program->valuestring, "tag-one,tag-two") &&
+          !strstr(program->valuestring, "tag-new"));
     cJSON_Delete(request);
     CHECK(strstr(result.response_json, "nano-test-1"));
 

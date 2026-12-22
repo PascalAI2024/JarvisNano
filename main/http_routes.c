@@ -3556,36 +3556,29 @@ static const char *device_tool_route_kind(const char *url)
     return "none";
 }
 
-static void device_tool_config_snapshot(bool *configured, bool *typed,
-                                        bool *legacy)
-{
-    jr_net_config_t stored = {0};
-    bool ready = atomic_load(&s_tool_diag.worker_ready);
-    bool loaded = jr_cfg_load(&stored, JR_CFG_VIEW_INTERNAL) == ESP_OK;
-    const char *kind = loaded
-        ? device_tool_route_kind(stored.jarvis_mcp_url) : "none";
-    *configured = ready && jr_tools_is_configured();
-    *typed = *configured && strcmp(kind, "typed_device") == 0;
-    *legacy = *configured && strcmp(kind, "legacy_fixed_template") == 0;
-    secure_zero(&stored, sizeof(stored));
-}
-
 static void device_tool_config_reply(httpd_req_t *req)
 {
-    bool configured = false;
-    bool typed = false;
-    bool legacy = false;
-    device_tool_config_snapshot(&configured, &typed, &legacy);
-    const char *kind = typed ? "typed_device" :
-        legacy ? "legacy_fixed_template" : "none";
+    jr_net_config_t stored;
+    bool loaded = jr_cfg_load(&stored, JR_CFG_VIEW_MASKED) == ESP_OK;
+    bool configured = atomic_load(&s_tool_diag.worker_ready) &&
+        jr_tools_is_configured();
+    const char *kind = configured && loaded
+        ? device_tool_route_kind(stored.jarvis_mcp_url) : "none";
+    bool typed = strcmp(kind, "typed_device") == 0;
+    bool legacy = strcmp(kind, "legacy_fixed_template") == 0;
+    const char *tags = loaded && jr_cfg_validate(JR_CFG_JOB_TAGS, stored.job_tags) == ESP_OK
+        ? stored.job_tags : "";
+    char project[JR_TOOLS_BOARD_PROJECT_CAP];
+    jr_tools_copy_board_project(project);
     char body[256];
     int n = snprintf(body, sizeof(body),
         "{\"configured\":%s,\"route_kind\":\"%s\","
         "\"typed_device\":%s,\"legacy_fixed_template\":%s,"
-        "\"project_id\":\"%s\"}",
+        "\"project_id\":\"%s\",\"job_tags\":\"%s\"}",
         configured ? "true" : "false", kind,
         typed ? "true" : "false", legacy ? "true" : "false",
-        jr_tools_board_project());
+        project, tags);
+    secure_zero(&stored, sizeof(stored));
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_send(req, body,
@@ -3599,6 +3592,22 @@ static esp_err_t device_tool_config_get_handler(httpd_req_t *req)
     }
     device_tool_config_reply(req);
     return ESP_OK;
+}
+
+static bool device_tool_config_no_nul(const char *raw, size_t length)
+{
+    /* cJSON exposes C strings: an escaped NUL would hide the suffix from
+     * field-name matching and value validation. Escaped backslashes are OK. */
+    if (memchr(raw, '\0', length) != NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < length; ++i) {
+        if (raw[i] == '\\' && ++i < length &&
+            length - i >= 5U && memcmp(raw + i, "u0000", 5U) == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static esp_err_t device_tool_config_post_handler(httpd_req_t *req)
@@ -3633,41 +3642,33 @@ static esp_err_t device_tool_config_post_handler(httpd_req_t *req)
         received += (size_t)got;
     }
     raw[length] = '\0';
-    cJSON *root = json_depth_within(raw, length, 3U)
+    cJSON *root = device_tool_config_no_nul(raw, length) &&
+        json_depth_within(raw, length, 3U)
         ? cJSON_ParseWithLengthOpts(raw, length + 1U, NULL, true) : NULL;
     secure_zero(raw, TOOL_CONFIG_BODY_CAP);
     heap_caps_free(raw);
 
-    cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "url");
-    cJSON *key = cJSON_GetObjectItemCaseSensitive(root, "key");
-    /* Optional third field: the coordination project the device queues
-     * spoken jobs on. Not a secret; "" restores the default. */
-    cJSON *project = cJSON_GetObjectItemCaseSensitive(root, "project_id");
-    bool valid = cJSON_IsObject(root) && cJSON_IsString(url) &&
-        cJSON_IsString(key) && url->valuestring != NULL &&
-        key->valuestring != NULL &&
-        (project == NULL ||
-         (cJSON_IsString(project) && project->valuestring != NULL));
-    unsigned fields = 0U;
-    bool saw_url = false;
-    bool saw_key = false;
-    bool saw_project = false;
-    for (cJSON *item = valid ? root->child : NULL;
-         item != NULL; item = item->next) {
-        fields++;
-        if (item->string != NULL && strcmp(item->string, "url") == 0 &&
-            !saw_url) saw_url = true;
-        else if (item->string != NULL && strcmp(item->string, "key") == 0 &&
-                 !saw_key) saw_key = true;
-        else if (item->string != NULL &&
-                 strcmp(item->string, "project_id") == 0 && !saw_project)
-            saw_project = true;
+    cJSON *url = NULL;
+    cJSON *key = NULL;
+    cJSON *project = NULL;
+    cJSON *tags = NULL;
+    bool valid = cJSON_IsObject(root);
+    for (cJSON *item = valid ? root->child : NULL; item != NULL; item = item->next) {
+        if (item->string == NULL || !cJSON_IsString(item) || item->valuestring == NULL) {
+            valid = false;
+            continue;
+        }
+        if (strcmp(item->string, "url") == 0 && url == NULL) url = item;
+        else if (strcmp(item->string, "key") == 0 && key == NULL) key = item;
+        else if (strcmp(item->string, "project_id") == 0 && project == NULL) project = item;
+        else if (strcmp(item->string, "job_tags") == 0 && tags == NULL) tags = item;
         else valid = false;
     }
-    valid = valid && fields == (saw_project ? 3U : 2U) && saw_url && saw_key;
+    bool saw_url = url != NULL;
+    valid = valid && saw_url == (key != NULL) && (saw_url || project != NULL || tags != NULL);
 
     jr_net_config_t next = {0};
-    if (valid) {
+    if (valid && saw_url) {
         size_t url_len = strnlen(url->valuestring, sizeof(next.jarvis_mcp_url));
         size_t key_len = strnlen(key->valuestring, sizeof(next.jarvis_mcp_key));
         bool clearing = url_len == 0U && key_len == 0U;
@@ -3676,29 +3677,31 @@ static esp_err_t device_tool_config_post_handler(httpd_req_t *req)
             ((clearing) ||
              (url_len > 8U && key_len >= 32U &&
               strncmp(url->valuestring, "https://", 8U) == 0 &&
-              strcmp(device_tool_route_kind(url->valuestring), "none") != 0));
+              strcmp(device_tool_route_kind(url->valuestring), "none") != 0)) &&
+            jr_cfg_validate(JR_CFG_JARVIS_MCP_URL, url->valuestring) == ESP_OK &&
+            jr_cfg_validate(JR_CFG_JARVIS_MCP_KEY, key->valuestring) == ESP_OK;
         if (valid) {
-            strlcpy(next.jarvis_mcp_url, url->valuestring,
-                    sizeof(next.jarvis_mcp_url));
-            strlcpy(next.jarvis_mcp_key, key->valuestring,
-                    sizeof(next.jarvis_mcp_key));
-            valid = jr_cfg_validate(JR_CFG_JARVIS_MCP_URL,
-                                    next.jarvis_mcp_url) == ESP_OK &&
-                jr_cfg_validate(JR_CFG_JARVIS_MCP_KEY,
-                                next.jarvis_mcp_key) == ESP_OK;
-        }
-        if (valid && saw_project) {
-            valid = strnlen(project->valuestring, sizeof(next.board_project)) <
-                        sizeof(next.board_project) &&
-                    jr_cfg_validate(JR_CFG_BOARD_PROJECT,
-                                    project->valuestring) == ESP_OK;
-            if (valid) {
-                strlcpy(next.board_project, project->valuestring,
-                        sizeof(next.board_project));
-            }
+            memcpy(next.jarvis_mcp_url, url->valuestring, url_len + 1U);
+            memcpy(next.jarvis_mcp_key, key->valuestring, key_len + 1U);
         }
     }
-    if (cJSON_IsString(key) && key->valuestring != NULL) {
+    if (valid && project != NULL) {
+        valid = jr_cfg_validate(JR_CFG_BOARD_PROJECT, project->valuestring) == ESP_OK;
+        if (valid) {
+            strcpy(next.board_project, project->valuestring);
+        }
+    }
+    if (valid && tags != NULL) {
+        valid = jr_cfg_validate(JR_CFG_JOB_TAGS, tags->valuestring) == ESP_OK;
+        if (valid) {
+            strcpy(next.job_tags, tags->valuestring);
+        }
+    }
+    uint32_t mask =
+        (saw_url ? (JR_CFG_F_JARVIS_MCP_URL | JR_CFG_F_JARVIS_MCP_KEY) : 0U) |
+        (project != NULL ? JR_CFG_F_BOARD_PROJECT : 0U) |
+        (tags != NULL ? JR_CFG_F_JOB_TAGS : 0U);
+    if (key != NULL) {
         secure_zero(key->valuestring, strlen(key->valuestring));
     }
     cJSON_Delete(root);
@@ -3711,9 +3714,7 @@ static esp_err_t device_tool_config_post_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
-    esp_err_t applied = jr_cfg_apply(&next,
-        JR_CFG_F_JARVIS_MCP_URL | JR_CFG_F_JARVIS_MCP_KEY |
-        (saw_project ? JR_CFG_F_BOARD_PROJECT : 0U));
+    esp_err_t applied = jr_cfg_apply(&next, mask);
     secure_zero(&next, sizeof(next));
     if (applied == ESP_OK) {
         applied = jr_tools_reload_config();
@@ -7304,6 +7305,8 @@ void start_diag_http(void)
         { .uri = "/api/tools/config", .method = HTTP_GET,
           .handler = device_tool_config_get_handler },
         { .uri = "/api/tools/config", .method = HTTP_POST,
+          .handler = device_tool_config_post_handler },
+        { .uri = "/api/tools/config", .method = HTTP_PUT,
           .handler = device_tool_config_post_handler },
         { .uri = "/api/device/levels", .method = HTTP_GET,
           .handler = device_levels_get_handler },

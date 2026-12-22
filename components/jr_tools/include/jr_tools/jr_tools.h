@@ -170,9 +170,11 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
 
 /* Fixed legacy program for an already approved job, separate from the generic
  * model/diagnostic template vocabulary. goal is validated on the glass. */
+#define JR_TOOLS_JOB_TAGS_CAP 64U
 jr_tool_template_status_t jr_tools_build_spoken_job_code(const char *project_id,
                                                          const char *goal,
                                                          const char *work_item_id,
+                                                         const char *job_tags,
                                                          char *out, size_t out_cap);
 
 /* The typed endpoint uses the same normalization and policy as /act. Returns

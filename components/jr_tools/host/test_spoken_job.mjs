@@ -24,8 +24,8 @@ try {
     "-I../../jr_core/include", "-Istubs", `-I${cjson}`,
     "spoken_job_program.c", "../src/jr_tools_templates.c", `${cjson}/cJSON.c`,
     "-o", executable], { cwd: host });
-  const build = text => new AsyncFunction("jarvis", execFileSync(executable,
-    [projectId, text, id], { encoding: "utf8" }));
+  const build = (text, tags = "") => new AsyncFunction("jarvis", execFileSync(executable,
+    [projectId, text, id, tags], { encoding: "utf8" }));
 
   const calls = [];
   const items = new Map();
@@ -41,6 +41,7 @@ try {
     assert.equal(input.projectId, projectId);
     assert.equal(title, Array.from(goal).slice(0, 80).join(""));
     assert.equal(description, goal + footer);
+    assert.equal(Object.hasOwn(input, "skills"), false);
     if (items.has(workItemId)) return items.get(workItemId);
     const item = { id: workItemId, status: "open" };
     items.set(workItemId, item);
@@ -56,6 +57,11 @@ try {
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0], calls[1]);
   assert.equal(items.size, 1);
+
+  assert.deepEqual(await build(goal, "tag-one,tag-two")(gateway(input => {
+    assert.deepEqual(input.skills, ["tag-one", "tag-two"]);
+    return { id };
+  })), { id, status: "queued" });
 
   // An HTTP 200 with a gateway error or no matching id cannot confirm a job.
   for (const bad of [undefined, { error: "rejected" }, { status: "open" }, { id: "other" }]) {

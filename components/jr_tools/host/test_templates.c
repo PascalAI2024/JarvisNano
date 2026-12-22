@@ -358,11 +358,11 @@ static int test_delegate_task_requires_physical_path(void)
 
     const char *id = "nano-example-001";
     const char *goal = "Compare options";
-    CHECK(jr_tools_build_spoken_job_code("test-board", goal, "id\";x=1",
+    CHECK(jr_tools_build_spoken_job_code("test-board", goal, "id\";x=1", NULL,
                                           g_out, sizeof g_out) ==
               JR_TOOL_TEMPLATE_INVALID_ARGS && g_out[0] == '\0',
           "an invalid work item id cannot change the program");
-    CHECK(jr_tools_build_spoken_job_code("bad\"board", goal, id,
+    CHECK(jr_tools_build_spoken_job_code("bad\"board", goal, id, NULL,
                                           g_out, sizeof g_out) ==
               JR_TOOL_TEMPLATE_INVALID_ARGS && g_out[0] == '\0',
           "an invalid project id cannot change the program");
@@ -370,13 +370,13 @@ static int test_delegate_task_requires_physical_path(void)
     char too_long[JR_TOOLS_SPOKEN_GOAL_CAP + 1U];
     memset(too_long, 'g', sizeof too_long - 1U);
     too_long[sizeof too_long - 1U] = '\0';
-    CHECK(jr_tools_build_spoken_job_code("test-board", too_long, id,
+    CHECK(jr_tools_build_spoken_job_code("test-board", too_long, id, NULL,
                                           g_out, sizeof g_out) ==
               JR_TOOL_TEMPLATE_TOO_LARGE && g_out[0] == '\0',
           "an oversized job is refused instead of being clipped");
 
     char tiny[8];
-    CHECK(jr_tools_build_spoken_job_code("test-board", goal, id, tiny, sizeof tiny) ==
+    CHECK(jr_tools_build_spoken_job_code("test-board", goal, id, NULL, tiny, sizeof tiny) ==
               JR_TOOL_TEMPLATE_TOO_LARGE && tiny[0] == '\0',
           "a clipped program is never sent");
     return 0;

@@ -1,0 +1,367 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <assert.h>
+#include <ctype.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "jr_net/jr_net.h"
+
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_ARG 1
+#define ESP_ERR_INVALID_SIZE 2
+#define ESP_ERR_NVS_NOT_FOUND 3
+#define ESP_ERR_NOT_SUPPORTED 4
+#define JR_NET_NS "app"
+#define JR_PAIR_HASH_KEY "pair_token_h"
+#define JR_LEGACY_GEMINI_KEY "gemini_api_key"
+
+static unsigned checks;
+#define CHECK(expr) do { \
+    ++checks; \
+    if (!(expr)) { \
+        fprintf(stderr, "line %d: %s\n", __LINE__, #expr); \
+        exit(1); \
+    } \
+} while (0)
+
+typedef enum { NVS_READONLY, NVS_READWRITE } nvs_handle_t;
+static char persisted[JR_CFG_FIELD_COUNT][JR_CFG_MCP_KEY_CAP];
+static char staged[JR_CFG_FIELD_COUNT][JR_CFG_MCP_KEY_CAP];
+static unsigned commits, writes, reloads;
+
+static esp_err_t nvs_open(const char *ns, nvs_handle_t mode, nvs_handle_t *handle)
+{
+    assert(strcmp(ns, JR_NET_NS) == 0);
+    *handle = mode;
+    if (mode == NVS_READWRITE) memcpy(staged, persisted, sizeof(staged));
+    return ESP_OK;
+}
+
+static void nvs_close(nvs_handle_t handle) { (void)handle; }
+
+static int slot(const char *key)
+{
+    for (int i = 0; i < JR_CFG_FIELD_COUNT; ++i) {
+        if (strcmp(key, jr_cfg_field_name((jr_cfg_field_t)i)) == 0) return i;
+    }
+    return -1;
+}
+
+static esp_err_t nvs_get_str(nvs_handle_t handle, const char *key, char *out,
+                             size_t *len)
+{
+    int i = slot(key);
+    assert(handle == NVS_READONLY);
+    if (i < 0 || persisted[i][0] == '\0') return ESP_ERR_NVS_NOT_FOUND;
+    size_t need = strlen(persisted[i]) + 1U;
+    if (out != NULL) {
+        if (*len < need) return ESP_ERR_INVALID_SIZE;
+        memcpy(out, persisted[i], need);
+    }
+    *len = need;
+    return ESP_OK;
+}
+
+static esp_err_t nvs_set_str(nvs_handle_t handle, const char *key, const char *value)
+{
+    int i = slot(key);
+    assert(handle == NVS_READWRITE && i >= 0 && strlen(value) < sizeof(staged[i]));
+    strcpy(staged[i], value);
+    ++writes;
+    return ESP_OK;
+}
+
+static esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
+{
+    int i = slot(key);
+    assert(handle == NVS_READWRITE);
+    ++writes;
+    if (i < 0 || staged[i][0] == '\0') return ESP_ERR_NVS_NOT_FOUND;
+    staged[i][0] = '\0';
+    return ESP_OK;
+}
+
+static esp_err_t nvs_commit(nvs_handle_t handle)
+{
+    assert(handle == NVS_READWRITE);
+    memcpy(persisted, staged, sizeof(persisted));
+    ++commits;
+    return ESP_OK;
+}
+
+static int mbedtls_sha256(const unsigned char *data, size_t len,
+                          unsigned char *out, int sha224)
+{
+    (void)data; (void)len; (void)out; (void)sha224;
+    abort(); /* This route never writes pairing settings. */
+}
+
+__PRODUCTION_STORAGE__
+
+#define HTTPD_400_BAD_REQUEST 400
+#define MALLOC_CAP_SPIRAM 1U
+#define MALLOC_CAP_8BIT 2U
+
+enum { HTTP_GET, HTTP_POST, HTTP_PUT };
+typedef struct {
+    const char *uri, *token, *intent, *payload;
+    size_t content_len, cursor;
+    int method, status;
+    bool no_store;
+    char response[512];
+} httpd_req_t;
+
+typedef struct {
+    const char *uri;
+    int method;
+    esp_err_t (*handler)(httpd_req_t *);
+} httpd_uri_t;
+
+static struct {
+    atomic_bool worker_ready, consent_active;
+} s_tool_diag = { .worker_ready = true };
+static jr_net_config_t live;
+
+static esp_err_t jr_tools_reload_config(void)
+{
+    ++reloads;
+    return jr_cfg_load(&live, JR_CFG_VIEW_INTERNAL);
+}
+
+static bool jr_tools_is_configured(void)
+{
+    return live.jarvis_mcp_url[0] && live.jarvis_mcp_key[0];
+}
+
+#define JR_TOOLS_BOARD_PROJECT_CAP JR_CFG_BOARD_PROJECT_CAP
+static void jr_tools_copy_board_project(char out[JR_TOOLS_BOARD_PROJECT_CAP])
+{
+    strcpy(out, live.board_project[0] ? live.board_project : "fixture-default");
+}
+
+esp_err_t jr_net_pairing_token_verify(const char *token, bool *matches)
+{
+    *matches = strcmp(token, "fixture-token") == 0;
+    return ESP_OK;
+}
+
+static bool http_needs_boost(bool get, const char *uri)
+{
+    (void)get; (void)uri;
+    return false;
+}
+
+static void http_note_activity(void) {}
+
+static const char *header(httpd_req_t *req, const char *name)
+{
+    if (strcmp(name, "X-JarvisNano-Token") == 0) return req->token;
+    if (strcmp(name, "X-JarvisNano-Control") == 0) return req->intent;
+    abort();
+}
+
+static size_t httpd_req_get_hdr_value_len(httpd_req_t *req, const char *name)
+{
+    const char *value = header(req, name);
+    return value ? strlen(value) : 0U;
+}
+
+static esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *req, const char *name,
+                                            char *out, size_t cap)
+{
+    const char *value = header(req, name);
+    if (value == NULL || strlen(value) >= cap) return ESP_FAIL;
+    strcpy(out, value);
+    return ESP_OK;
+}
+
+static void httpd_resp_set_type(httpd_req_t *req, const char *type)
+{
+    (void)req; (void)type;
+}
+
+static void httpd_resp_set_hdr(httpd_req_t *req, const char *key, const char *value)
+{
+    req->no_store = strcmp(key, "Cache-Control") == 0 && strcmp(value, "no-store") == 0;
+}
+
+static void httpd_resp_set_status(httpd_req_t *req, const char *status)
+{
+    req->status = atoi(status);
+}
+
+static void httpd_resp_send(httpd_req_t *req, const char *value, int len)
+{
+    assert(len >= 0 && (size_t)len < sizeof(req->response));
+    memcpy(req->response, value, (size_t)len);
+    req->response[len] = '\0';
+}
+
+static void httpd_resp_sendstr(httpd_req_t *req, const char *value)
+{
+    httpd_resp_send(req, value, (int)strlen(value));
+}
+
+static void httpd_resp_send_err(httpd_req_t *req, int status, const char *value)
+{
+    req->status = status;
+    httpd_resp_sendstr(req, value);
+}
+
+static void *heap_caps_malloc(size_t size, unsigned caps)
+{
+    (void)caps;
+    return malloc(size);
+}
+
+#define heap_caps_free free
+
+static int httpd_req_recv(httpd_req_t *req, char *buf, size_t len)
+{
+    if (len > 7U) len = 7U;
+    memcpy(buf, req->payload + req->cursor, len);
+    req->cursor += len;
+    return (int)len;
+}
+
+__PRODUCTION_HANDLER__
+
+static httpd_req_t request(int method, const char *body, const char *token,
+                           const char *intent)
+{
+    httpd_req_t req = {
+        .uri = "/api/tools/config", .method = method, .token = token,
+        .intent = intent, .payload = body, .content_len = body ? strlen(body) : 0U,
+        .status = 200,
+    };
+    for (size_t i = 0; i < sizeof(registered) / sizeof(registered[0]); ++i) {
+        if (method == registered[i].method && strcmp(req.uri, registered[i].uri) == 0) {
+            CHECK(registered[i].handler(&req) == ESP_OK);
+            return req;
+        }
+    }
+    req.status = 404;
+    return req;
+}
+
+static httpd_req_t paired(int method, const char *body)
+{
+    return request(method, body, "fixture-token", "1");
+}
+
+static void check_response(httpd_req_t req, const char *project, const char *tags,
+                           const char *kind)
+{
+    CHECK(req.status == 200 && req.no_store);
+    cJSON *json = cJSON_Parse(req.response);
+    CHECK(cJSON_IsObject(json));
+    const char *actual_project = cJSON_GetStringValue(cJSON_GetObjectItem(json, "project_id"));
+    const char *actual_tags = cJSON_GetStringValue(cJSON_GetObjectItem(json, "job_tags"));
+    const char *actual_kind = cJSON_GetStringValue(cJSON_GetObjectItem(json, "route_kind"));
+    CHECK(actual_project && strcmp(actual_project, project) == 0);
+    CHECK(actual_tags && strcmp(actual_tags, tags) == 0);
+    CHECK(actual_kind && strcmp(actual_kind, kind) == 0);
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(json, "configured")) == (strcmp(kind, "none") != 0));
+    CHECK(cJSON_GetObjectItem(json, "key") == NULL && cJSON_GetObjectItem(json, "url") == NULL);
+    CHECK(strstr(req.response, "fixture.invalid") == NULL && strstr(req.response, "fixture-key") == NULL);
+    cJSON_Delete(json);
+}
+
+static void check_credentials(const char *url, const char *key)
+{
+    jr_net_config_t reloaded;
+    CHECK(jr_cfg_load(&reloaded, JR_CFG_VIEW_INTERNAL) == ESP_OK);
+    CHECK(strcmp(reloaded.jarvis_mcp_url, url) == 0);
+    CHECK(strcmp(reloaded.jarvis_mcp_key, key) == 0);
+    CHECK(strcmp(live.jarvis_mcp_url, url) == 0);
+    CHECK(strcmp(live.jarvis_mcp_key, key) == 0);
+}
+
+int main(void)
+{
+    const char *project = "fixture-board01234567890123456789012345678901234";
+    const char *tags = "abcdefghijklmnopqrstuvwxyz012345,abcdefghijklmnopqrstuvwxyz0._-";
+    const char *first_url = "https://fixture.invalid/device/v1/invoke";
+    const char *first_key = "fixture-key-012345678901234567890123456789";
+    char body[768];
+    CHECK(strlen(project) == JR_CFG_BOARD_PROJECT_CAP - 1U);
+    CHECK(strlen(tags) == JR_CFG_JOB_TAGS_CAP - 1U);
+    check_response(paired(HTTP_GET, NULL), "fixture-default", "", "none");
+    CHECK(request(HTTP_PUT, "{\"job_tags\":\"tag-one\"}", NULL, "1").status == 401);
+    CHECK(request(HTTP_POST, "{\"job_tags\":\"tag-one\"}", "fixture-token", NULL).status == 403);
+    CHECK(writes == 0 && commits == 0 && reloads == 0);
+
+    snprintf(body, sizeof(body), "{\"url\":\"%s\",\"key\":\"%s\",\"project_id\":\"initial-board\"}",
+             first_url, first_key);
+    check_response(paired(HTTP_POST, body), "initial-board", "", "typed_device");
+    snprintf(body, sizeof(body), "{\"project_id\":\"%s\"}", project);
+    httpd_req_t project_reply = paired(HTTP_PUT, body);
+    check_credentials(first_url, first_key);
+    check_response(project_reply, project, "", "typed_device");
+    snprintf(body, sizeof(body), "{\"job_tags\":\"%s\"}", tags);
+    check_response(paired(HTTP_PUT, body), project, tags, "typed_device");
+    check_credentials(first_url, first_key);
+    check_response(paired(HTTP_GET, NULL), project, tags, "typed_device");
+    char stored_tags[JR_CFG_JOB_TAGS_CAP];
+    CHECK(jr_cfg_get_str("job_tags", stored_tags, sizeof(stored_tags)) == ESP_OK);
+    CHECK(strcmp(stored_tags, tags) == 0);
+    CHECK(jr_cfg_get(JR_CFG_JOB_TAGS, stored_tags, sizeof(stored_tags), JR_CFG_VIEW_MASKED) == ESP_OK);
+    CHECK(strcmp(stored_tags, tags) == 0);
+
+    static const char *const invalid[] = {
+        "uppercase-A", "tag one", "tag-one, tag-two", "tag\\t-one", "tag\\\"one",
+        "abcdefghijklmnopqrstuvwxyz0123456", "tag-one,b,c,d,e", ",tag-one", "tag-one,",
+        "tag-one,,tag-two", "tag-one\\u0000suffix", "tag-\\u00e9",
+        "abcdefghijklmnopqrstuvwxyz012345,abcdefghijklmnopqrstuvwxyz01234",
+    };
+    unsigned previous_commits = commits, previous_writes = writes, previous_reloads = reloads;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        snprintf(body, sizeof(body), "{\"project_id\":\"must-not-change\",\"job_tags\":\"%s\"}", invalid[i]);
+        CHECK(paired(HTTP_PUT, body).status == 422);
+        check_response(paired(HTTP_GET, NULL), project, tags, "typed_device");
+    }
+    CHECK(paired(HTTP_PUT, "{\"url\":\"https://fixture.invalid/act\",\"job_tags\":\"tag-one\"}").status == 422);
+    CHECK(paired(HTTP_POST, "{\"key\":\"\",\"project_id\":\"must-not-change\"}").status == 422);
+    CHECK(paired(HTTP_POST, "{\"url\":\"https://fixture.invalid/act\",\"key\":\"\"}").status == 422);
+    CHECK(paired(HTTP_POST, "{\"url\":\"https://fixture.invalid/act\",\"key\":\"invalid key with internal spaces 000000\"}").status == 422);
+    CHECK(paired(HTTP_PUT, "{\"url\":\"\",\"key\":\"fixture-key-012345678901234567890123456789\"}").status == 422);
+    CHECK(paired(HTTP_PUT, "{\"job_tags\":null}").status == 422);
+    CHECK(paired(HTTP_PUT, "{\"job_tags\":\"tag-one\",\"job_tags\":\"tag-two\"}").status == 422);
+    CHECK(paired(HTTP_PUT, "{\"job_tags\":\"tag-one\",\"unknown\":\"\"}").status == 422);
+    CHECK(paired(HTTP_PUT, "{}").status == 422);
+    jr_net_config_t bad = { .board_project = "must-not-change", .job_tags = "not allowed" };
+    CHECK(jr_cfg_apply(&bad, JR_CFG_F_BOARD_PROJECT | JR_CFG_F_JOB_TAGS) != ESP_OK);
+    CHECK(commits == previous_commits && writes == previous_writes && reloads == previous_reloads);
+    check_credentials(first_url, first_key);
+    check_response(paired(HTTP_GET, NULL), project, tags, "typed_device");
+    memset(&live, 0, sizeof(live));
+    CHECK(jr_tools_reload_config() == ESP_OK);
+    check_response(paired(HTTP_GET, NULL), project, tags, "typed_device");
+    check_credentials(first_url, first_key);
+
+    check_response(paired(HTTP_PUT, "{\"project_id\":\"other-board\",\"job_tags\":\"tag-one,tag-two,b,c\"}"),
+                   "other-board", "tag-one,tag-two,b,c", "typed_device");
+    check_credentials(first_url, first_key);
+    char second_url[JR_CFG_MCP_URL_CAP], second_key[JR_CFG_MCP_KEY_CAP];
+    memset(second_url, 'a', sizeof(second_url));
+    memcpy(second_url, "https://fixture.invalid/", sizeof("https://fixture.invalid/") - 1U);
+    memcpy(second_url + sizeof(second_url) - sizeof("/act"), "/act", sizeof("/act"));
+    memset(second_key, 'k', sizeof(second_key) - 1U);
+    second_key[sizeof(second_key) - 1U] = '\0';
+    snprintf(body, sizeof(body), "{\"url\":\"%s\",\"key\":\"%s\",\"project_id\":\"%s\",\"job_tags\":\"%s\"}",
+             second_url, second_key, project, tags);
+    check_response(paired(HTTP_PUT, body), project, tags, "legacy_fixed_template");
+    check_credentials(second_url, second_key);
+    check_response(paired(HTTP_POST, "{\"url\":\"\",\"key\":\"\"}"), project, tags, "none");
+    check_credentials("", "");
+    check_response(paired(HTTP_PUT, "{\"project_id\":\"\",\"job_tags\":\"\"}"), "fixture-default", "", "none");
+    memset(&live, 0, sizeof(live));
+    CHECK(jr_tools_reload_config() == ESP_OK);
+    check_response(paired(HTTP_GET, NULL), "fixture-default", "", "none");
+    printf("tools config passed (%u checks)\n", checks);
+    return 0;
+}

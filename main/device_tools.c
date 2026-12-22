@@ -2566,7 +2566,7 @@ typedef struct {
 
 static const spoken_job_notice_t kJobQueued = {
     "JOB QUEUED", "AN AGENT CAN PICK IT UP",
-    "Tell Sir the job is queued, but an agent has not started it yet."
+    "Tell Sir the board confirmed the job was queued."
 };
 static const spoken_job_notice_t kJobFailed = {
     "JOB FAILED", "BOARD DID NOT CONFIRM",

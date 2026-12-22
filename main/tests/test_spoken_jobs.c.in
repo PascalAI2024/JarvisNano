@@ -333,6 +333,17 @@ int main(void)
 
     reset();
     app.orch.phase = JR_ST_LISTENING;
+    device_spoken_job_result(&app, &queued);
+    CHECK(said && strstr(said, "confirmed the job was queued"));
+
+    reset();
+    app.orch.session.session_gen = 6;
+    device_spoken_job_result(&app, &queued);
+    device_job_notice_tick(1200);
+    CHECK(!said && showing && !strcmp(s_brain_surface.view.title, "JOB QUEUED"));
+
+    reset();
+    app.orch.session.session_gen = 5;
     const jr_tool_result_t failed = { .status = JR_TOOL_STATUS_NETWORK_ERROR, .session_gen = 5 };
     device_spoken_job_result(&app, &failed);
     device_job_notice_tick(1200);
