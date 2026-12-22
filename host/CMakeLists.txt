@@ -124,6 +124,15 @@ target_link_libraries(jr_render_cues PRIVATE m)
 enable_testing()
 add_test(NAME jr_host_tests COMMAND jr_host_tests)
 
+add_executable(jr_security_room_tests
+    test_security_room.c
+    unity/unity.c
+    ${REPO_ROOT}/components/jr_core/src/security_room.c)
+target_include_directories(jr_security_room_tests PRIVATE
+    unity ${REPO_ROOT}/components/jr_core/include)
+target_compile_options(jr_security_room_tests PRIVATE -Wall -Wextra)
+add_test(NAME jr_security_room_tests COMMAND jr_security_room_tests)
+
 # Display suite rides the same ctest run as its own binary — no include paths
 # leak between the trees (the jr_display tests drifted silently behind an API
 # change on 2026-08-27 precisely because they lived outside this run).
