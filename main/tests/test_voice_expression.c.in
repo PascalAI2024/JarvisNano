@@ -176,15 +176,26 @@ static void setup(bool automatic)
     cJSON *root = cJSON_Parse(wire);
     const cJSON *tools = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "setup"), "tools");
     const cJSON *fns = cJSON_GetObjectItem(cJSON_GetArrayItem(tools, 0), "functionDeclarations");
-    CHECK(cJSON_GetArraySize(fns) == 25 + (gateway ? 6 : 0) + automatic);
-    const cJSON *fn = NULL, *expr = NULL;
+    CHECK(cJSON_GetArraySize(fns) == 25 + (gateway ? 7 : 0) + automatic);
+    const cJSON *fn = NULL, *expr = NULL, *lookup = NULL;
     bool consult = false;
     cJSON_ArrayForEach(fn, fns) {
         const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(fn, "name"));
         if (!strcmp(name, "show_expression")) { CHECK(!expr); expr = fn; }
         if (!strcmp(name, "second_opinion")) consult = true;
+        if (!strcmp(name, "look_up")) { CHECK(!lookup); lookup = fn; }
     }
     CHECK(expr && consult == automatic);
+    CHECK((lookup != NULL) == gateway);
+    if (lookup) {
+        const cJSON *schema = cJSON_GetObjectItem(lookup, "parameters");
+        const cJSON *fields = cJSON_GetObjectItem(schema, "properties");
+        const cJSON *need = cJSON_GetObjectItem(schema, "required");
+        const cJSON *question = cJSON_GetObjectItem(fields, "question");
+        CHECK(cJSON_GetArraySize(fields) == 1 && cJSON_GetArraySize(need) == 1);
+        CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(question, "type")), "string"));
+        CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(need, 0)), "question"));
+    }
     const cJSON *params = cJSON_GetObjectItem(expr, "parameters");
     const cJSON *required = cJSON_GetObjectItem(params, "required");
     CHECK(cJSON_GetArraySize(required) == 1);

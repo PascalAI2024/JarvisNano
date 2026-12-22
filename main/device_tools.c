@@ -595,6 +595,7 @@ void activity_note_tool(const char *tool_name, const char *args_json)
         else if (strcmp(tool_name, "current_time") == 0) kind = "TIME";
         else if (strcmp(tool_name, "weather_here") == 0) kind = "WEATHER";
         else if (strcmp(tool_name, "ask_user") == 0) kind = "ASK";
+        else if (strcmp(tool_name, "look_up") == 0) kind = "LOOKUP";
         else if (strcmp(tool_name, "search_tools") == 0) kind = "SEARCH";
         else if (strcmp(tool_name, "delegate_task") == 0) kind = "DELEGATE";
         else if (strcmp(tool_name, "delegated_tasks") == 0) kind = "TASKS";

@@ -64,6 +64,19 @@ class GeneratedProgram(unittest.TestCase):
         self.assertLessEqual(worst, code_cap)
         self.assertGreater(len(program), 1000)
 
+    def test_lookup_program_and_largest_question_fit(self):
+        start, stop = TEMPLATES_C.index(gen.LOOKUP_BEGIN), TEMPLATES_C.index(gen.LOOKUP_END)
+        self.assertEqual(TEMPLATES_C[start:stop + len(gen.LOOKUP_END)], gen.lookup_block())
+        _, args_cap, code_cap = gen.caps()
+        program = gen.compact(gen.LOOKUP_SRC).replace("__QUESTION__", "")
+        # Parsing/reprinting may expand a JSON string to escape controls. Bound
+        # independently of the argument envelope: six bytes per input byte.
+        worst = len(program.encode("utf-8")) + 2 + 6 * 255 + 1
+        self.assertLessEqual(worst, code_cap)
+        self.assertGreater(args_cap, 255)
+        self.assertIn(f"length>{gen.budget()}", program)
+        print(f"look_up program worst case: {worst}/{code_cap} bytes including NUL")
+
     def test_a_program_that_cannot_fit_is_refused(self):
         response_cap, args_cap, _ = gen.caps()
         with mock.patch.object(gen, "caps", return_value=(response_cap, args_cap, 3000)):
@@ -85,6 +98,15 @@ class GeneratedProgram(unittest.TestCase):
 
 
 class Wording(unittest.TestCase):
+    def test_live_facts_route_directly_to_lookup(self):
+        lookup = declaration("look_up")
+        self.assertIn("before search_tools or execute_tool", lookup)
+        self.assertIn("On error say you found nothing without retrying", lookup)
+        self.assertIn("one sharper lookup", lookup)
+        for tool in ("search_tools", "execute_tool"):
+            self.assertIn("look_up", declaration(tool))
+        self.assertNotIn("websearch", declaration("execute_tool"))
+
     def test_board_questions_go_to_delegated_tasks(self):
         execute = declaration("execute_tool")
         self.assertIn("delegated_tasks", execute)
@@ -101,7 +123,7 @@ class Probe(unittest.TestCase):
         templates, allow, deny, exec_js = probe.load_firmware()
         self.assertEqual(sorted(templates), sorted([
             "recall_memory", "remember", "current_time", "weather_glance",
-            "search_tools", "delegate_task", "delegated_tasks", "board_poll"]))
+            "look_up", "search_tools", "delegate_task", "delegated_tasks", "board_poll"]))
         self.assertIn("websearch", allow)
         self.assertIn("delete", deny)
         self.assertTrue(templates["delegated_tasks"]["board"])
@@ -121,6 +143,10 @@ class Probe(unittest.TestCase):
         self.assertTrue(program.startswith('const PJ="jarvisnano-desk";'))
         program, _, _ = probe.build_code("current_time")
         self.assertIn('"America/New_York"', program)
+        program, _, _ = probe.build_code("look_up", '{"question":"Any scores?"}')
+        self.assertTrue(program.startswith('const q="Any scores?";'))
+        with self.assertRaises(probe.Refused):
+            probe.build_code("look_up", '{"question":" \\t\\n"}')
 
     def test_execute_tool_matches_the_firmware_policy(self):
         args = json.dumps({"tool": "websearch", "args_json": '{"query":"x y"}'})

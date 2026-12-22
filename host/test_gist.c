@@ -76,7 +76,8 @@ static void test_tool_plain_describe_standard_tools(void)
         { "show_expression",  "SHOWING",      "EXPRESSION",     "ON DEVICE", true  },
         { "show_gist",        "PINNING",      "SUMMARY",        "ON DEVICE", true  },
         { "aquarium",         "UPDATING",     "NANO REEF",      "ON DEVICE", true  },
-        /* 6 gateway tools */
+        /* 7 gateway tools */
+        { "look_up",          "LOOKING UP",   "LIVE FACTS",     "GATEWAY",   false },
         { "search_tools",     "FINDING",      "TOOL",           "GATEWAY",   false },
         { "execute_tool",     "CHECKING",     "THE WEB",        "GATEWAY",   false },
         { "recall_memory",    "CHECKING",     "MEMORY",         "GATEWAY",   false },
@@ -86,7 +87,7 @@ static void test_tool_plain_describe_standard_tools(void)
     };
 
     const size_t n = sizeof(kAll) / sizeof(kAll[0]);
-    TEST_ASSERT_EQUAL_UINT(31u, (unsigned)n);
+    TEST_ASSERT_EQUAL_UINT(32u, (unsigned)n);
 
     unsigned local_count = 0u;
     unsigned gateway_count = 0u;
@@ -116,7 +117,7 @@ static void test_tool_plain_describe_standard_tools(void)
         }
     }
     TEST_ASSERT_EQUAL_UINT(25u, local_count);
-    TEST_ASSERT_EQUAL_UINT(6u, gateway_count);
+    TEST_ASSERT_EQUAL_UINT(7u, gateway_count);
 }
 
 static void test_tool_plain_describe_fallbacks_and_null(void)

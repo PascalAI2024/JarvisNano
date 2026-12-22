@@ -109,12 +109,23 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
         .arg_desc = NULL,
     },
     {
+        .name = "look_up",
+        .description =
+            "First choice for live web facts: news, sports, scores, prices, hours, "
+            "people or events. Answer from the newest relevant search results in a "
+            "sentence or two; don't read the list. If results don't answer, make "
+            "one sharper lookup, then say you couldn't find it. On error say you "
+            "found nothing without retrying. Use before search_tools or execute_tool.",
+        .arg_name = "question",
+        .arg_desc =
+            "Full question in plain words, up to 255 UTF-8 bytes. Name the team, "
+            "league, place or date; if Sir was vague, pick the most likely meaning.",
+    },
+    {
         .name = "search_tools",
         .description =
-            "Find a Jarvis capability by describing it: web search, weather, "
-            "Wikipedia, crypto and stock prices, exchange rates, news, "
-            "translation, research papers, memory. Returns tool names with "
-            "their parameters, in order, for execute_tool.",
+            "Find a specialized Jarvis capability by describing it. Returns tool "
+            "names and parameter order for execute_tool. For live web facts use look_up.",
         .arg_name = "query",
         .arg_desc =
             "A concise description of the capability needed.",
@@ -122,8 +133,7 @@ const jr_gemini_fn_decl_t s_device_tool_fns[] = {
     {
         .name = "execute_tool",
         .description =
-            "Run one Jarvis capability. Common tools need no search first: "
-            "websearch {\"query\"} for anything on the live web or in the news; "
+            "Run one Jarvis capability. Use look_up for live web facts. Known methods: "
             "weather {\"latitude\",\"longitude\"} (Fort Lauderdale is 26.12, "
             "-80.14); wiki {\"query\"}; crypto {\"coin\",\"currency\"}; "
             "stocks.quote {\"symbols\"}; time {\"timezone\"}. For Sir's own "
@@ -632,6 +642,7 @@ static const char s_device_tool_labels[][13] = {
     "REMEMBER",     /* remember       */
     "TIME",         /* current_time   */
     "WEATHER",      /* weather_here   */
+    "LOOK UP",      /* look_up        */
     "SEARCH",       /* search_tools   */
     "EXECUTE",      /* execute_tool   */
     "VOLUME",       /* set_volume     */

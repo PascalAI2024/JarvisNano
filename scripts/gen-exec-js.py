@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Generate JR_TOOLS_EXEC_JS in components/jr_tools/src/jr_tools_templates.c.
+"""Generate the exec and look_up programs in jr_tools_templates.c.
 
-The source is components/jr_tools/js/exec_tool.js. This script strips its
-full-line comments and indentation, joins the lines, turns __PATH__ and
-__ARGS__ into the two %s of the snprintf in jr_tools_build_code, turns
-__BUDGET__ into the byte budget derived below, and rewrites the block between
-the BEGIN/END GENERATED markers. Never hand-edit the escaped C line.
+Programs live in components/jr_tools/js. This script compacts them, sets their
+device response budget, and writes the C strings around the literal argument
+placeholders. Never hand-edit the escaped C lines.
 
     python3 scripts/gen-exec-js.py            rewrite the C file
     python3 scripts/gen-exec-js.py --check    exit 1 when the C file is stale
 """
+import json
 import re
 import sys
 from pathlib import Path
@@ -22,6 +21,9 @@ TOOLS_C = ROOT / "components/jr_tools/src/jr_tools.c"
 
 BEGIN = "/* BEGIN GENERATED: scripts/gen-exec-js.py from components/jr_tools/js/exec_tool.js */"
 END = "/* END GENERATED */"
+LOOKUP_SRC = ROOT / "components/jr_tools/js/look_up.js"
+LOOKUP_BEGIN = "/* BEGIN LOOK_UP GENERATED: scripts/gen-exec-js.py */"
+LOOKUP_END = "/* END LOOK_UP GENERATED */"
 
 # jr_tools.c wraps the program's return value as {"result":<value>} and prints
 # it into jr_tool_result_t.response_json (JR_TOOLS_RESPONSE_CAP, NUL included).
@@ -54,17 +56,21 @@ def budget():
     return response_cap - ENVELOPE - SLACK
 
 
-def program():
-    """The program text with two %s left in it, exactly what snprintf gets."""
+def compact(src):
     lines = []
-    for raw in SRC.read_text(encoding="utf-8").splitlines():
+    for raw in src.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if line and not line.startswith("//"):
             lines.append(line)
     text = "".join(lines)
     if "//" in text:
         sys.exit("gen-exec-js: '//' left in the program (a trailing comment?)")
-    text = text.replace("__BUDGET__", str(budget()))
+    return text.replace("__BUDGET__", str(budget()))
+
+
+def program():
+    """The program text with two %s left in it, exactly what snprintf gets."""
+    text = compact(SRC)
     for token in ("__PATH__", "__ARGS__"):
         if text.count(token) != 1:
             sys.exit("gen-exec-js: %s must appear exactly once" % token)
@@ -84,12 +90,31 @@ def block():
     return "%s\n#define JR_TOOLS_EXEC_JS \\\n    \"%s\"\n%s" % (BEGIN, escaped, END)
 
 
+def lookup_block():
+    text = compact(LOOKUP_SRC)
+    token = "__QUESTION__"
+    if text.count(token) != 1:
+        sys.exit("gen-exec-js: look_up needs exactly one question literal")
+    prefix, suffix = text.split(token)
+    return (
+        f'{LOOKUP_BEGIN}\n'
+        f'    {{"look_up", "question", 255U, false,\n'
+        f'     {json.dumps(prefix)}, {json.dumps(suffix)}, false}},\n'
+        f'    {LOOKUP_END}'
+    )
+
+
+def replace_block(current, begin, end, block_text):
+    start, stop = current.find(begin), current.find(end)
+    if start < 0 or stop < start:
+        sys.exit("gen-exec-js: missing generated block in %s" % DEST)
+    return current[:start] + block_text + current[stop + len(end):]
+
+
 def main():
     current = DEST.read_text(encoding="utf-8")
-    start, stop = current.find(BEGIN), current.find(END)
-    if start < 0 or stop < start:
-        sys.exit("gen-exec-js: BEGIN/END GENERATED markers not found in %s" % DEST)
-    updated = current[:start] + block() + current[stop + len(END):]
+    updated = replace_block(current, BEGIN, END, block())
+    updated = replace_block(updated, LOOKUP_BEGIN, LOOKUP_END, lookup_block())
     if "--check" in sys.argv[1:]:
         if updated != current:
             print("gen-exec-js: jr_tools_templates.c is stale; run scripts/gen-exec-js.py")
@@ -98,7 +123,8 @@ def main():
               % (len(program()), budget()))
         return 0
     if updated != current:
-        DEST.write_text(updated, encoding="utf-8", newline="\n")
+        with DEST.open("w", encoding="utf-8", newline="\n") as out:
+            out.write(updated)
     print("gen-exec-js: program %d B, budget %d B%s"
           % (len(program()), budget(), "" if updated != current else " (unchanged)"))
     return 0

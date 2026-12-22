@@ -340,7 +340,7 @@ static void test_utt_every_answering_frame_still_clears_the_run(void)
 static void test_tools_gateway_classification(void)
 {
     static const char *const kGateway[] = {
-        "recall_memory", "remember", "search_tools", "execute_tool",
+        "recall_memory", "remember", "look_up", "search_tools", "execute_tool",
         "delegate_task", "delegated_tasks",
     };
     static const char *const kLocal[] = {
@@ -464,6 +464,7 @@ static void test_instruction_with_a_gateway_is_the_old_one_plus_weather(void)
     TEST_ASSERT_NOT_NULL(strstr(buf, "aquarium"));
     TEST_ASSERT_NOT_NULL(strstr(buf, "show_expression"));
     TEST_ASSERT_NOT_NULL(strstr(buf, "screen=tour"));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "For current facts use look_up"));
     /* The board is delegated_tasks; execute_tool is for a method search_tools
      * found. The model once reached for execute_tool to read the board. */
     TEST_ASSERT_NOT_NULL(strstr(buf, "alone answers anything about the board"));
@@ -492,6 +493,7 @@ static const jr_gemini_fn_decl_t kCatalog[] = {
     { .name = "remember", .description = "d", .arg_name = "note", .arg_desc = "n" },
     { .name = "current_time", .description = "d" },
     { .name = "weather_here", .description = "d" },
+    { .name = "look_up", .description = "d", .arg_name = "question", .arg_desc = "q" },
     { .name = "search_tools", .description = "d", .arg_name = "query", .arg_desc = "q" },
     { .name = "execute_tool", .description = "d" },
     { .name = "set_volume", .description = "d" },
@@ -556,7 +558,7 @@ static void test_setup_with_a_usable_gateway_declares_every_tool(void)
     declared_names(setup, names, sizeof names);
     free(setup);
     TEST_ASSERT_EQUAL_STRING(
-        "recall_memory,remember,current_time,weather_here,search_tools,"
+        "recall_memory,remember,current_time,weather_here,look_up,search_tools,"
         "execute_tool,set_volume,set_brightness,delegate_task,"
         "delegated_tasks,ask_user,set_timer,cancel_timer,list_timers,"
         "set_glass,device_status,start_focus,stopwatch,add_note,list_notes,"

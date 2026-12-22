@@ -96,6 +96,10 @@ static const template_desc_t s_templates[] = {
      "return {t:c.temperature,f:c.feelsLike,"
      "h:c.humidity,c:String(c.condition||\"\"),ws:c.windSpeed,hi:d.tempMax,"
      "lo:d.tempMin,r:d.precipitation,dc:String(d.condition||\"\"),...x}", "", false},
+    /* BEGIN LOOK_UP GENERATED: scripts/gen-exec-js.py */
+    {"look_up", "question", 255U, false,
+     "const q=", ";const day=new Date().toLocaleDateString(\"en-US\",{timeZone:\"America/New_York\",weekday:\"long\",year:\"numeric\",month:\"long\",day:\"numeric\"});const clean=(x,n)=>String(x||\"\").replace(/[#*_`>|]+/g,\"\").replace(/\\s+/g,\" \").trim().slice(0,n).replace(/[\\uD800-\\uDBFF]$/,\"\");let timer;const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve([]),8000)});const search=async text=>{try {const r=await jarvis.websearch(text);return Array.isArray(r?.results)?r.results:[];} catch (_) {return []}};let plain,dated;try {[plain,dated]=await Promise.all([Promise.race([search(q),timeout]),Promise.race([search(q+\" \"+day.replace(/^\\w+, /,\"\")),timeout])]);} finally {clearTimeout(timer)}const seen=new Set(),results=[];for(let i=0;i<8 && results.length<7;i++)for(const list of [plain,dated]){const h=list[i],key=h&&(h.link||h.title);if(!key||seen.has(key)||results.length===7)continue;const text=clean(h.snippet,300);if(!text)continue;seen.add(key);results.push({title:clean(h.title,70),text,date:clean(h.date,14)});}if(!results.length)return {error:\"nothing found; say so, do not guess\"};const body={today:day,results},encoder=new TextEncoder();while(encoder.encode(JSON.stringify(body)).length>2996)results.pop();return body;", false},
+    /* END LOOK_UP GENERATED */
     /* PROJECTED, not raw: three raw matches were 4-5 KB against a 3 KB
      * device budget and were cut mid-JSON, so Gemini read a broken answer.
      * Eight matches projected to {tool, what, params} are ~1.6 KB, and the
@@ -538,6 +542,11 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
             cJSON_Delete(args);
             return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
         }
+    }
+
+    if (strcmp(desc->name, "look_up") == 0 && value[strspn(value, " \t\r\n\v\f")] == '\0') {
+        cJSON_Delete(args);
+        return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
     }
 
     size_t value_len = strnlen(value, desc->max_len + 1U);

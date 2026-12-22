@@ -122,6 +122,23 @@ DENY, cancellation, or the 15-second timeout resolves it. Other control-intent
 routes return `423 Locked`, and Brain inbox attempts return `409 Conflict`, so
 remote surfaces cannot replace or dismiss the physical write prompt.
 
+## General web lookup
+
+Use `look_up(question)` for current facts. The fixed gateway program runs
+the original question and the same question with today's Eastern date in
+parallel; it returns deduplicated snippets and dates, not a generated answer.
+Each search shares an eight-second deadline so a slow source cannot hide a
+fast one. The model answers from the results, can refine the question once
+if the results are inconclusive, and stops on an empty result. See
+`components/jr_tools/js/look_up.js` for projection and
+`components/jr_tools/host/test_lookup.mjs` for the stubbed gateway checks.
+
+`execute_tool` is still for specialized Jarvis capabilities. Its documented
+string form, object form, omitted arguments, and inline arguments all go
+through the same device policy; `args_json` and inline fields cannot be mixed.
+Refusals log field types but no values and tell the model what to correct.
+An identical refusal in the same turn tells the model to stop retrying.
+
 ## A result larger than the device (2026-11-10)
 
 **What happened.** The first voice session on the live gateway ended its first

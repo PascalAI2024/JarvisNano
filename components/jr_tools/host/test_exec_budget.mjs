@@ -204,3 +204,6 @@ const call = (value) => run(["test", "get"], {}, svc(value));
 }
 
 console.log("exec budget tests passed (" + checks + " checks)");
+
+// Also run the fixed lookup program through the existing CI entry point.
+await import("./test_lookup.mjs");

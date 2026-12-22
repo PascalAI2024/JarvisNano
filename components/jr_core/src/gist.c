@@ -48,7 +48,8 @@ static const tool_plain_entry_t kToolPlainTable[] = {
     { "show_gist",        "PINNING",      "SUMMARY",        true  },
     { "second_opinion",   "THINKING",     "SECOND PASS",    false },
     { "aquarium",         "UPDATING",     "NANO REEF",      true  },
-    /* 6 gateway tools */
+    /* Gateway tools */
+    { "look_up",          "LOOKING UP",   "LIVE FACTS",     false },
     { "search_tools",     "FINDING",      "TOOL",           false },
     { "execute_tool",     "CHECKING",     "THE WEB",        false },
     { "recall_memory",    "CHECKING",     "MEMORY",         false },

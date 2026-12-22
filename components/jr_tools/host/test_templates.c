@@ -92,6 +92,40 @@ static int test_fixed_templates(void)
     return 0;
 }
 
+static int test_lookup_question(void)
+{
+    const char *question = "Who said \"on air\"? \\ \xf0\x9f\x8e\x99\nAnd when?";
+    cJSON *arg = cJSON_CreateObject();
+    cJSON_AddStringToObject(arg, "question", question);
+    char *args = cJSON_PrintUnformatted(arg);
+    CHECK(args && build("look_up", args) == JR_TOOL_TEMPLATE_OK, "plain question builds");
+    free(args);
+    cJSON_Delete(arg);
+
+    const char *after = NULL;
+    CHECK(starts(g_out, "const q="), "question is a data literal");
+    cJSON *literal = cJSON_ParseWithOpts(g_out + strlen("const q="), &after, false);
+    CHECK(cJSON_IsString(literal) && strcmp(literal->valuestring, question) == 0 &&
+          after && *after == ';', "quotes, backslash, emoji and newline survive as data");
+    cJSON_Delete(literal);
+
+    static const char *const empty[] = {"{}", "{\"question\":\"\"}", "{\"question\":\" \\n\\t\"}"};
+    for (size_t i = 0; i < sizeof empty / sizeof empty[0]; ++i) {
+        CHECK(build("look_up", empty[i]) != JR_TOOL_TEMPLATE_OK &&
+              g_rejection == JR_TOOL_REJECT_BAD_VALUE, "empty or missing lookup question is refused");
+    }
+    char text[257], json[280];
+    memset(text, 'q', sizeof text - 1);
+    text[sizeof text - 1] = '\0';
+    snprintf(json, sizeof json, "{\"question\":\"%.255s\"}", text);
+    CHECK(build("look_up", json) == JR_TOOL_TEMPLATE_OK, "255-byte question fits");
+    snprintf(json, sizeof json, "{\"question\":\"%s\"}", text);
+    CHECK(build("look_up", json) != JR_TOOL_TEMPLATE_OK &&
+          g_rejection == JR_TOOL_REJECT_TOO_LONG, "256 bytes is too long, not malformed");
+    puts("look_up questions: quoted UTF-8 round-trip, missing/empty/blank refused, 255/256 byte boundary");
+    return 0;
+}
+
 static int test_execute_tool_policy(void)
 {
     CHECK(build("execute_tool",
@@ -568,7 +602,8 @@ int main(void)
     CHECK(!jr_tools_build_request_id(0U, 7U, 1U, "call-1", request_id, sizeof request_id),
           "a zero nonce is refused");
 
-    if (test_consult() || test_fixed_templates() || test_execute_tool_policy() ||
+    if (test_consult() || test_fixed_templates() || test_lookup_question() ||
+        test_execute_tool_policy() ||
         test_execute_equivalent_shapes() || test_execute_policy_by_shape() ||
         test_execute_refusal_details() || test_invalid_arguments() ||
         test_delegate_task_is_one_work_item() || test_delegated_tasks_and_poll_are_projected() ||

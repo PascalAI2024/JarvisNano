@@ -47,7 +47,8 @@ def define(path, name):
 
 # ---- reading the firmware's own tables out of the C source -----------------
 
-_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "0": "\0"}
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "v": "\v", "f": "\f",
+            "\\": "\\", '"': '"', "'": "'", "0": "\0"}
 
 
 def tokens(text):
@@ -252,8 +253,10 @@ def build_code(tool, args_json="{}", project="jarvisnano-desk"):
             return prelude + t["prefix"] + t["suffix"], tool, None
         else:
             raise Refused("invalid_args")
-    if len(value.encode("utf-8")) > t["max_len"]:
+    if tool == "look_up" and not value.strip(" \t\r\n\v\f"):
         raise Refused("invalid_args")
+    if len(value.encode("utf-8")) > t["max_len"]:
+        raise Refused("args_too_long" if tool == "look_up" else "invalid_args")
     program = prelude + t["prefix"] + json_literal(value) + t["suffix"]
     if len(program) >= code_cap:
         raise Refused("too_large")
