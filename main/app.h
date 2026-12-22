@@ -178,6 +178,7 @@ typedef struct {
 
     /* resume handle bookkeeping (goAway/setupComplete) */
     uint32_t      last_resumable_token;
+    uint32_t      tool_turn;
     uint64_t      last_wire_rx_ms;
 
     bool          capturing;

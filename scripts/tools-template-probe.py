@@ -184,28 +184,44 @@ def json_literal(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+POLICY_REFUSAL = 'return {error:"that tool is not permitted from the device"}'
+
+
+class Arguments(dict):
+    def __init__(self, fields):
+        super().__init__(fields)
+        self.duplicate = len(fields) != len(self)
+
+
 def build_code(tool, args_json="{}", project="jarvisnano-desk"):
     templates, allow, deny, exec_js = load_firmware()
     code_cap = define(TOOLS_C, "JR_TOOLS_CODE_CAP")
     args_cap = define(HEADER, "JR_TOOLS_ARGS_CAP")
     text = args_json if args_json else "{}"
+    if len(text.encode("utf-8")) >= args_cap:
+        raise Refused("args_too_long")
     try:
-        args = json.loads(text)
+        args = json.loads(text, object_pairs_hook=Arguments)
     except ValueError:
         raise Refused("invalid_args")
     if tool == "execute_tool":
-        if (not isinstance(args, dict) or set(args) != {"tool", "args_json"}
-                or not isinstance(args["tool"], str)
-                or not isinstance(args["args_json"], str)):
+        if (not isinstance(args, Arguments) or args.duplicate
+                or not isinstance(args.get("tool"), str)
+                or ("args_json" in args and len(args) != 2)):
             raise Refused("invalid_args")
-        target = args["tool"]
-        if (not 0 < len(target) < NAME_CAP
-                or not re.fullmatch(r"[A-Za-z0-9._-]+", target)):
+        target = args.pop("tool")
+        if len(target.encode("utf-8")) >= NAME_CAP:
+            raise Refused("args_too_long")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", target):
             raise Refused("invalid_args")
-        try:
-            nested = json.loads(args["args_json"])
-        except ValueError:
-            raise Refused("invalid_args")
+        nested = args.pop("args_json", args)
+        if nested is None or nested == "":
+            nested = {}
+        elif isinstance(nested, str):
+            try:
+                nested = json.loads(nested)
+            except ValueError:
+                raise Refused("invalid_args")
         if not isinstance(nested, dict):
             raise Refused("invalid_args")
         ok = any(target == a or target.startswith(a + ".") for a in allow)
@@ -213,7 +229,7 @@ def build_code(tool, args_json="{}", project="jarvisnano-desk"):
         if ok and any(last.lower().startswith(d) for d in deny):
             ok = False
         if not ok:
-            return 'return {error:"that tool is not permitted from the device"}', target, nested
+            return POLICY_REFUSAL, target, nested
         program = exec_js.replace("%s", "\0", 2)
         program = (program.replace("\0", json_literal(target.split(".")), 1)
                    .replace("\0", json_literal(nested), 1))
@@ -223,9 +239,7 @@ def build_code(tool, args_json="{}", project="jarvisnano-desk"):
     t = templates.get(tool)
     if t is None:
         raise Refused("unknown_tool")
-    if len(text) >= args_cap:
-        raise Refused("too_large")
-    if not isinstance(args, dict) or any(k != t["arg"] for k in args):
+    if not isinstance(args, Arguments) or args.duplicate or any(k != t["arg"] for k in args):
         raise Refused("invalid_args")
     value = args.get(t["arg"])
     if t["arg"] in args and not isinstance(value, str):
@@ -249,6 +263,8 @@ def build_code(tool, args_json="{}", project="jarvisnano-desk"):
 def build_request(tool, args_json, url, project="jarvisnano-desk"):
     """The POST body jr_tools.c would send to `url`."""
     program, target, nested = build_code(tool, args_json, project)
+    if tool == "execute_tool" and program == POLICY_REFUSAL:
+        raise Refused("unknown_tool")
     if "/device/v1/invoke" in url:
         if tool == "execute_tool":
             body = {"tool": target, "args": nested}

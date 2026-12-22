@@ -84,8 +84,10 @@ typedef struct {
     uint32_t call_id;
     char call_id_text[JR_TOOLS_CALL_ID_TEXT_CAP];
     char name[JR_TOOLS_NAME_CAP];
-    char args_json[JR_TOOLS_ARGS_CAP];
+    char args_json[JR_TOOLS_ARGS_CAP]; /* redacted shape when oversize_key is set */
+    uint64_t oversize_key;
     uint32_t session_gen;
+    uint32_t turn;
     bool physical_confirmed;
     bool (*consult_allowed)(void);
 } owned_job_t;
@@ -411,38 +413,14 @@ static char *build_request_body(const char *url, const char *tool_name,
         return NULL;
     }
     if (is_typed_device_endpoint(url)) {
-        cJSON *args = cJSON_Parse(args_json != NULL ? args_json : "{}");
+        cJSON *args = strcmp(tool_name, "execute_tool") == 0
+            ? jr_tools_execute_args(args_json)
+            : cJSON_Parse(args_json != NULL ? args_json : "{}");
         if (!cJSON_IsObject(args) ||
             !cJSON_AddStringToObject(request, "tool", tool_name)) {
             cJSON_Delete(args);
             cJSON_Delete(request);
             return NULL;
-        }
-        if (strcmp(tool_name, "execute_tool") == 0) {
-            cJSON *target = cJSON_GetObjectItemCaseSensitive(args, "tool");
-            cJSON *nested_text =
-                cJSON_GetObjectItemCaseSensitive(args, "args_json");
-            cJSON *nested = cJSON_IsString(nested_text) &&
-                    nested_text->valuestring != NULL
-                ? cJSON_Parse(nested_text->valuestring) : NULL;
-            cJSON *translated = cJSON_CreateObject();
-            bool translated_ok = cJSON_IsString(target) &&
-                target->valuestring != NULL && cJSON_IsObject(nested) &&
-                translated != NULL &&
-                cJSON_AddStringToObject(translated, "tool",
-                                       target->valuestring);
-            if (translated_ok) {
-                cJSON_AddItemToObject(translated, "args", nested);
-                nested = NULL;
-            }
-            cJSON_Delete(nested);
-            cJSON_Delete(args);
-            args = translated;
-            if (!translated_ok) {
-                cJSON_Delete(args);
-                cJSON_Delete(request);
-                return NULL;
-            }
         }
         cJSON_AddItemToObject(request, "args", args);
         if (physical_confirmed) {
@@ -874,7 +852,32 @@ done:
     }
 }
 
-static void execute_job(worker_storage_t *worker)
+static void reject_job(worker_storage_t *worker, jr_tool_refusals_t *refusals,
+                       jr_tool_rejection_t reason)
+{
+    const owned_job_t *job = &worker->job;
+    jr_tool_result_t *result = &worker->result;
+    const char *line = job->args_json;
+    if (!job->oversize_key) {
+        jr_tools_describe_rejection(worker->code, sizeof worker->code, job->name,
+                                    job->args_json, reason);
+        line = worker->code;
+    }
+    const char *code = reason == JR_TOOL_REJECT_NOT_PERMITTED ? "unknown_tool"
+                     : reason == JR_TOOL_REJECT_TOO_LONG ? "args_too_long" : "invalid_args";
+    result->status = reason == JR_TOOL_REJECT_NOT_PERMITTED
+        ? JR_TOOL_STATUS_UNKNOWN_TOOL : JR_TOOL_STATUS_INVALID_ARGS;
+    const uint64_t key = job->oversize_key ? job->oversize_key
+        : jr_tools_call_key(job->name, job->args_json);
+    const bool repeated = jr_tools_refusal_seen(refusals, job->session_gen, job->turn, key);
+    const char *message = jr_tools_rejection_message(reason, repeated);
+    (void)snprintf(result->response_json, sizeof result->response_json,
+                   "{\"error\":{\"code\":\"%s\",\"message\":\"%s\",\"retryable\":%s}}",
+                   code, message, repeated ? "false" : "true");
+    ESP_LOGW(TAG, "%s", line);
+}
+
+static void execute_job(worker_storage_t *worker, jr_tool_refusals_t *refusals)
 {
     owned_job_t *job = &worker->job;
     jr_tool_result_t *result = &worker->result;
@@ -886,27 +889,36 @@ static void execute_job(worker_storage_t *worker)
         set_error_json(result, JR_TOOL_STATUS_CANCELLED);
         return;
     }
+    if (job->oversize_key) {
+        reject_job(worker, refusals, JR_TOOL_REJECT_TOO_LONG);
+        return;
+    }
     if (strcmp(job->name, "second_opinion") == 0) {
+        record_target(job->name, job->args_json);
         execute_consult(job, result);
         return;
     }
     if (strcmp(job->name, JR_WEATHER_JOB_NAME) == 0) {
+        record_target(job->name, job->args_json);
         settle_job(job, result, fetch_weather(result));
         return;
     }
 
+    jr_tool_rejection_t rejection;
     jr_tool_template_status_t template_status =
-        jr_tools_build_code(job->name, job->args_json, worker->code, sizeof(worker->code));
-    if (template_status != JR_TOOL_TEMPLATE_OK) {
-        set_error_json(result,
-                       template_status == JR_TOOL_TEMPLATE_UNKNOWN_TOOL
-                           ? JR_TOOL_STATUS_UNKNOWN_TOOL
-                           : (template_status == JR_TOOL_TEMPLATE_INVALID_ARGS ||
-                              template_status == JR_TOOL_TEMPLATE_TOO_LARGE)
-                                 ? JR_TOOL_STATUS_INVALID_ARGS
-                                 : JR_TOOL_STATUS_INTERNAL_ERROR);
+        jr_tools_build_code(job->name, job->args_json, worker->code,
+                            sizeof worker->code, &rejection);
+    if (rejection != JR_TOOL_REJECT_NONE) {
+        reject_job(worker, refusals, rejection);
         return;
     }
+    if (template_status != JR_TOOL_TEMPLATE_OK) {
+        set_error_json(result, template_status == JR_TOOL_TEMPLATE_UNKNOWN_TOOL
+                                    ? JR_TOOL_STATUS_UNKNOWN_TOOL
+                                    : JR_TOOL_STATUS_INTERNAL_ERROR);
+        return;
+    }
+    record_target(job->name, job->args_json);
 
     char request_id[JR_TOOLS_REQUEST_ID_CAP] = {0};
     if (job->physical_confirmed &&
@@ -931,6 +943,7 @@ static void tools_task(void *arg)
     worker_storage_t *worker = arg;
     owned_job_t *job = &worker->job;
     jr_tool_result_t *result = &worker->result;
+    jr_tool_refusals_t refusals = {0};
     for (;;) {
         const TickType_t wait = (s_mcp_client != NULL)
                                     ? pdMS_TO_TICKS(JR_TOOLS_IDLE_POLL_MS)
@@ -941,13 +954,13 @@ static void tools_task(void *arg)
         }
         init_result(job, result);
         int64_t started_us = esp_timer_get_time();
-        record_target(job->name, job->args_json);
-        execute_job(worker);
+        execute_job(worker, &refusals);
         int64_t elapsed_us = esp_timer_get_time() - started_us;
         result->duration_ms = elapsed_us > 0 ? (uint32_t)(elapsed_us / 1000) : 0U;
         publish_result(result, &worker->discarded);
-        const char *safe_name = result->status == JR_TOOL_STATUS_UNKNOWN_TOOL
-                                    ? "unknown" : job->name;
+        const char *safe_name = result->status == JR_TOOL_STATUS_UNKNOWN_TOOL ||
+                                result->status == JR_TOOL_STATUS_INVALID_ARGS
+                                    ? "refused" : job->name;
         ESP_LOGI(TAG, "tool=%s status=%s duration_ms=%lu http_status=%d",
                  safe_name, jr_tools_status_name(result->status),
                  (unsigned long)result->duration_ms, result->http_status);
@@ -1125,16 +1138,22 @@ esp_err_t jr_tools_submit(const jr_tool_job_t *job)
     owned_job_t owned = {
         .call_id = job->call_id,
         .session_gen = job->session_gen,
+        .turn = job->turn,
         .physical_confirmed = job->physical_confirmed,
         .consult_allowed = job->consult_allowed,
     };
     const char *id_text = job->call_id_text ? job->call_id_text : "";
     const char *args = (job->args_json && job->args_json[0]) ? job->args_json : "{}";
     if (!copy_bounded(owned.call_id_text, sizeof(owned.call_id_text), id_text) ||
-        !copy_bounded(owned.name, sizeof(owned.name), job->name) ||
-        !copy_bounded(owned.args_json, sizeof(owned.args_json), args)) {
+        !copy_bounded(owned.name, sizeof(owned.name), job->name)) {
         secure_zero(&owned, sizeof(owned));
         return ESP_ERR_INVALID_SIZE;
+    }
+    if (args[0] == JR_TOOLS_CLIPPED_ARGS[0] ||
+        !copy_bounded(owned.args_json, sizeof owned.args_json, args)) {
+        owned.oversize_key = jr_tools_call_key(job->name, args);
+        jr_tools_describe_rejection(owned.args_json, sizeof owned.args_json,
+                                    job->name, args, JR_TOOL_REJECT_TOO_LONG);
     }
     BaseType_t queued = xQueueSend(s_tools.jobs, &owned, 0);
     secure_zero(&owned, sizeof(owned));

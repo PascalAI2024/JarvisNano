@@ -52,6 +52,7 @@ typedef struct {
     const char *name;
     const char *args_json;    /* JSON object; NULL is normalized to {}. */
     uint32_t session_gen;
+    uint32_t turn;           /* Voice reply epoch, scoped to session_gen. */
     /* Set only after an on-device physical approval. This is carried outside
      * model-provided args so Gemini cannot forge a confirmation field. */
     bool physical_confirmed;
@@ -131,9 +132,44 @@ typedef enum {
     JR_TOOL_TEMPLATE_INTERNAL_ERROR,
 } jr_tool_template_status_t;
 
+typedef enum {
+    JR_TOOL_REJECT_NONE = 0,
+    JR_TOOL_REJECT_BAD_JSON,
+    JR_TOOL_REJECT_NO_NAME,
+    JR_TOOL_REJECT_BAD_NAME,
+    JR_TOOL_REJECT_NOT_OBJECT,
+    JR_TOOL_REJECT_UNEXPECTED_FIELD,
+    JR_TOOL_REJECT_TOO_LONG,
+    JR_TOOL_REJECT_NOT_PERMITTED,
+    JR_TOOL_REJECT_BAD_VALUE,
+} jr_tool_rejection_t;
+
+/* An internal, non-JSON marker for args discarded by the voice inbox. */
+#define JR_TOOLS_CLIPPED_ARGS "!"
+
 jr_tool_template_status_t jr_tools_build_code(const char *name,
-                                               const char *args_json,
-                                               char *out, size_t out_cap);
+                                              const char *args_json,
+                                              char *out, size_t out_cap,
+                                              jr_tool_rejection_t *rejection);
+
+/* The typed endpoint uses the same normalization and policy as /act. Returns
+ * an owned {"tool": ..., "args": {...}} object, or NULL on rejection. */
+struct cJSON;
+struct cJSON *jr_tools_execute_args(const char *args_json);
+
+const char *jr_tools_rejection_message(jr_tool_rejection_t reason, bool repeated);
+void jr_tools_describe_rejection(char *out, size_t cap, const char *name,
+                                 const char *args_json, jr_tool_rejection_t reason);
+
+typedef struct {
+    uint32_t session_gen;
+    uint32_t turn;
+    unsigned next;
+    uint64_t keys[16];
+} jr_tool_refusals_t;
+uint64_t jr_tools_call_key(const char *name, const char *args_json);
+bool jr_tools_refusal_seen(jr_tool_refusals_t *refusals, uint32_t session_gen,
+                            uint32_t turn, uint64_t key);
 
 /* The coordination project the board templates (delegate_task,
  * delegated_tasks, board_poll) address. Not a secret. NULL or "" restores

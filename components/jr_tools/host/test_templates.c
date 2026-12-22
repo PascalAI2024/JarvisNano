@@ -34,11 +34,12 @@ int project_tests(int *checks);
     } while (0)
 
 static char g_out[4096];   /* JR_TOOLS_CODE_CAP: board_poll alone is ~3 KB */
+static jr_tool_rejection_t g_rejection;
 
 static jr_tool_template_status_t build(const char *name, const char *args)
 {
     memset(g_out, 0, sizeof g_out);
-    return jr_tools_build_code(name, args, g_out, sizeof g_out);
+    return jr_tools_build_code(name, args, g_out, sizeof g_out, &g_rejection);
 }
 
 static int starts(const char *s, const char *prefix)
@@ -128,6 +129,130 @@ static int test_execute_tool_policy(void)
     return 0;
 }
 
+static int test_execute_equivalent_shapes(void)
+{
+    static const char *const args[][2] = {
+        {"{\"tool\":\"websearch\",\"args_json\":\"{\\\"query\\\":\\\"scores\\\"}\"}",
+         "{\"tool\":\"websearch\",\"args_json\":\"{\\\"query\\\":\\\"scores\\\"}\"}"},
+        {"{\"tool\":\"websearch\",\"args_json\":{\"query\":\"scores\"}}",
+         "{\"tool\":\"websearch\",\"args_json\":\"{\\\"query\\\":\\\"scores\\\"}\"}"},
+        {"{\"tool\":\"websearch\",\"query\":\"scores\"}",
+         "{\"tool\":\"websearch\",\"args_json\":\"{\\\"query\\\":\\\"scores\\\"}\"}"},
+        {"{\"tool\":\"websearch\"}", "{\"tool\":\"websearch\",\"args_json\":\"{}\"}"},
+        {"{\"tool\":\"websearch\",\"args_json\":null}", "{\"tool\":\"websearch\",\"args_json\":\"{}\"}"},
+        {"{\"tool\":\"websearch\",\"args_json\":\"\"}", "{\"tool\":\"websearch\",\"args_json\":\"{}\"}"},
+    };
+    for (size_t i = 0; i < sizeof args / sizeof args[0]; ++i) {
+        CHECK(build("execute_tool", args[i][1]) == JR_TOOL_TEMPLATE_OK, "reference call");
+        char correct[sizeof g_out];
+        strcpy(correct, g_out);
+        CHECK(build("execute_tool", args[i][0]) == JR_TOOL_TEMPLATE_OK &&
+              g_rejection == JR_TOOL_REJECT_NONE &&
+              strcmp(correct, g_out) == 0, "shape builds the same executable call");
+        cJSON *actual = jr_tools_execute_args(args[i][0]);
+        cJSON *expected = jr_tools_execute_args(args[i][1]);
+        CHECK(actual && expected && cJSON_Compare(actual, expected, true),
+              "typed route gets the same arguments");
+        cJSON_Delete(actual);
+        cJSON_Delete(expected);
+    }
+    return 0;
+}
+
+static int test_execute_policy_by_shape(void)
+{
+    static const char *const shapes[] = {
+        "{\"tool\":\"%s\",\"args_json\":\"{}\"}",
+        "{\"tool\":\"%s\",\"args_json\":{}}",
+        "{\"tool\":\"%s\",\"query\":\"scores\"}",
+        "{\"tool\":\"%s\"}",
+        "{\"tool\":\"%s\",\"args_json\":null}",
+        "{\"tool\":\"%s\",\"args_json\":\"\"}",
+    };
+    static const char *const targets[] = {"dokploy.project.all", "coordination.deleteWorkItem", "websearch;value"};
+    char json[160];
+    for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; ++i) {
+        for (size_t j = 0; j < sizeof targets / sizeof targets[0]; ++j) {
+            snprintf(json, sizeof json, shapes[i], targets[j]);
+            build("execute_tool", json);
+            CHECK(g_rejection == (j == 2 ? JR_TOOL_REJECT_BAD_NAME : JR_TOOL_REJECT_NOT_PERMITTED),
+                  "normalization does not bypass name/policy checks");
+            CHECK(jr_tools_execute_args(json) == NULL, "typed route refuses the same name");
+        }
+    }
+    static const char *const arrays[] = {
+        "{\"tool\":\"websearch\",\"args_json\":\"[]\"}",
+        "{\"tool\":\"websearch\",\"args_json\":[]}",
+        "[{\"tool\":\"websearch\",\"query\":\"scores\"}]",
+        "[{\"tool\":\"websearch\"}]",
+        "[{\"tool\":\"websearch\",\"args_json\":null}]",
+        "[{\"tool\":\"websearch\",\"args_json\":\"\"}]",
+    };
+    for (size_t i = 0; i < sizeof arrays / sizeof arrays[0]; ++i) {
+        CHECK(build("execute_tool", arrays[i]) == JR_TOOL_TEMPLATE_INVALID_ARGS &&
+              g_rejection == JR_TOOL_REJECT_NOT_OBJECT, "no shape accepts an array instead of an object");
+        CHECK(jr_tools_execute_args(arrays[i]) == NULL, "typed route refuses arrays");
+    }
+    return 0;
+}
+
+static int test_execute_refusal_details(void)
+{
+    static const struct {
+        const char *args;
+        jr_tool_rejection_t reason;
+        const char *message_part;
+    } cases[] = {
+        {"{broken", JR_TOOL_REJECT_BAD_JSON, "valid JSON"},
+        {"{\"tool\":\"websearch\",\"args_json\":\"{} trailing\"}", JR_TOOL_REJECT_BAD_JSON, "valid JSON"},
+        {"{\"args_json\":{}}", JR_TOOL_REJECT_NO_NAME, "non-empty tool name"},
+        {"{\"tool\":\"bad name\"}", JR_TOOL_REJECT_BAD_NAME, "letters, digits"},
+        {"{\"tool\":\"websearch\",\"args_json\":42}", JR_TOOL_REJECT_NOT_OBJECT, "JSON object"},
+        {"{\"tool\":\"websearch\",\"args_json\":null,\"query\":\"privateMarker\"}",
+         JR_TOOL_REJECT_UNEXPECTED_FIELD, "do not mix"},
+        {"{\"tool\":\"websearch\",\"tool\":\"wiki\"}", JR_TOOL_REJECT_UNEXPECTED_FIELD, "once"},
+        {"{\"tool\":\"websearch\",\"args_json\":{},\"args_json\":null}", JR_TOOL_REJECT_UNEXPECTED_FIELD, "once"},
+        {"{\"tool\":\"websearch.this.name.is.longer.than.the.device.limit\"}",
+         JR_TOOL_REJECT_TOO_LONG, "too long"},
+        {"{\"tool\":\"coordination.wipeProject\"}", JR_TOOL_REJECT_NOT_PERMITTED, "not permitted"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        build("execute_tool", cases[i].args);
+        CHECK(g_rejection == cases[i].reason, "refusal reason matches the bad input");
+        CHECK(strstr(jr_tools_rejection_message(g_rejection, false), cases[i].message_part),
+              "model gets a specific correction");
+    }
+
+    char large[JR_TOOLS_ARGS_CAP + 30U];
+    memset(large, 'x', sizeof large - 1U);
+    large[sizeof large - 1U] = '\0';
+    CHECK(build("execute_tool", large) == JR_TOOL_TEMPLATE_TOO_LARGE &&
+          g_rejection == JR_TOOL_REJECT_TOO_LONG, "oversize is classified before parsing");
+    char tiny[16];
+    CHECK(jr_tools_build_code("execute_tool", "{\"tool\":\"websearch\"}", tiny, sizeof tiny,
+                              &g_rejection) == JR_TOOL_TEMPLATE_TOO_LARGE &&
+          g_rejection == JR_TOOL_REJECT_TOO_LONG, "program overflow also says too long");
+
+    char line[160];
+    const char *input = "{\"tool\":\"privateMarker\",\"args_json\":null,\"privateMarker\":true}";
+    jr_tools_describe_rejection(line, sizeof line, "execute_tool", input, JR_TOOL_REJECT_UNEXPECTED_FIELD);
+    CHECK(strstr(line, "unexpected_field") && strstr(line, "tool:string") &&
+          strstr(line, "args_json:null") && strstr(line, "other:boolean") &&
+          !strstr(line, "privateMarker"), "refusal log contains only defined keys and JSON types");
+
+    jr_tool_refusals_t refusals = {0};
+    const uint64_t a = jr_tools_call_key("execute_tool", input);
+    const uint64_t b = jr_tools_call_key("execute_tool", cases[0].args);
+    CHECK(!jr_tools_refusal_seen(&refusals, 1, 1, a), "first refusal offers a correction");
+    CHECK(!jr_tools_refusal_seen(&refusals, 1, 1, b), "distinct call can still be corrected");
+    const bool repeated = jr_tools_refusal_seen(&refusals, 1, 1, a);
+    CHECK(repeated && strstr(jr_tools_rejection_message(JR_TOOL_REJECT_UNEXPECTED_FIELD, repeated),
+                             "answer without the tool"), "same turn's repeat tells the model to stop");
+    CHECK(!jr_tools_refusal_seen(&refusals, 1, 2, a), "new turn can try again");
+    CHECK(!jr_tools_refusal_seen(&refusals, 2, 2, a), "new session can try again");
+    return 0;
+}
+
 static int test_invalid_arguments(void)
 {
     CHECK(build("remember", "{\"note\":\"x\\\");globalThis.pwned=true;//\"}") ==
@@ -150,7 +275,7 @@ static int test_invalid_arguments(void)
           "a duplicate field");
 
     char tiny[8];
-    CHECK(jr_tools_build_code("current_time", "{}", tiny, sizeof tiny) ==
+    CHECK(jr_tools_build_code("current_time", "{}", tiny, sizeof tiny, NULL) ==
               JR_TOOL_TEMPLATE_TOO_LARGE,
           "a small buffer is reported, not overrun");
     return 0;
@@ -443,7 +568,9 @@ int main(void)
     CHECK(!jr_tools_build_request_id(0U, 7U, 1U, "call-1", request_id, sizeof request_id),
           "a zero nonce is refused");
 
-    if (test_consult() || test_fixed_templates() || test_execute_tool_policy() || test_invalid_arguments() ||
+    if (test_consult() || test_fixed_templates() || test_execute_tool_policy() ||
+        test_execute_equivalent_shapes() || test_execute_policy_by_shape() ||
+        test_execute_refusal_details() || test_invalid_arguments() ||
         test_delegate_task_is_one_work_item() || test_delegated_tasks_and_poll_are_projected() ||
         test_board_project_is_a_literal_not_a_program() || test_exec_program_budget() ||
         test_oversize_body_is_a_bounded_answer() || weather_tests(&g_checks) ||

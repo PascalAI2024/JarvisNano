@@ -2696,9 +2696,11 @@ static void inq_push(voice_io_t *io, jr_event_t e)
     if (e.tool_args != NULL) {
         size_t n = strlcpy(slot->tool_args, e.tool_args, sizeof slot->tool_args);
         if (n >= sizeof slot->tool_args) {
-            strlcpy(slot->tool_args,
-                    "{\"_jarvis_error\":\"tool arguments exceed device limit\"}",
-                    sizeof slot->tool_args);
+            /* The prefix cannot be JSON; its suffix only distinguishes
+             * oversized calls for the worker's turn-local repeat guard. */
+            snprintf(slot->tool_args, sizeof slot->tool_args, "%s%016llx",
+                     JR_TOOLS_CLIPPED_ARGS, (unsigned long long)
+                     jr_tools_call_key(slot->tool_name, e.tool_args));
         }
         slot->ev.tool_args = slot->tool_args;
     }
@@ -2933,6 +2935,7 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
          * missed; nothing is changed by it. */
         const uint32_t since = (uint32_t)jr_clock_now_ms(&a->clock) -
                                atomic_load(&s_local_speech_start_ms);
+        io->tool_turn++;
         atomic_fetch_add(&s_srv_interrupts, 1U);
         if (since > 1500U) {
             atomic_fetch_add(&s_srv_phantom_interrupts, 1U);
@@ -2949,6 +2952,7 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
     case JR_GEV_TURN_COMPLETE:
         jr_reply_cut_boundary(&s_reply_cut);
         a->rx_turn_complete++;
+        io->tool_turn++;
         activity_note_turn_end();
         s_caption_acc[0] = '\0';   /* next turn starts a fresh caption; the
                                     * finished one stays readable until the
@@ -3297,7 +3301,7 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
             char validation[768];
             jr_tool_template_status_t template_status = jr_tools_build_code(
                 cmd->tool_name, cmd->tool_args, validation,
-                sizeof(validation));
+                sizeof(validation), NULL);
             secure_zero(validation, sizeof(validation));
             if (template_status == JR_TOOL_TEMPLATE_OK) {
                 (void)device_tool_present_consent(cmd,
@@ -3313,6 +3317,7 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
             .name = cmd->tool_name,
             .args_json = cmd->tool_args,
             .session_gen = cmd->session_gen,
+            .turn = io->tool_turn,
             .consult_allowed = consult_allowed,
         };
         activity_note_tool(cmd->tool_name,

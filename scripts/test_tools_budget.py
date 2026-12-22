@@ -135,7 +135,7 @@ class Probe(unittest.TestCase):
                 {"tool": refused, "args_json": "{}"}))
             self.assertEqual(program, 'return {error:"that tool is not permitted from the device"}',
                              refused)
-        for bad in ('{"tool":"x"}', '{"tool":"a b","args_json":"{}"}',
+        for bad in ('{"args_json":{}}', '{"tool":"a b","args_json":"{}"}',
                     '{"tool":"websearch","args_json":"[]"}', "not json"):
             with self.assertRaises(probe.Refused):
                 probe.build_code("execute_tool", bad)
@@ -150,6 +150,15 @@ class Probe(unittest.TestCase):
         typed = json.loads(probe.build_request(
             "execute_tool", args, "https://example.test/device/v1/invoke"))
         self.assertEqual(typed, {"tool": "weather", "args": {"latitude": 1, "longitude": 2}})
+        for shape in (
+            {"tool": "weather", "args_json": {"latitude": 1, "longitude": 2}},
+            {"tool": "weather", "latitude": 1, "longitude": 2},
+        ):
+            self.assertEqual(json.loads(probe.build_request(
+                "execute_tool", json.dumps(shape), "https://example.test/device/v1/invoke")), typed)
+        for route in ("/act", "/device/v1/invoke"):
+            with self.assertRaisesRegex(probe.Refused, "unknown_tool"):
+                probe.build_request("execute_tool", '{"tool":"x"}', "https://example.test" + route)
 
     def test_judge_mirrors_the_device(self):
         parses, fits, keys = probe.judge(b'{"result":{"tools":[],"has_more":false}}')

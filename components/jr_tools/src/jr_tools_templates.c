@@ -292,103 +292,152 @@ static jr_tool_template_status_t json_string_literal(const char *value,
     return *out != NULL ? JR_TOOL_TEMPLATE_OK : JR_TOOL_TEMPLATE_INTERNAL_ERROR;
 }
 
-jr_tool_template_status_t jr_tools_build_code(const char *name,
-                                               const char *args_json,
-                                               char *out, size_t out_cap)
+static jr_tool_rejection_t parse_execute_call(cJSON *outer, cJSON **tool,
+                                              cJSON **payload)
 {
-    if (out == NULL || out_cap == 0U) {
-        return JR_TOOL_TEMPLATE_INVALID_ARGS;
+    if (!outer) return JR_TOOL_REJECT_BAD_JSON;
+    if (!cJSON_IsObject(outer)) return JR_TOOL_REJECT_NOT_OBJECT;
+
+    cJSON *target = cJSON_GetObjectItemCaseSensitive(outer, "tool");
+    if (!target || cJSON_IsNull(target)) return JR_TOOL_REJECT_NO_NAME;
+    if (!cJSON_IsString(target)) return JR_TOOL_REJECT_BAD_NAME;
+    const char *name = target->valuestring;
+    const size_t len = strnlen(name, JR_TOOLS_NAME_CAP);
+    if (len == 0U) return JR_TOOL_REJECT_NO_NAME;
+    if (len >= JR_TOOLS_NAME_CAP) return JR_TOOL_REJECT_TOO_LONG;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char ch = (unsigned char)name[i];
+        if (!isalnum(ch) && ch != '.' && ch != '_' && ch != '-') {
+            return JR_TOOL_REJECT_BAD_NAME;
+        }
     }
+
+    cJSON *nested = cJSON_GetObjectItemCaseSensitive(outer, "args_json");
+    for (const cJSON *item = outer->child; item; item = item->next) {
+        if (item == target || item == nested) continue;
+        if (nested || strcmp(item->string, "tool") == 0) {
+            return JR_TOOL_REJECT_UNEXPECTED_FIELD;
+        }
+    }
+    if (cJSON_IsObject(nested)) {
+        *payload = cJSON_DetachItemViaPointer(outer, nested);
+    } else if (cJSON_IsString(nested) && nested->valuestring[0] != '\0') {
+        *payload = cJSON_ParseWithOpts(nested->valuestring, NULL, true);
+        if (!*payload) return JR_TOOL_REJECT_BAD_JSON;
+        if (!cJSON_IsObject(*payload)) return JR_TOOL_REJECT_NOT_OBJECT;
+    } else if (nested && !cJSON_IsNull(nested) && !cJSON_IsString(nested)) {
+        return JR_TOOL_REJECT_NOT_OBJECT;
+    } else {
+        if (nested) cJSON_Delete(cJSON_DetachItemViaPointer(outer, nested));
+        *payload = outer;
+    }
+    *tool = cJSON_DetachItemViaPointer(outer, target);
+    return JR_TOOL_REJECT_NONE;
+}
+
+static bool execute_allowed(const char *name)
+{
+    /* Legacy /act uses a gateway bearer. Enforce the device's allowlist on
+     * both routes before a model-supplied method can reach the gateway. */
+    static const char *const allow[] = {
+        "websearch", "research", "fetch", "wiki", "weather", "geocode",
+        "country", "crypto", "exchange", "stocks", "massive", "time",
+        "holidays", "hackernews", "reddit", "rss", "gdelt", "polymarket",
+        "arxiv", "pubmed", "scholar", "openalex", "edgar", "openfda",
+        "translate", "dns", "whois", "ipgeo", "cve", "pkg", "vuln",
+        "npmsearch", "dockerhub", "context7", "memory.search",
+        "memory.list", "memory.read", "meta.search", "meta.help",
+        "assets.search",
+        /* Servers gate writes in these services; the device also denies
+         * destructive method prefixes regardless of the server policy. */
+        "memory.capture", "coordination", "butlercrm", "overwatch",
+    };
+    static const char *const deny_prefix[] = {
+        "delete", "remove", "destroy", "purge", "wipe", "archive",
+    };
+    bool allowed = false;
+    for (size_t i = 0; i < sizeof allow / sizeof allow[0]; ++i) {
+        const size_t n = strlen(allow[i]);
+        if (strncmp(name, allow[i], n) == 0 && (name[n] == '\0' || name[n] == '.')) {
+            allowed = true;
+            break;
+        }
+    }
+    if (!allowed) return false;
+    const char *last = strrchr(name, '.');
+    last = last ? last + 1 : name;
+    for (size_t i = 0; i < sizeof deny_prefix / sizeof deny_prefix[0]; ++i) {
+        if (strncasecmp(last, deny_prefix[i], strlen(deny_prefix[i])) == 0) return false;
+    }
+    return true;
+}
+
+static jr_tool_rejection_t execute_call(const char *json, cJSON **tool, cJSON **payload)
+{
+    if (strnlen(json, JR_TOOLS_ARGS_CAP) >= JR_TOOLS_ARGS_CAP ||
+        strcmp(json, JR_TOOLS_CLIPPED_ARGS) == 0) return JR_TOOL_REJECT_TOO_LONG;
+    cJSON *outer = cJSON_ParseWithOpts(json, NULL, true);
+    jr_tool_rejection_t reason = parse_execute_call(outer, tool, payload);
+    if (*payload != outer) cJSON_Delete(outer);
+    if (reason == JR_TOOL_REJECT_NONE && !execute_allowed((*tool)->valuestring)) {
+        reason = JR_TOOL_REJECT_NOT_PERMITTED;
+    }
+    return reason;
+}
+
+cJSON *jr_tools_execute_args(const char *args_json)
+{
+    cJSON *tool = NULL, *payload = NULL;
+    cJSON *result = NULL;
+    if (execute_call(args_json && *args_json ? args_json : "{}", &tool, &payload)
+        == JR_TOOL_REJECT_NONE) {
+        result = cJSON_CreateObject();
+        if (result && cJSON_AddItemToObjectCS(result, "tool", tool)) {
+            tool = NULL;
+            if (cJSON_AddItemToObjectCS(result, "args", payload)) return result;
+        }
+    }
+    cJSON_Delete(result);
+    cJSON_Delete(tool);
+    cJSON_Delete(payload);
+    return NULL;
+}
+
+static jr_tool_template_status_t reject(jr_tool_rejection_t *out,
+                                        jr_tool_rejection_t reason)
+{
+    if (out) *out = reason;
+    return reason == JR_TOOL_REJECT_TOO_LONG ? JR_TOOL_TEMPLATE_TOO_LARGE
+                                           : JR_TOOL_TEMPLATE_INVALID_ARGS;
+}
+
+jr_tool_template_status_t jr_tools_build_code(const char *name,
+                                              const char *args_json,
+                                              char *out, size_t out_cap,
+                                              jr_tool_rejection_t *rejection)
+{
+    if (rejection) *rejection = JR_TOOL_REJECT_NONE;
+    if (!out || !out_cap) return JR_TOOL_TEMPLATE_INVALID_ARGS;
     out[0] = '\0';
-    if (name != NULL && strcmp(name, "execute_tool") == 0) {
-        const char *json =
-            (args_json == NULL || args_json[0] == '\0') ? "{}" : args_json;
-        const char *parse_end = NULL;
-        cJSON *args = cJSON_ParseWithOpts(json, &parse_end, true);
-        cJSON *tool = cJSON_GetObjectItemCaseSensitive(args, "tool");
-        cJSON *nested_text =
-            cJSON_GetObjectItemCaseSensitive(args, "args_json");
-        bool valid = args != NULL && cJSON_IsObject(args) &&
-            cJSON_IsString(tool) && tool->valuestring != NULL &&
-            cJSON_IsString(nested_text) && nested_text->valuestring != NULL;
-        unsigned fields = 0U;
-        for (const cJSON *item = valid ? args->child : NULL;
-             item != NULL; item = item->next) {
-            if (item->string == NULL ||
-                (strcmp(item->string, "tool") != 0 &&
-                 strcmp(item->string, "args_json") != 0)) {
-                valid = false;
-            }
-            fields++;
-        }
-        size_t tool_len = valid
-            ? strnlen(tool->valuestring, JR_TOOLS_NAME_CAP) : 0U;
-        for (size_t i = 0; valid && i < tool_len; ++i) {
-            unsigned char ch = (unsigned char)tool->valuestring[i];
-            if (!isalnum(ch) && ch != '.' && ch != '_' && ch != '-') {
-                valid = false;
-            }
-        }
-        cJSON *nested = valid
-            ? cJSON_ParseWithOpts(nested_text->valuestring, NULL, true) : NULL;
-        valid = valid && fields == 2U && tool_len > 0U &&
-            tool_len < JR_TOOLS_NAME_CAP && cJSON_IsObject(nested);
-        if (!valid) {
+    const char *json = args_json && *args_json ? args_json : "{}";
+    if (name && strcmp(name, "execute_tool") == 0) {
+        cJSON *tool = NULL, *nested = NULL;
+        const jr_tool_rejection_t reason = execute_call(json, &tool, &nested);
+        if (reason != JR_TOOL_REJECT_NONE) {
+            cJSON_Delete(tool);
             cJSON_Delete(nested);
-            cJSON_Delete(args);
-            return JR_TOOL_TEMPLATE_INVALID_ARGS;
-        }
-        /* THE DEVICE'S OWN POLICY. The legacy bearer carries the gateway
-         * authority of its key — a probe from this session ran
-         * dokploy.project.all() with it — and the typed route that would
-         * enforce policy server-side is not provisioned. So the device only
-         * ever generates calls into read-only services. Anything else is
-         * refused here, before any code exists. */
-        static const char *const allow[] = {
-            "websearch", "research", "fetch", "wiki", "weather", "geocode",
-            "country", "crypto", "exchange", "stocks", "massive", "time",
-            "holidays", "hackernews", "reddit", "rss", "gdelt", "polymarket",
-            "arxiv", "pubmed", "scholar", "openalex", "edgar", "openfda",
-            "translate", "dns", "whois", "ipgeo", "cve", "pkg", "vuln",
-            "npmsearch", "dockerhub", "context7", "memory.search",
-            "memory.list", "memory.read", "meta.search", "meta.help",
-            "assets.search",
-            /* The owner's life and work, 2026-09-01: notes into the company
-             * brain (append-only events), the work board, the CRM calendar
-             * and Overwatch. The servers gate their own dangerous methods
-             * (proposals, confirm flags); the device refuses the plainly
-             * destructive names below regardless. */
-            "memory.capture", "coordination", "butlercrm", "overwatch",
-        };
-        static const char *const deny_prefix[] = {
-            "delete", "remove", "destroy", "purge", "wipe", "archive",
-        };
-        bool allowed = false;
-        for (size_t i = 0; i < sizeof allow / sizeof allow[0]; ++i) {
-            const size_t n = strlen(allow[i]);
-            if (strncmp(tool->valuestring, allow[i], n) == 0 &&
-                (tool->valuestring[n] == '\0' || tool->valuestring[n] == '.')) {
-                allowed = true;
-                break;
-            }
-        }
-        if (allowed) {
-            const char *last = strrchr(tool->valuestring, '.');
-            last = last != NULL ? last + 1 : tool->valuestring;
-            for (size_t i = 0; i < sizeof deny_prefix / sizeof deny_prefix[0]; ++i) {
-                if (strncasecmp(last, deny_prefix[i], strlen(deny_prefix[i])) == 0) {
-                    allowed = false;
-                    break;
+            if (reason == JR_TOOL_REJECT_NOT_PERMITTED) {
+                /* Preserve the pure legacy builder's refusal program; the
+                 * worker returns this policy error locally on either route. */
+                int n = snprintf(out, out_cap, "%s",
+                    "return {error:\"that tool is not permitted from the device\"}");
+                if (n >= 0 && (size_t)n < out_cap) {
+                    if (rejection) *rejection = reason;
+                    return JR_TOOL_TEMPLATE_OK;
                 }
+                out[0] = '\0';
             }
-        }
-        if (!allowed) {
-            cJSON_Delete(nested);
-            cJSON_Delete(args);
-            int written = snprintf(out, out_cap, "%s",
-                "return {error:\"that tool is not permitted from the device\"}");
-            return (written > 0 && (size_t)written < out_cap)
-                       ? JR_TOOL_TEMPLATE_OK : JR_TOOL_TEMPLATE_TOO_LARGE;
+            return reject(rejection, reason);
         }
         /* Path as a JSON array of segments, resolved with bracket access on
          * the gateway, so a name can never read as an expression. Args are
@@ -397,13 +446,20 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
         cJSON *path = cJSON_CreateArray();
         char seg[JR_TOOLS_NAME_CAP];
         size_t si = 0;
-        for (size_t i = 0; path != NULL && i <= tool_len; ++i) {
-            const char ch = tool->valuestring[i];
+        for (const char *p = tool->valuestring; path; ++p) {
+            const char ch = *p;
             if (ch == '.' || ch == '\0') {
                 seg[si] = '\0';
-                cJSON_AddItemToArray(path, cJSON_CreateString(seg));
+                cJSON *segment = cJSON_CreateString(seg);
+                if (!segment || !cJSON_AddItemToArray(path, segment)) {
+                    cJSON_Delete(segment);
+                    cJSON_Delete(path);
+                    path = NULL;
+                    break;
+                }
+                if (ch == '\0') break;
                 si = 0;
-            } else if (si + 1U < sizeof seg) {
+            } else {
                 seg[si++] = ch;
             }
         }
@@ -411,18 +467,18 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
         char *args_out = cJSON_PrintUnformatted(nested);
         cJSON_Delete(path);
         cJSON_Delete(nested);
-        cJSON_Delete(args);
+        cJSON_Delete(tool);
         if (path_json == NULL || args_out == NULL) {
             free(path_json);
             free(args_out);
-            return JR_TOOL_TEMPLATE_TOO_LARGE;
+            return JR_TOOL_TEMPLATE_INTERNAL_ERROR;
         }
         int written = snprintf(out, out_cap, JR_TOOLS_EXEC_JS, path_json, args_out);
         free(path_json);
         free(args_out);
         if (written < 0 || (size_t)written >= out_cap) {
             out[0] = '\0';
-            return JR_TOOL_TEMPLATE_TOO_LARGE;
+            return reject(rejection, JR_TOOL_REJECT_TOO_LONG);
         }
         return JR_TOOL_TEMPLATE_OK;
     }
@@ -432,15 +488,15 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
         return JR_TOOL_TEMPLATE_UNKNOWN_TOOL;
     }
 
-    const char *json = (args_json == NULL || args_json[0] == '\0') ? "{}" : args_json;
-    if (strnlen(json, JR_TOOLS_ARGS_CAP) >= JR_TOOLS_ARGS_CAP) {
-        return JR_TOOL_TEMPLATE_TOO_LARGE;
+    if (strnlen(json, JR_TOOLS_ARGS_CAP) >= JR_TOOLS_ARGS_CAP ||
+        strcmp(json, JR_TOOLS_CLIPPED_ARGS) == 0) {
+        return reject(rejection, JR_TOOL_REJECT_TOO_LONG);
     }
-    const char *parse_end = NULL;
-    cJSON *args = cJSON_ParseWithOpts(json, &parse_end, true);
-    if (args == NULL || !cJSON_IsObject(args)) {
+    cJSON *args = cJSON_ParseWithOpts(json, NULL, true);
+    if (!args) return reject(rejection, JR_TOOL_REJECT_BAD_JSON);
+    if (!cJSON_IsObject(args)) {
         cJSON_Delete(args);
-        return JR_TOOL_TEMPLATE_INVALID_ARGS;
+        return reject(rejection, JR_TOOL_REJECT_NOT_OBJECT);
     }
 
     cJSON *arg = cJSON_GetObjectItemCaseSensitive(args, desc->arg);
@@ -449,7 +505,7 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
         if (item->string == NULL || strcmp(item->string, desc->arg) != 0 ||
             saw_arg) {
             cJSON_Delete(args);
-            return JR_TOOL_TEMPLATE_INVALID_ARGS;
+            return reject(rejection, JR_TOOL_REJECT_UNEXPECTED_FIELD);
         }
         saw_arg = true;
     }
@@ -457,12 +513,12 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
     if (arg != NULL) {
         if (!cJSON_IsString(arg) || arg->valuestring == NULL) {
             cJSON_Delete(args);
-            return JR_TOOL_TEMPLATE_INVALID_ARGS;
+            return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
         }
         value = arg->valuestring;
     } else if (!desc->optional) {
         cJSON_Delete(args);
-        return JR_TOOL_TEMPLATE_INVALID_ARGS;
+        return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
     }
 
     /* The legacy /act path needs an explicit timezone because jarvis.time()
@@ -477,18 +533,22 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
                              desc->prefix, desc->suffix);
             cJSON_Delete(args);
             return (n >= 0 && (size_t)n < out_cap)
-                       ? JR_TOOL_TEMPLATE_OK : JR_TOOL_TEMPLATE_TOO_LARGE;
+                       ? JR_TOOL_TEMPLATE_OK : reject(rejection, JR_TOOL_REJECT_TOO_LONG);
         } else {
             cJSON_Delete(args);
-            return JR_TOOL_TEMPLATE_INVALID_ARGS;
+            return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
         }
     }
 
     size_t value_len = strnlen(value, desc->max_len + 1U);
-    if (value_len == 0U || value_len > desc->max_len ||
-        (strcmp(desc->name, "remember") == 0 && !valid_panel_note(value))) {
+    if (value_len > desc->max_len) {
         cJSON_Delete(args);
+        if (rejection) *rejection = JR_TOOL_REJECT_TOO_LONG;
         return JR_TOOL_TEMPLATE_INVALID_ARGS;
+    }
+    if (strcmp(desc->name, "remember") == 0 && !valid_panel_note(value)) {
+        cJSON_Delete(args);
+        return reject(rejection, JR_TOOL_REJECT_BAD_VALUE);
     }
 
     /* cJSON produces a JSON double-quoted string literal. JSON string syntax
@@ -501,12 +561,94 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
                          desc->prefix, literal, desc->suffix);
         if (n < 0 || (size_t)n >= out_cap) {
             out[0] = '\0';
-            status = JR_TOOL_TEMPLATE_TOO_LARGE;
+            status = reject(rejection, JR_TOOL_REJECT_TOO_LONG);
         }
     }
     free(literal);
     cJSON_Delete(args);
     return status;
+}
+
+static const struct {
+    const char *tag;
+    const char *message;
+} rejection_text[] = {
+    [JR_TOOL_REJECT_BAD_JSON] = {"bad_json", "Send valid JSON for the tool arguments."},
+    [JR_TOOL_REJECT_NO_NAME] = {"no_tool_name", "Send a non-empty tool name in the tool field."},
+    [JR_TOOL_REJECT_BAD_NAME] = {"bad_tool_name", "Use only letters, digits, dots, underscores or hyphens in the tool name."},
+    [JR_TOOL_REJECT_NOT_OBJECT] = {"not_object", "Send arguments as a JSON object, not an array or scalar."},
+    [JR_TOOL_REJECT_UNEXPECTED_FIELD] = {"unexpected_field", "Send each declared field once and do not mix args_json with inline arguments."},
+    [JR_TOOL_REJECT_TOO_LONG] = {"too_long", "The tool call is too long; shorten the name or arguments."},
+    [JR_TOOL_REJECT_NOT_PERMITTED] = {"not_permitted", "That tool is not permitted from the device; use an allowed tool."},
+    [JR_TOOL_REJECT_BAD_VALUE] = {"bad_value", "Send a non-empty string matching the declared argument."},
+};
+
+const char *jr_tools_rejection_message(jr_tool_rejection_t reason, bool repeated)
+{
+    return repeated ? "Stop retrying this call and answer without the tool."
+                    : rejection_text[reason].message;
+}
+
+static const char *json_type(const cJSON *item)
+{
+    if (cJSON_IsObject(item)) return "object";
+    if (cJSON_IsArray(item)) return "array";
+    if (cJSON_IsString(item)) return "string";
+    if (cJSON_IsNumber(item)) return "number";
+    if (cJSON_IsBool(item)) return "boolean";
+    if (cJSON_IsNull(item)) return "null";
+    return "unavailable";
+}
+
+void jr_tools_describe_rejection(char *out, size_t cap, const char *name,
+                                 const char *args_json, jr_tool_rejection_t reason)
+{
+    const bool execute = name && strcmp(name, "execute_tool") == 0;
+    const template_desc_t *desc = execute ? NULL : find_template(name);
+    cJSON *root = cJSON_ParseWithOpts(args_json && *args_json ? args_json : "{}", NULL, true);
+    const int n = snprintf(out, cap, "refused reason=%s shape=%s",
+                           rejection_text[reason].tag, json_type(root));
+    size_t used = n >= 0 ? (size_t)n : cap;
+    if (cJSON_IsObject(root)) {
+        for (const cJSON *item = root->child; item && used < cap; item = item->next) {
+            const char *label = "other";
+            if (execute && strcmp(item->string, "tool") == 0) label = "tool";
+            else if (execute && strcmp(item->string, "args_json") == 0) label = "args_json";
+            else if (desc && strcmp(item->string, desc->arg) == 0) label = desc->arg;
+            const int m = snprintf(out + used, cap - used, " %s:%s", label, json_type(item));
+            used += m >= 0 ? (size_t)m : cap;
+        }
+    }
+    cJSON_Delete(root);
+}
+
+/* Local equality hint, never stored in logs or sent to the model. */
+uint64_t jr_tools_call_key(const char *name, const char *args_json)
+{
+    uint64_t key = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        key = (key ^ *p) * UINT64_C(1099511628211);
+    }
+    key *= UINT64_C(1099511628211); /* name/args separator */
+    for (const unsigned char *p = (const unsigned char *)args_json; *p; ++p) {
+        key = (key ^ *p) * UINT64_C(1099511628211);
+    }
+    return key ? key : 1U;
+}
+
+bool jr_tools_refusal_seen(jr_tool_refusals_t *refusals, uint32_t session_gen,
+                            uint32_t turn, uint64_t key)
+{
+    if (refusals->session_gen != session_gen || refusals->turn != turn) {
+        *refusals = (jr_tool_refusals_t){.session_gen = session_gen, .turn = turn};
+    }
+    for (size_t i = 0; i < sizeof refusals->keys / sizeof refusals->keys[0]; ++i) {
+        if (refusals->keys[i] == key) return true;
+    }
+    const size_t cap = sizeof refusals->keys / sizeof refusals->keys[0];
+    refusals->keys[refusals->next] = key;
+    refusals->next = (refusals->next + 1U) % cap;
+    return false;
 }
 
 /* ---- A body larger than the device can hold --------------------------------
