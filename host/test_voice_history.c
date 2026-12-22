@@ -54,14 +54,15 @@ static void rejects_bad_checksum(void)
 
 static void clean_verdict(void)
 {
-    const jr_voice_reply_t r = { .rx_gap_max_ms = 180, .playback.feeder_stall_max_ms = 32 };
+    const jr_voice_reply_t r = { .rx_gap_max_ms = 180, .parser_wait_max_ms = 110,
+                                  .playback = {.feeder_stall_max_ms = 32, .refill_max_ms = 129} };
     TEST_ASSERT_EQUAL(JR_VOICE_CLEAN, jr_voice_verdict(&r));
 }
 
 static void late_network_verdict(void)
 {
-    const jr_voice_reply_t r = { .rx_gap_max_ms = 870, .parser_wait_max_ms = 28,
-                                 .playback = {.holes = 1, .hole_max_ms = 234} };
+    const jr_voice_reply_t r = { .rx_gap_max_ms = 800, .parser_wait_max_ms = 28,
+        .playback = {.holes = 1, .hole_max_ms = 234, .refill_max_ms = 580, .refill_holds = 1} };
     TEST_ASSERT_EQUAL(JR_VOICE_LATE_NETWORK, jr_voice_verdict(&r));
 }
 
@@ -74,21 +75,23 @@ static void parser_wait_verdict(void)
 
 static void feeder_stall_verdict(void)
 {
-    const jr_voice_reply_t r = { .rx_gap_max_ms = 42, .playback.feeder_stall_max_ms = 250 };
+    const jr_voice_reply_t r = { .rx_gap_max_ms = 180, .playback.feeder_stall_max_ms = 250 };
     TEST_ASSERT_EQUAL(JR_VOICE_FEEDER_STALL, jr_voice_verdict(&r));
 }
 
 static void refill_hold_verdict(void)
 {
-    const jr_voice_reply_t r = { .rx_gap_max_ms = 110, .playback = {
-        .holes = 1, .hole_max_ms = 155, .refill_max_ms = 670, .refill_holds = 1} };
-    TEST_ASSERT_EQUAL(JR_VOICE_REFILL_HOLD, jr_voice_verdict(&r));
+    const jr_voice_reply_t hold = { .rx_gap_max_ms = 110, .playback = {
+        .refill_max_ms = 130, .refill_holds = 1} };
+    const jr_voice_reply_t hole = { .playback = {.holes = 1, .hole_max_ms = 155} };
+    TEST_ASSERT_EQUAL(JR_VOICE_REFILL_HOLD, jr_voice_verdict(&hold));
+    TEST_ASSERT_EQUAL(JR_VOICE_REFILL_HOLD, jr_voice_verdict(&hole));
 }
 
 static void mixed_verdict(void)
 {
     const jr_voice_reply_t r = { .rx_gap_max_ms = 800, .playback = {
-        .holes = 1, .hole_max_ms = 450, .refill_max_ms = 580, .refill_holds = 1} };
+        .holes = 1, .hole_max_ms = 450, .feeder_stall_max_ms = 250} };
     TEST_ASSERT_EQUAL(JR_VOICE_MIXED, jr_voice_verdict(&r));
 }
 

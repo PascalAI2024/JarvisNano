@@ -1659,13 +1659,19 @@ static esp_err_t coredump_bin_handler(httpd_req_t *req)
 
 static esp_err_t voice_history_reply(httpd_req_t *req)
 {
-    jr_voice_history_t history;
-    voice_history_snapshot(&history);
+    jr_voice_history_t *history = heap_caps_malloc(sizeof *history,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (history == NULL) history = malloc(sizeof *history);
+    if (history == NULL) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "voice history unavailable");
+    }
+    voice_history_snapshot(history);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t err = httpd_resp_sendstr_chunk(req, "{\"voice_history\":[");
-    for (uint32_t i = 0; err == ESP_OK && i < history.count; ++i) {
-        const jr_voice_reply_t *r = jr_voice_history_at(&history, i);
+    for (uint32_t i = 0; err == ESP_OK && i < history->count; ++i) {
+        const jr_voice_reply_t *r = jr_voice_history_at(history, i);
         const jr_voice_playback_t *p = &r->playback;
         char row[512];
         const int n = snprintf(row, sizeof row,
@@ -1682,9 +1688,13 @@ static esp_err_t voice_history_reply(httpd_req_t *req)
             (unsigned long)r->parser_wait_max_ms, (unsigned long)p->feeder_stall_max_ms,
             (unsigned long)r->fps_min_x10, (unsigned long)r->cpu_mhz, (long)r->rssi_dbm,
             jr_voice_verdict_name(r->verdict));
-        if (n < 0 || (size_t)n >= sizeof row) return ESP_FAIL;
+        if (n < 0 || (size_t)n >= sizeof row) {
+            err = ESP_FAIL;
+            break;
+        }
         err = httpd_resp_send_chunk(req, row, n);
     }
+    free(history);
     if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, "]}");
     return err == ESP_OK ? httpd_resp_sendstr_chunk(req, NULL) : err;
 }

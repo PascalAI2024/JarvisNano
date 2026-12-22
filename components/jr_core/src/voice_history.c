@@ -62,15 +62,17 @@ jr_voice_verdict_t jr_voice_verdict(const jr_voice_reply_t *r)
 {
     /* A late frame inside an unbroken buffer isn't itself a stutter. A
      * feeder stall >= three 32 ms writes can starve DMA without a dry ring. */
+    const bool hole = r->playback.holes != 0u;
+    const bool network = hole && r->rx_gap_max_ms >= 130u;
+    const bool parser = hole && r->parser_wait_max_ms >= 96u;
     const bool feeder = r->playback.feeder_stall_max_ms >= 96u;
-    const bool refill = r->playback.refill_max_ms >= 130u;
-    if (!r->playback.holes && !refill && !feeder) return JR_VOICE_CLEAN;
-    const bool network = r->rx_gap_max_ms >= 130u;
-    const bool parser = r->parser_wait_max_ms >= 96u;
-    if (network + parser + feeder + refill != 1) return JR_VOICE_MIXED;
+    /* Refill follows starvation; it is not an independent trigger. */
+    if (network + parser + feeder > 1) return JR_VOICE_MIXED;
     if (network) return JR_VOICE_LATE_NETWORK;
     if (parser) return JR_VOICE_PARSER_WAIT;
-    return feeder ? JR_VOICE_FEEDER_STALL : JR_VOICE_REFILL_HOLD;
+    if (feeder) return JR_VOICE_FEEDER_STALL;
+    if (hole || r->playback.refill_max_ms >= 130u) return JR_VOICE_REFILL_HOLD;
+    return JR_VOICE_CLEAN;
 }
 
 static void max_with(uint32_t *max, uint32_t value)
