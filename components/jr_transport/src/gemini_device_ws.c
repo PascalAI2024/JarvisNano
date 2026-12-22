@@ -62,6 +62,13 @@ static _Atomic uint32_t s_rx_queue_wait_max_ms;
 static _Atomic uint32_t s_rx_queue_hwm;
 static _Atomic uint32_t s_rx_drops;
 static uint32_t         s_rx_last_push_ms;   /* websocket task only */
+static uint32_t s_rx_popped_ms, s_rx_popped_wait_ms; /* voice task only */
+
+void jr_gemini_ws_frame_timing(uint32_t *at_ms, uint32_t *wait_ms)
+{
+    *at_ms = s_rx_popped_ms;
+    *wait_ms = s_rx_popped_wait_ms;
+}
 
 void jr_gemini_ws_rx_diag(jr_ws_rx_diag_t *out)
 {
@@ -289,6 +296,8 @@ static int dev_recv_frame(void *ctx, char *buf, size_t cap)
     if (xQueueReceive(s_ws.rx_ring, &f, 0) != pdTRUE) {
         return 0;   /* nothing available now */
     }
+    s_rx_popped_ms = f.at_ms;
+    s_rx_popped_wait_ms = (uint32_t)now_ms() - f.at_ms;
     size_t n = (f.len < cap - 1) ? f.len : (cap - 1);
     memcpy(buf, f.data, n);
     buf[n] = '\0';

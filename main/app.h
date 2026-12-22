@@ -54,6 +54,7 @@
 #include "jr_core/snapshot.h"
 #include "jr_core/turn_policy.h"
 #include "jr_core/utt_watch.h"
+#include "jr_core/voice_history.h"
 #include "jr_core/echo_gate.h"
 #include "jr_core/tool_policy.h"
 #include "jr_core/pace.h"
@@ -74,6 +75,8 @@
 #include "jr_power/jr_power.h"
 #include "jr_rtc/jr_rtc.h"
 #include "jr_wake/jr_wake.h"
+
+void voice_history_snapshot(jr_voice_history_t *out);
 
 /* Shared by the network and Bluetooth owner loops. */
 void shell_update_light(const jr_imu_t *imu);

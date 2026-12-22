@@ -43,6 +43,7 @@ extern void cue_ui_tests_run(void);
 extern void glance_tests_run(void);
 /* The playback feeder's reply / hole / pre-roll walk and its earcon guard. */
 extern void jitter_tests_run(void);
+extern void voice_history_tests_run(void);
 extern void voice_fix_tests_run(void);
 extern void mic_watch_tests_run(void);
 extern void pace_tests_run(void);
@@ -2026,6 +2027,7 @@ int main(void)
 
     /* The playback feeder's reply / hole / pre-roll walk, and its earcon guard. */
     jitter_tests_run();
+    voice_history_tests_run();
     audio_power_tests_run();
     power_charge_tests_run();
     power_analytics_tests_run();

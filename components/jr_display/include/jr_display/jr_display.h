@@ -224,6 +224,7 @@ esp_err_t jr_display_start(jr_display_t *out_port);
 
 bool jr_display_is_ready(void);
 esp_err_t jr_display_get_diag(jr_display_diag_t *out_diag);
+uint32_t jr_display_render_frame_count(void); /* compositor frame starts, wraps */
 
 typedef enum {
     JR_DISPLAY_SECURITY_ROOM_OFF,

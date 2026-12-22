@@ -28,6 +28,7 @@ idf_component_register(
         "src/aquarium.c"
         "src/security_room.c"
         "src/security_net.c"
+        "src/voice_history.c"
     INCLUDE_DIRS "include"
     REQUIRES jr_ports jr_dsp
 )

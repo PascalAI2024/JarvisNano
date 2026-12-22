@@ -15,6 +15,7 @@ Core Operations:
     jarvisctl tune [pbgain=250] [speakmic=21] [mic=24] [vol=90] [barge=1]
     jarvisctl taps [outdir]              # WAV taps + metrics
     jarvisctl vadlog [out.csv]           # barge/VAD decision log
+    jarvisctl voice-history              # retained numeric reply diagnostics
     jarvisctl voiceperf [bench]          # voice-loop fps/timing
     jarvisctl logs [tail_bytes]          # device log ring — read AFTER, no monitor
     jarvisctl gestures [lines]           # recent physical inputs + resolved actions
@@ -901,6 +902,34 @@ def cmd_vadlog(out: str = "vadlog.csv") -> int:
     with open(out, "wb") as f:
         f.write(api("/api/diag/vadlog", timeout=20))
     print(out)
+    return 0
+
+
+def cmd_voice_history() -> int:
+    rows = get_json("/api/device/health?voice_history=1")["voice_history"]
+    if not rows:
+        print("No retained replies.")
+        return 0
+    columns = (
+        ("Duration", "duration_ms"), ("Pre-roll", "preroll_ms"),
+        ("Holes", "holes"), ("Hole max", "hole_max_ms"),
+        ("Holds", "refill_holds"), ("Hold total", "refill_total_ms"),
+        ("Hold max", "refill_max_ms"), ("RX gap", "rx_gap_max_ms"),
+        ("Parser", "parser_wait_max_ms"), ("Feeder", "feeder_stall_max_ms"),
+    )
+    print("Times in ms (except Start); CPU in MHz and RSSI in dBm.")
+    table = [["Start (UTC or uptime)", *(label for label, _ in columns),
+              "Min FPS", "CPU", "RSSI", "Verdict"]]
+    for row in rows:
+        epoch = row["start_unix_s"]
+        start = (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch))
+                 if epoch else f"+{row['start_uptime_ms'] / 1000:.3f}s")
+        table.append([start, *(str(row[key]) for _, key in columns),
+                      f"{row['fps_min_x10'] / 10:.1f}", str(row["cpu_mhz"]),
+                      str(row["rssi_dbm"]) if row["rssi_dbm"] else "–", row["verdict"]])
+    widths = [max(map(len, values)) for values in zip(*table)]
+    for row in table:
+        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
     return 0
 
 
@@ -3016,6 +3045,8 @@ def main() -> int:
         return cmd_taps(*rest[:1])
     if cmd == "vadlog":
         return cmd_vadlog(*rest[:1])
+    if cmd == "voice-history":
+        return cmd_voice_history()
     if cmd == "voiceperf":
         return cmd_voiceperf(rest)
     if cmd == "crash":

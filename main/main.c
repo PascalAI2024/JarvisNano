@@ -2775,10 +2775,81 @@ static bool handle_local_level_tool(jr_app_t *app,
     return true;
 }
 
-/* Map ONE rich transport event to the L3 vocabulary and enqueue it. For audio
- * chunks we feed the playback ring DIRECTLY here (same thread) because the
- * parser frees its decoded pcm the moment jr_gemini_pump_rx returns — so the
- * queued event carries no pcm pointer. */
+/* The voice task owns the live window. HTTP copies completed numeric records
+ * only; publication never holds the audio ring lock or uses flash. */
+static RTC_NOINIT_ATTR jr_voice_history_t s_voice_history;
+static portMUX_TYPE s_voice_history_lock = portMUX_INITIALIZER_UNLOCKED;
+static jr_voice_window_t s_reply_window;
+static bool s_reply_active, s_reply_rx_ended, s_reply_drained;
+static uint32_t s_reply_drain_ms, s_reply_drain_frames;
+static int8_t s_voice_rssi;
+
+void voice_history_snapshot(jr_voice_history_t *out)
+{
+    portENTER_CRITICAL(&s_voice_history_lock);
+    *out = s_voice_history;
+    portEXIT_CRITICAL(&s_voice_history_lock);
+}
+
+static void voice_history_finish(uint32_t now)
+{
+    if (!s_reply_active) return;
+    s_reply_active = false;
+    if (!jr_audio_reply_end(&s_reply_window.reply.playback)) return;
+    const uint32_t end_ms = s_reply_drained ? s_reply_drain_ms : now;
+    const uint32_t frames = s_reply_drained ? s_reply_drain_frames
+                                          : jr_display_render_frame_count();
+    jr_voice_window_fps(&s_reply_window, end_ms, frames, true);
+    s_reply_window.reply.duration_ms = end_ms - s_reply_window.reply.start_uptime_ms;
+    portENTER_CRITICAL(&s_voice_history_lock);
+    jr_voice_history_append(&s_voice_history, &s_reply_window.reply);
+    portEXIT_CRITICAL(&s_voice_history_lock);
+}
+
+static void voice_history_rx(uint32_t now, bool audio)
+{
+    if (!s_reply_active) {
+        if (!audio) return;
+        const time_t epoch = time(NULL);
+        s_reply_window = (jr_voice_window_t){ .reply = {
+            .start_unix_s = epoch >= 1577836800 ? (uint32_t)epoch : 0u,
+            .start_uptime_ms = now,
+            .cpu_mhz = atomic_load(&s_cpu_mhz),
+            .rssi_dbm = s_voice_rssi,
+        }};
+        s_reply_active = true;
+        s_reply_drained = false;
+        jr_audio_reply_begin();
+    }
+    if (audio) s_reply_rx_ended = false;
+    if (!s_reply_rx_ended) {
+        uint32_t at_ms, wait_ms;
+        jr_gemini_ws_frame_timing(&at_ms, &wait_ms);
+        jr_voice_window_rx(&s_reply_window, at_ms, wait_ms);
+    }
+}
+
+static void voice_history_tick(uint32_t now, bool pending)
+{
+    if (pending) {
+        s_reply_drained = false;
+        if (jr_audio_reply_started()) {
+            jr_voice_window_fps(&s_reply_window, now, jr_display_render_frame_count(), false);
+        }
+    } else {
+        if (!s_reply_drained) {
+            s_reply_drained = true;
+            s_reply_drain_ms = now;
+            s_reply_drain_frames = jr_display_render_frame_count();
+        }
+        if (s_reply_rx_ended || now - s_reply_drain_ms >= JR_JITTER_REPLY_GAP_MS) {
+            voice_history_finish(now);
+        }
+    }
+}
+
+/* Map ONE rich transport event to L3. The parser frees decoded PCM on return,
+ * so enqueue audio directly to the playback ring, not the core inbox. */
 static void rich_cb(void *u, const jr_gemini_event_t *ge)
 {
     jr_app_t *a = (jr_app_t *)u;
@@ -2801,6 +2872,8 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
             atomic_fetch_add(&s_srv_answer_seq, 1U);   /* and it is replying */
         }
     }
+    if (s_reply_active && ge->kind != JR_GEV_AUDIO_CHUNK &&
+        ge->kind != JR_GEV_SETUP_COMPLETE) voice_history_rx(0u, false);
     jr_event_t e = jr_event(JR_EV_HEARTBEAT);
     switch (ge->kind) {
     case JR_GEV_SETUP_COMPLETE:
@@ -2832,6 +2905,7 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
             a->terminal_pending = false;
             a->playback_level = jr_dsp_rms(ge->pcm, ge->pcm_len);
             a->last_playback_chunk_ms = jr_clock_now_ms(&a->clock);
+            voice_history_rx((uint32_t)a->last_playback_chunk_ms, true);
             int accepted = jr_audio_sink_write(&a->spk, ge->pcm,
                                                ge->pcm_len);   /* stage now */
             if (accepted < 0) {
@@ -2881,6 +2955,10 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
                                     * phase leaves Speaking */
         jr_audio_playback_complete();
         a->terminal_pending = jr_audio_playback_pending();
+        s_reply_rx_ended = true;
+        if (s_reply_active && !a->terminal_pending) {
+            voice_history_finish((uint32_t)jr_clock_now_ms(&a->clock));
+        }
         if (a->terminal_pending) {
             e = jr_event(JR_EV_HEARTBEAT);
         } else {
@@ -2893,6 +2971,10 @@ static void rich_cb(void *u, const jr_gemini_event_t *ge)
         s_caption_acc[0] = '\0';
         jr_audio_playback_complete();
         a->terminal_pending = jr_audio_playback_pending();
+        s_reply_rx_ended = true;
+        if (s_reply_active && !a->terminal_pending) {
+            voice_history_finish((uint32_t)jr_clock_now_ms(&a->clock));
+        }
         if (a->terminal_pending) {
             e = jr_event(JR_EV_HEARTBEAT);
         } else {
@@ -3261,6 +3343,7 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
         break;
     }
     case JR_CMD_CLOSE_TRANSPORT:
+        if (s_reply_active) voice_history_finish((uint32_t)jr_clock_now_ms(&a->clock));
         /* Invalidate work immediately, before a reconnect advances the core's
          * generation. The next Connecting state will use exactly gen + 1. */
         jr_tools_set_session_generation(a->orch.session.session_gen + 1U);
@@ -3287,6 +3370,7 @@ static void voice_exec(void *ctx, const jr_command_t *cmd)
         jr_audio_dac_unmute();
         break;
     case JR_CMD_FLUSH_PLAYBACK_RING:
+        if (s_reply_active) voice_history_finish((uint32_t)jr_clock_now_ms(&a->clock));
         a->terminal_pending = false;
         jr_audio_flush_playback();
         break;
@@ -4037,6 +4121,7 @@ static void publish_shell_state(uint32_t now_ms)
          * it lives in this 1 Hz block and not in the per-tick path above. */
         jr_net_status_t net = {0};
         (void)jr_net_get_status(&net);
+        s_voice_rssi = net.sta_connected && net.rssi != -127 ? net.rssi : 0;
         bool desk_live = false;
         if (s_brain_lock != NULL &&
             xSemaphoreTake(s_brain_lock, 0) == pdTRUE) {
@@ -4358,7 +4443,10 @@ static void voice_task(void *arg)
         /* Gemini can deliver generationComplete before the decoded PCM ring
          * and codec DMA have finished. Keep Speaking until the actual output
          * tail drains, then feed exactly one terminal boundary to the core. */
-        if (s_app.terminal_pending && !jr_audio_playback_pending()) {
+        const bool reply_pending = (s_reply_active || s_app.terminal_pending) &&
+                                   jr_audio_playback_pending();
+        if (s_reply_active) voice_history_tick((uint32_t)now, reply_pending);
+        if (s_app.terminal_pending && !reply_pending) {
             s_app.terminal_pending = false;
             jr_orch_inject(&s_app.orch,
                            jr_event(JR_EV_SERVER_TURN_COMPLETE), now);
@@ -7239,6 +7327,7 @@ void app_main(void)
     cJSON_InitHooks(&cjson_hooks);
     jr_timer_init(&s_timers);
     jr_desk_init(&s_desk_mode);
+    jr_voice_history_restore(&s_voice_history);
 
     crash_note_boot();
     init_nvs();

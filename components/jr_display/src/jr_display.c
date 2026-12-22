@@ -14944,6 +14944,11 @@ bool jr_display_is_ready(void)
     return diag_load(&s_display.init_state) == JR_DISPLAY_INIT_READY;
 }
 
+uint32_t jr_display_render_frame_count(void)
+{
+    return diag_load(&s_display.render_frames);
+}
+
 esp_err_t jr_display_get_diag(jr_display_diag_t *out_diag)
 {
     if (!out_diag) {
