@@ -210,6 +210,33 @@ static void slow_setup(jr_gemini_client_t *c, const jr_gemini_config_t *cfg, boo
     free(expected);
 }
 
+static void lost_setup_packet(jr_gemini_client_t *c, const jr_gemini_config_t *cfg)
+{
+    open_session(c);
+    esp_websocket_client_handle_t socket = s_ws.client;
+    /* No ACK frees send space until the 1.5 s retransmit plus 100 ms
+     * for the ACK. Subsequent ACKs arrive at the normal rate. */
+    const uint64_t first_ack = clock_ms + 1600;
+    ack_at = first_ack;
+    rtt = 200;
+    CHECK(jr_gemini_send_setup(c, cfg) == JR_OK && fragments > 0);
+    CHECK(jr_gemini_txq_depth(c) == 1 && messages == 0);
+
+    const size_t before_ack = payload_len;
+    clock_ms = first_ack - 1;
+    CHECK(jr_gemini_flush(c) == JR_ERR_WOULD_BLOCK && s_ws.state == JR_WS_OPEN);
+    CHECK(payload_len == before_ack);
+    clock_ms = first_ack;
+    CHECK(jr_gemini_flush(c) == JR_ERR_WOULD_BLOCK && clock_ms == first_ack);
+    CHECK(payload_len > before_ack);
+    clock_ms = first_ack + rtt;
+    CHECK(jr_gemini_flush(c) == JR_OK && clock_ms == first_ack + rtt);
+    CHECK(s_ws.client == socket && s_ws.state == JR_WS_OPEN && jr_gemini_txq_depth(c) == 0);
+    char *expected = jr_gemini_build_setup(cfg);
+    CHECK(messages == 1 && expected && strcmp(payload, expected) == 0);
+    free(expected);
+}
+
 static void dead_setup(jr_gemini_client_t *c, const jr_gemini_config_t *cfg, bool block_first)
 {
     open_session(c);
@@ -217,11 +244,11 @@ static void dead_setup(jr_gemini_client_t *c, const jr_gemini_config_t *cfg, boo
     uint64_t start = clock_ms;
     CHECK(jr_gemini_send_setup(c, cfg) == JR_OK && jr_gemini_txq_depth(c) == 1);
     CHECK(clock_ms == start && s_ws.state == JR_WS_OPEN);
-    clock_ms = start + 749;
+    clock_ms = start + 2999;
     CHECK(jr_gemini_flush(c) == JR_ERR_WOULD_BLOCK && s_ws.state == JR_WS_OPEN);
-    clock_ms = start + 750;
+    clock_ms = start + 3000;
     CHECK(jr_gemini_flush(c) == JR_ERR_CLOSED && s_ws.state == JR_WS_ERROR);
-    CHECK(clock_ms == start + 750 && messages == 0);
+    CHECK(clock_ms == start + 3000 && messages == 0);
 }
 
 static void fast_budget(jr_gemini_client_t *c, const jr_gemini_config_t *cfg)
@@ -267,6 +294,7 @@ int main(void)
     jr_gemini_client_init(&c, ws, clk, &cfg);
     slow_setup(&c, &cfg, false);
     slow_setup(&c, &cfg, true);
+    lost_setup_packet(&c, &cfg);
     dead_setup(&c, &cfg, true);
     slow_setup(&c, &cfg, true); /* fresh deadline after expiration, same client */
     dead_setup(&c, &cfg, false);

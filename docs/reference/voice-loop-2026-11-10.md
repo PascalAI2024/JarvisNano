@@ -11,9 +11,10 @@
 **[2026-12-22] Opening setup may take more than one TCP round trip.**
 With the gateway on, setup is 17,641–18,185 bytes; the TCP send buffer is
 16,384 bytes (`sdkconfig.defaults:89`). The old 20 ms per-write poll could
-expire mid-message and disconnect. Setup alone now has 750 ms elapsed across
-nonblocking fragment retries, enough for several slow ACKs without making the
-voice task wait on the socket (`components/jr_transport/src/gemini_device_ws.c:43,266`).
+expire mid-message and disconnect. Setup alone now has 3,000 ms elapsed across
+nonblocking fragment retries, allowing for lwIP's 1,500 ms initial retransmit
+timer plus ACK and scheduling margin without making the voice task wait on
+the socket (`components/jr_transport/src/gemini_device_ws.c:43,266`).
 Ordinary voice and control sends still use 20 ms. While linking, the mic
 hasn't started streaming, the render task keeps drawing, and `jr_voice`
 continues to handle touch and remote mute between retries

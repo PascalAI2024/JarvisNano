@@ -41,9 +41,9 @@ static const char *TAG = "jr_ws";
  * below one 32 ms capture frame while absorbing ordinary Wi-Fi jitter; the
  * two-frame uplink batch halves call pressure without exceeding the TX slot. */
 #define JR_WS_DEV_SEND_TO_MS 20
-/* Covers multiple delayed ACKs for a setup larger than the TCP send buffer.
- * This is an elapsed budget across voice-loop retries, not a socket wait. */
-#define JR_WS_DEV_SETUP_TO_MS 750
+/* Allow a 1.5 s initial lwIP retransmit plus ACK/scheduling margin, below the
+ * 10 s handshake deadline. Elapsed across retries, not a socket wait. */
+#define JR_WS_DEV_SETUP_TO_MS 3000
 
 /* A reassembled inbound frame handed to recv_frame() (heap, PSRAM-first). */
 typedef struct {
