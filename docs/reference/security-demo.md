@@ -10,7 +10,7 @@
 
 **[2026-12-22] Count live advertisements, not people.** The Room shows distinct advertising addresses seen in the configured window (5 s by default). A device can use multiple addresses, rotate them, or not advertise at all. When the table fills, the total is explicitly a lower bound. No per-device data reaches the Room screen.
 
-The Bluetooth SIG Appearance field can label a phone, earbud or watch. The room also has an **Apple** bucket for Apple advertisements without a known type. The earbud and watch hints are from 2019–2020 Apple packet observations, unconfirmed on current devices. Apple is not synonymous with iPhone; Microsoft and Google company/UUID assignments alone likewise do not identify a Windows or Android device. No activity status, model, battery, name or address is displayed.
+The Bluetooth SIG Appearance field can label a phone, earbud or watch. The room also has an **Apple** bucket for Apple advertisements without a known type. An opaque background advertisement or a proprietary payload that does not parse still counts there by company ID; it contributes no earbud or watch hint, and a standard Appearance still wins. The hints are from 2019–2020 Apple packet observations, unconfirmed on current devices. Apple is not synonymous with iPhone; Microsoft and Google company/UUID assignments alone likewise do not identify a Windows or Android device. No activity status, model, battery, name or address is displayed.
 
 **[2026-12-22] Proximity is not device consent.** There is no volunteer Bluetooth detail screen. Even with a tap and a near–far–near cue, a silent volunteer handset can be absent from the scan while another nearby device supplies the only matching trace. The gap and dwell cannot prove which device volunteered.
 

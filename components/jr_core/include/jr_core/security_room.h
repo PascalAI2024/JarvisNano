@@ -39,7 +39,8 @@ typedef struct {
 
 /* Classify Appearance or a recognized Apple manufacturer record. Only the
  * category survives: no name, model, battery, identifier or activity state.
- * Return false on invalid framing; unidentified reports count as OTHER. */
+ * Unrecognized Apple payloads stay APPLE. Return false on invalid outer
+ * AD framing; unidentified reports count as OTHER. */
 bool jr_security_room_classify(const uint8_t *data, size_t len, jr_security_kind_t *kind);
 
 /* A zeroed table is empty. Calls use one monotonically advancing modular

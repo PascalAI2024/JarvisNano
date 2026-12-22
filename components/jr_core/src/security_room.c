@@ -20,15 +20,17 @@ static uint16_t le16(const uint8_t *p)
     return (uint16_t)p[0] | (uint16_t)p[1] << 8;
 }
 
-static bool apple_kind(const uint8_t *p, size_t len, jr_security_kind_t *kind)
+static jr_security_kind_t apple_kind(const uint8_t *p, size_t len)
 {
+    /* The 16-byte background overflow mask is opaque, not a TLV list. */
+    if (len == 17 && p[0] == 0x01U) return JR_SECURITY_APPLE;
     jr_security_kind_t hint = JR_SECURITY_APPLE;
     while (len) {
-        if (len < 2) return false;
+        if (len < 2) return JR_SECURITY_APPLE;
         const uint8_t type = p[0], size = p[1];
         p += 2;
         len -= 2;
-        if (!size || size > len) return false;
+        if (!size || size > len) return JR_SECURITY_APPLE;
         if (type == 0x07 && size == 25 && p[0] == 0x01) {
             hint = JR_SECURITY_EARBUD;
         } else if (type == 0x10 && size == 5 && (p[0] & 0x0fU) == 0x0aU && hint != JR_SECURITY_EARBUD) {
@@ -39,9 +41,7 @@ static bool apple_kind(const uint8_t *p, size_t len, jr_security_kind_t *kind)
         p += size;
         len -= size;
     }
-    if (*kind == JR_SECURITY_OTHER || hint == JR_SECURITY_EARBUD ||
-        (*kind == JR_SECURITY_APPLE && hint == JR_SECURITY_WATCH)) *kind = hint;
-    return true;
+    return hint;
 }
 
 bool jr_security_room_classify(const uint8_t *data, size_t len, jr_security_kind_t *kind)
@@ -70,7 +70,11 @@ bool jr_security_room_classify(const uint8_t *data, size_t len, jr_security_kind
             else if (value == APPEARANCE_EARBUD) appearance = JR_SECURITY_EARBUD;
         } else if (data[0] == AD_MANUFACTURER) {
             if (size < 3) return false;
-            if (le16(data + 1) == COMPANY_APPLE && !apple_kind(data + 3, size - 3U, &manufacturer)) return false;
+            if (le16(data + 1) == COMPANY_APPLE) {
+                const jr_security_kind_t hint = apple_kind(data + 3, size - 3U);
+                if (manufacturer == JR_SECURITY_OTHER || hint == JR_SECURITY_EARBUD ||
+                    (manufacturer == JR_SECURITY_APPLE && hint == JR_SECURITY_WATCH)) manufacturer = hint;
+            }
         }
         data += size;
         len -= size;

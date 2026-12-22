@@ -51,9 +51,38 @@ static void apple_types_require_complete_records(void)
     TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
     TEST_ASSERT_TRUE(jr_security_room_classify(appearance, sizeof appearance, &kind));
     TEST_ASSERT_EQUAL_INT(JR_SECURITY_PHONE, kind);
-    TEST_ASSERT_FALSE(jr_security_room_classify(truncated, sizeof truncated, &kind));
-    TEST_ASSERT_FALSE(jr_security_room_classify(overlong, sizeof overlong, &kind));
-    TEST_ASSERT_FALSE(jr_security_room_classify(zero_len, sizeof zero_len, &kind));
+    TEST_ASSERT_TRUE(jr_security_room_classify(truncated, sizeof truncated, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(overlong, sizeof overlong, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(zero_len, sizeof zero_len, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+}
+
+static void opaque_apple_reports_still_count(void)
+{
+    const uint8_t overflow_zero[21] = {20, 0xff, 0x4c, 0, 1, 0x00};
+    const uint8_t overflow_ff[21] = {20, 0xff, 0x4c, 0, 1, 0xff};
+    /* Even a mask that coincidentally looks like TLVs cannot hint at a watch. */
+    const uint8_t overflow_tlv[21] = {20, 0xff, 0x4c, 0, 1, 8, [14] = 0x10, 5, 0x0a};
+    /* A complete earbud hint followed by a record missing its length. */
+    const uint8_t truncated[32] = {31, 0xff, 0x4c, 0, 0x07, 25, 1, [31] = 0x10};
+    const uint8_t appearance[] = {3, 0x19, 0xc0, 0};
+    uint8_t combined[sizeof truncated + sizeof appearance];
+    jr_security_kind_t kind;
+    TEST_ASSERT_TRUE(jr_security_room_classify(overflow_zero, sizeof overflow_zero, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(overflow_ff, sizeof overflow_ff, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(overflow_tlv, sizeof overflow_tlv, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_TRUE(jr_security_room_classify(truncated, sizeof truncated, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_APPLE, kind);
+    TEST_ASSERT_FALSE(jr_security_room_classify(truncated, sizeof truncated - 1, &kind));
+    memcpy(combined, truncated, sizeof truncated);
+    memcpy(combined + sizeof truncated, appearance, sizeof appearance);
+    TEST_ASSERT_TRUE(jr_security_room_classify(combined, sizeof combined, &kind));
+    TEST_ASSERT_EQUAL_INT(JR_SECURITY_WATCH, kind);
 }
 
 static void names_do_not_influence_counts(void)
@@ -148,6 +177,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(standard_appearance_and_company_are_distinct);
     RUN_TEST(apple_types_require_complete_records);
+    RUN_TEST(opaque_apple_reports_still_count);
     RUN_TEST(names_do_not_influence_counts);
     RUN_TEST(malformed_advertising_is_not_classified);
     RUN_TEST(window_deduplicates_refreshes_and_expires);
