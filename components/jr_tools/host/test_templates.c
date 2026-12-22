@@ -135,14 +135,9 @@ static int test_execute_tool_policy(void)
     CHECK(starts(g_out, "const P=[\"websearch\"];let A={\"query\":\"esp32\"};"),
           "path is an array, args a re-printed literal");
 
-    CHECK(build("execute_tool", "{\"tool\":\"coordination.createWorkItem\",\"args_json\":\"{}\"}") ==
-              JR_TOOL_TEMPLATE_OK,
-          "the board is reachable");
-    CHECK(build("execute_tool", "{\"tool\":\"coordination.deleteWorkItem\",\"args_json\":\"{}\"}") ==
-              JR_TOOL_TEMPLATE_OK,
-          "a denied name still builds a program");
-    CHECK(strcmp(g_out, "return {error:\"that tool is not permitted from the device\"}") == 0,
-          "and that program is the refusal");
+    CHECK(build("execute_tool", "{\"tool\":\"coordination.listWorkItems\",\"args_json\":\"{}\"}") ==
+              JR_TOOL_TEMPLATE_OK && g_rejection == JR_TOOL_REJECT_NONE,
+          "the board can be read");
     CHECK(build("execute_tool", "{\"tool\":\"dokploy.project.all\",\"args_json\":\"{}\"}") ==
               JR_TOOL_TEMPLATE_OK,
           "an unlisted service builds");
@@ -203,9 +198,46 @@ static int test_execute_policy_by_shape(void)
         "{\"tool\":\"%s\",\"args_json\":null}",
         "{\"tool\":\"%s\",\"args_json\":\"\"}",
     };
-    static const char *const targets[] = {"dokploy.project.all", "coordination.deleteWorkItem", "websearch;value"};
+    static const char *const reads[] = {
+        "listProjects", "listWorkItems", "projectBoard", "portfolio",
+        "listWorkstreams", "workstreamBoard", "listEvents", "coordinatorBriefing",
+    };
+    /* Coordination catalogue: each non-allowlisted method, not just writes
+     * with obvious prefixes. Also check lookalike paths and future methods. */
+    static const char *const refused[] = {
+        "createProject", "createWorkstream", "updateProject", "archiveProject",
+        "createWorkItem", "updateWorkItem", "moveWorkItems", "deleteWorkItem",
+        "assignWorkItem", "claimWorkItem", "nextWorkItem", "recoverWorkItem",
+        "heartbeatWorkItem", "reportProgress", "checkpointWorkItem",
+        "resumeWorkItem", "completeWorkItem", "blockWorkItem", "failWorkItem",
+        "releaseWorkItem", "dropWorkItem", "unblockWorkItem", "applyWorkItemOps",
+        "sendMessage", "listMessages", "ackMessage", "listWorkItems.future",
+        "ListWorkItems", "listWorkItemsExtra", "futureRead", "",
+    };
+    static const char *const targets[] = {"dokploy.project.all", "delegate_task", "websearch;value"};
     char json[160];
     for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; ++i) {
+        for (size_t j = 0; j < sizeof reads / sizeof reads[0]; ++j) {
+            char name[80];
+            snprintf(name, sizeof name, "coordination.%s", reads[j]);
+            snprintf(json, sizeof json, shapes[i], name);
+            CHECK(build("execute_tool", json) == JR_TOOL_TEMPLATE_OK &&
+                  g_rejection == JR_TOOL_REJECT_NONE && strstr(g_out, reads[j]),
+                  "allowed exact name reaches the legacy program");
+            cJSON *typed = jr_tools_execute_args(json);
+            CHECK(typed != NULL, "allowed exact name reaches the typed route");
+            cJSON_Delete(typed);
+        }
+        for (size_t j = 0; j < sizeof refused / sizeof refused[0]; ++j) {
+            char name[80];
+            snprintf(name, sizeof name, "coordination%s%s", refused[j][0] ? "." : "", refused[j]);
+            snprintf(json, sizeof json, shapes[i], name);
+            CHECK(build("execute_tool", json) == JR_TOOL_TEMPLATE_OK &&
+                  g_rejection == JR_TOOL_REJECT_BOARD_READ_ONLY &&
+                  strstr(g_out, "the board is read-only") && !strstr(g_out, "jarvis"),
+                  "board guard must refuse every non-allowlisted name");
+            CHECK(jr_tools_execute_args(json) == NULL, "typed route refuses the same board name");
+        }
         for (size_t j = 0; j < sizeof targets / sizeof targets[0]; ++j) {
             snprintf(json, sizeof json, shapes[i], targets[j]);
             build("execute_tool", json);
@@ -248,7 +280,7 @@ static int test_execute_refusal_details(void)
         {"{\"tool\":\"websearch\",\"args_json\":{},\"args_json\":null}", JR_TOOL_REJECT_UNEXPECTED_FIELD, "once"},
         {"{\"tool\":\"websearch.this.name.is.longer.than.the.device.limit\"}",
          JR_TOOL_REJECT_TOO_LONG, "too long"},
-        {"{\"tool\":\"coordination.wipeProject\"}", JR_TOOL_REJECT_NOT_PERMITTED, "not permitted"},
+        {"{\"tool\":\"coordination.wipeProject\"}", JR_TOOL_REJECT_BOARD_READ_ONLY, "read-only"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         build("execute_tool", cases[i].args);

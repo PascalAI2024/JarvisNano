@@ -153,12 +153,13 @@ def load_firmware():
             "board": f[6][0][1] == "true" if len(f) > 6 else False,
         }
     allow = [v for k, v in _array_values(toks, "allow")]
+    board_reads = [v for k, v in _array_values(toks, "board_reads")]
     deny = [v for k, v in _array_values(toks, "deny_prefix")]
     m = re.search(r"#define JR_TOOLS_EXEC_JS \\\r?\n\s*(\"(?:[^\"\\]|\\.)*\")", src)
     if not m:
         sys.exit("tools-template-probe: JR_TOOLS_EXEC_JS not found")
     exec_js = text_of(tokens(m.group(1)))
-    return templates, allow, deny, exec_js
+    return templates, allow, deny, exec_js, board_reads
 
 
 def _templates_body(toks):
@@ -195,7 +196,7 @@ class Arguments(dict):
 
 
 def build_code(tool, args_json="{}", project="jarvisnano-desk"):
-    templates, allow, deny, exec_js = load_firmware()
+    templates, allow, deny, exec_js, board_reads = load_firmware()
     code_cap = define(TOOLS_C, "JR_TOOLS_CODE_CAP")
     args_cap = define(HEADER, "JR_TOOLS_ARGS_CAP")
     text = args_json if args_json else "{}"
@@ -225,7 +226,13 @@ def build_code(tool, args_json="{}", project="jarvisnano-desk"):
                 raise Refused("invalid_args")
         if not isinstance(nested, dict):
             raise Refused("invalid_args")
-        ok = any(target == a or target.startswith(a + ".") for a in allow)
+        if target == "coordination" or target.startswith("coordination."):
+            if target not in board_reads:
+                return ('return {error:"the board is read-only from execute_tool; '
+                        'use delegate_task and tap START"}', target, nested)
+            ok = True
+        else:
+            ok = any(target == a or target.startswith(a + ".") for a in allow)
         last = target.rsplit(".", 1)[-1]
         if ok and any(last.lower().startswith(d) for d in deny):
             ok = False

@@ -920,17 +920,21 @@ static void reject_job(worker_storage_t *worker, jr_tool_refusals_t *refusals,
                                     job->args_json, reason);
         line = worker->code;
     }
-    const char *code = reason == JR_TOOL_REJECT_NOT_PERMITTED ? "unknown_tool"
+    const bool policy_denied = reason == JR_TOOL_REJECT_NOT_PERMITTED ||
+                               reason == JR_TOOL_REJECT_BOARD_READ_ONLY;
+    const char *code = reason == JR_TOOL_REJECT_BOARD_READ_ONLY ? "board_read_only"
+                     : policy_denied ? "unknown_tool"
                      : reason == JR_TOOL_REJECT_TOO_LONG ? "args_too_long" : "invalid_args";
-    result->status = reason == JR_TOOL_REJECT_NOT_PERMITTED
-        ? JR_TOOL_STATUS_UNKNOWN_TOOL : JR_TOOL_STATUS_INVALID_ARGS;
+    result->status = policy_denied ? JR_TOOL_STATUS_UNKNOWN_TOOL : JR_TOOL_STATUS_INVALID_ARGS;
     const uint64_t key = job->oversize_key ? job->oversize_key
         : jr_tools_call_key(job->name, job->args_json);
     const bool repeated = jr_tools_refusal_seen(refusals, job->session_gen, job->turn, key);
-    const char *message = jr_tools_rejection_message(reason, repeated);
+    const char *message = jr_tools_rejection_message(reason,
+        repeated && reason != JR_TOOL_REJECT_BOARD_READ_ONLY);
     (void)snprintf(result->response_json, sizeof result->response_json,
                    "{\"error\":{\"code\":\"%s\",\"message\":\"%s\",\"retryable\":%s}}",
-                   code, message, repeated ? "false" : "true");
+                   code, message, repeated || reason == JR_TOOL_REJECT_BOARD_READ_ONLY
+                       ? "false" : "true");
     ESP_LOGW(TAG, "%s", line);
 }
 

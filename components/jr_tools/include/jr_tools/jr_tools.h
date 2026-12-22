@@ -154,6 +154,7 @@ typedef enum {
     JR_TOOL_REJECT_TOO_LONG,
     JR_TOOL_REJECT_NOT_PERMITTED,
     JR_TOOL_REJECT_BAD_VALUE,
+    JR_TOOL_REJECT_BOARD_READ_ONLY,
 } jr_tool_rejection_t;
 
 /* An internal, non-JSON marker for args discarded by the voice inbox. */

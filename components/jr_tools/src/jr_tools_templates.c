@@ -365,6 +365,27 @@ static jr_tool_rejection_t parse_execute_call(cJSON *outer, cJSON **tool,
     return JR_TOOL_REJECT_NONE;
 }
 
+static bool coordination_service(const char *name)
+{
+    static const char service[] = "coordination";
+    const size_t n = sizeof service - 1U;
+    return strncmp(name, service, n) == 0 && (name[n] == '\0' || name[n] == '.');
+}
+
+static bool coordination_read(const char *name)
+{
+    static const char *const board_reads[] = {
+        "coordination.listProjects", "coordination.listWorkItems",
+        "coordination.projectBoard", "coordination.portfolio",
+        "coordination.listWorkstreams", "coordination.workstreamBoard",
+        "coordination.listEvents", "coordination.coordinatorBriefing",
+    };
+    for (size_t i = 0; i < sizeof board_reads / sizeof board_reads[0]; ++i) {
+        if (strcmp(name, board_reads[i]) == 0) return true;
+    }
+    return false;
+}
+
 static bool execute_allowed(const char *name)
 {
     /* Legacy /act uses a gateway bearer. Enforce the device's allowlist on
@@ -380,7 +401,7 @@ static bool execute_allowed(const char *name)
         "assets.search",
         /* Servers gate writes in these services; the device also denies
          * destructive method prefixes regardless of the server policy. */
-        "memory.capture", "coordination", "butlercrm", "overwatch",
+        "memory.capture", "butlercrm", "overwatch",
     };
     static const char *const deny_prefix[] = {
         "delete", "remove", "destroy", "purge", "wipe", "archive",
@@ -409,8 +430,13 @@ static jr_tool_rejection_t execute_call(const char *json, cJSON **tool, cJSON **
     cJSON *outer = cJSON_ParseWithOpts(json, NULL, true);
     jr_tool_rejection_t reason = parse_execute_call(outer, tool, payload);
     if (*payload != outer) cJSON_Delete(outer);
-    if (reason == JR_TOOL_REJECT_NONE && !execute_allowed((*tool)->valuestring)) {
-        reason = JR_TOOL_REJECT_NOT_PERMITTED;
+    if (reason == JR_TOOL_REJECT_NONE) {
+        const char *name = (*tool)->valuestring;
+        if (coordination_service(name)) {
+            if (!coordination_read(name)) reason = JR_TOOL_REJECT_BOARD_READ_ONLY;
+        } else if (!execute_allowed(name)) {
+            reason = JR_TOOL_REJECT_NOT_PERMITTED;
+        }
     }
     return reason;
 }
@@ -456,11 +482,12 @@ jr_tool_template_status_t jr_tools_build_code(const char *name,
         if (reason != JR_TOOL_REJECT_NONE) {
             cJSON_Delete(tool);
             cJSON_Delete(nested);
-            if (reason == JR_TOOL_REJECT_NOT_PERMITTED) {
-                /* Preserve the pure legacy builder's refusal program; the
-                 * worker returns this policy error locally on either route. */
-                int n = snprintf(out, out_cap, "%s",
-                    "return {error:\"that tool is not permitted from the device\"}");
+            if (reason == JR_TOOL_REJECT_NOT_PERMITTED || reason == JR_TOOL_REJECT_BOARD_READ_ONLY) {
+                /* The worker returns this locally on either gateway route. */
+                const char *program = reason == JR_TOOL_REJECT_BOARD_READ_ONLY
+                    ? "return {error:\"the board is read-only from execute_tool; use delegate_task and tap START\"}"
+                    : "return {error:\"that tool is not permitted from the device\"}";
+                int n = snprintf(out, out_cap, "%s", program);
                 if (n >= 0 && (size_t)n < out_cap) {
                     if (rejection) *rejection = reason;
                     return JR_TOOL_TEMPLATE_OK;
@@ -616,6 +643,7 @@ static const struct {
     [JR_TOOL_REJECT_TOO_LONG] = {"too_long", "The tool call is too long; shorten the name or arguments."},
     [JR_TOOL_REJECT_NOT_PERMITTED] = {"not_permitted", "That tool is not permitted from the device; use an allowed tool."},
     [JR_TOOL_REJECT_BAD_VALUE] = {"bad_value", "Send a non-empty string matching the declared argument."},
+    [JR_TOOL_REJECT_BOARD_READ_ONLY] = {"board_read_only", "The board is read-only from execute_tool. To queue a job, use delegate_task and tap START."},
 };
 
 const char *jr_tools_rejection_message(jr_tool_rejection_t reason, bool repeated)

@@ -120,13 +120,15 @@ class Wording(unittest.TestCase):
 
 class Probe(unittest.TestCase):
     def test_reads_the_whole_template_table(self):
-        templates, allow, deny, exec_js = probe.load_firmware()
+        templates, allow, deny, exec_js, board_reads = probe.load_firmware()
         self.assertEqual(sorted(templates), sorted([
             "recall_memory", "remember", "current_time", "weather_glance",
             "look_up", "search_tools", "delegated_tasks", "board_poll"]))
         with self.assertRaises(probe.Refused):
             probe.build_code("delegate_task", '{"goal":"Review the sample"}')
         self.assertIn("websearch", allow)
+        self.assertNotIn("coordination", allow)
+        self.assertIn("coordination.listWorkItems", board_reads)
         self.assertIn("delete", deny)
         self.assertTrue(templates["delegated_tasks"]["board"])
         self.assertTrue(exec_js.startswith("const P=%s;let A=%s;"))
@@ -158,7 +160,9 @@ class Probe(unittest.TestCase):
         program, _, _ = probe.build_code("execute_tool", json.dumps(
             {"tool": "memory.search", "args_json": "{}"}))
         self.assertTrue(program.startswith('const P=["memory","search"];let A={};'))
-        for refused in ("dokploy.project.all", "coordination.deleteWorkItem", "websearchx"):
+        program, _, _ = probe.build_code("execute_tool", '{"tool":"coordination.deleteWorkItem"}')
+        self.assertIn("the board is read-only", program)
+        for refused in ("dokploy.project.all", "websearchx"):
             program, _, _ = probe.build_code("execute_tool", json.dumps(
                 {"tool": refused, "args_json": "{}"}))
             self.assertEqual(program, 'return {error:"that tool is not permitted from the device"}',
