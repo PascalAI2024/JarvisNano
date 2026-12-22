@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "jr_core/security_room.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,12 +16,18 @@ extern "C" {
 #define JR_BLE_PACKET_MAX 200U
 
 /* Wi-Fi boot only. Return unused Bluetooth RAM to the heap. Mutually
- * exclusive with jr_ble_start() until reset, even if release fails. */
+ * exclusive with Local mode and the room scan until reset. */
 esp_err_t jr_ble_release_for_wifi(void);
 
 /* Start once in local mode, after NVS init. No radio activity before this call.
  * The host synchronizes and advertises asynchronously. Reboot to leave BLE. */
 esp_err_t jr_ble_start(void);
+
+/* Security demo boot only: passive discovery, no GATT, advertising or pairing.
+ * Start is asynchronous. The snapshot is aggregate-only; stop erases the table. */
+esp_err_t jr_ble_room_start(void);
+bool jr_ble_room_view(jr_security_room_view_t *out);
+void jr_ble_room_stop(void);
 
 /* Physical display only. Format non-negative values as six decimal digits. */
 int32_t jr_ble_passkey(void);

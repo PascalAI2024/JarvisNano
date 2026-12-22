@@ -225,6 +225,18 @@ esp_err_t jr_display_start(jr_display_t *out_port);
 bool jr_display_is_ready(void);
 esp_err_t jr_display_get_diag(jr_display_diag_t *out_diag);
 
+typedef enum {
+    JR_DISPLAY_SECURITY_ROOM_OFF,
+    JR_DISPLAY_SECURITY_ROOM_STARTING,
+    JR_DISPLAY_SECURITY_ROOM_LIVE,
+    JR_DISPLAY_SECURITY_ROOM_ERROR,
+} jr_display_security_room_phase_t;
+
+/* Opaque, panel-only demo screen. Counts in order: phones, earbuds, watches,
+ * other, each at most 127. Data latches at the first strip of a scan. */
+void jr_display_security_room_set(jr_display_security_room_phase_t phase,
+                                  const uint16_t counts[4], bool limited);
+
 /* Software mirror of the exact byte-swapped RGB565 strips submitted to the
  * CO5300. This is deliberately labelled a mirror, not panel readback. The
  * buffers are allocated lazily in PSRAM. Size is a pure query. Both get_info

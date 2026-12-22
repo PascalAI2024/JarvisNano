@@ -1,0 +1,11 @@
+menu "JarvisNano security demo"
+
+config JR_SECURITY_ROOM_WINDOW_MS
+    int "BLE advertiser counting window (ms)"
+    range 1000 30000
+    default 5000
+    help
+        Count recent, distinct Bluetooth advertising addresses in this window.
+        An address is not a persistent device identity or a count of people.
+
+endmenu

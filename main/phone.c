@@ -35,7 +35,7 @@ bool phone_request(void)
     const uint32_t now = ticks_ms();
     uint32_t empty = 0;
     const bool queued = !atomic_load(&s_ota_active) &&
-        atomic_load(&s_voice_privacy_paused) &&
+        atomic_load(&s_voice_privacy_paused) && !security_demo_request_pending() &&
         atomic_compare_exchange_strong(&s_request_ms, &empty, now ? now : UINT32_MAX);
     xSemaphoreGive(s_brain_lock);
     return queued;

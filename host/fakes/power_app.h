@@ -58,6 +58,7 @@ extern _Atomic bool s_ota_active;
 extern SemaphoreHandle_t s_brain_lock;
 bool operator_lease_active(uint32_t now_ms);
 bool phone_request_pending(void);
+bool security_demo_request_pending(void);
 int64_t esp_timer_get_time(void);
 int xSemaphoreTake(SemaphoreHandle_t lock, unsigned ticks);
 void xSemaphoreGive(SemaphoreHandle_t lock);

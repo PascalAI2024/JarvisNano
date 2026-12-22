@@ -4876,6 +4876,7 @@ static void voice_task(void *arg)
             }
             boot_button_tick((uint32_t)now);
             phone_check_request();
+            security_demo_check_request();
 
             /* Low battery speaks up ON GLASS, once per 5 minutes, discharge
              * only. Quiet below the panic line beats a dead surprise. */
@@ -7215,6 +7216,7 @@ static void *cjson_psram_malloc(size_t sz)
 
 void app_main(void)
 {
+    security_demo_boot();
     ESP_LOGI(TAG, "=====================================================");
     ESP_LOGI(TAG, " JarvisRobot v5  |  hexagonal core  |  voice boot     ");
     ESP_LOGI(TAG, "=====================================================");

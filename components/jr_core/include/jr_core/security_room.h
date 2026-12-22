@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define JR_SECURITY_ROOM_CAP 128U
+#define JR_SECURITY_ROOM_CAP 120U
 
 typedef enum {
     JR_SECURITY_OTHER,

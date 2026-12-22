@@ -617,6 +617,10 @@ bool phone_request(void);
 bool phone_request_pending(void);
 void phone_check_request(void);
 void phone_run(void);
+bool security_demo_request(void);
+bool security_demo_request_pending(void);
+void security_demo_check_request(void);
+void security_demo_boot(void);
 void enter_deep_sleep(const char *why, uint32_t timer_s);
 unsigned power_restore_rtc_timers(uint32_t now_ms);
 

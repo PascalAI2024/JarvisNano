@@ -8,6 +8,7 @@
 # it sits at the top of the dependency graph; nothing depends on it.
 idf_component_register(
     SRCS "main.c" "http_routes.c" "power.c" "device_tools.c" "voice_navigation.c" "phone.c"
+         "security_demo.c"
     INCLUDE_DIRS "."
     REQUIRES
         jr_ble
@@ -38,3 +39,7 @@ idf_component_register(
     EMBED_TXTFILES
         "diagnostics.html"
 )
+
+if(CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_core_dump_write")
+endif()

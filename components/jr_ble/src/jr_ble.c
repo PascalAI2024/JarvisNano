@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Local mode only. The NimBLE host owns every GAP/GATT operation and the
- * connection handle. Applications see a revocable session, never a handle. */
+/* The NimBLE host owns every GAP/GATT operation. A boot is either Local
+ * mode (revocable session), a passive room observer, or Wi-Fi (BLE released). */
 #include "jr_ble/jr_ble.h"
 
 #include <stdatomic.h>
@@ -367,6 +367,103 @@ static void host_main(void *arg)
     (void)arg;
     nimble_port_run();
     nimble_port_freertos_deinit();
+}
+
+static portMUX_TYPE s_room_mux = portMUX_INITIALIZER_UNLOCKED;
+static jr_security_room_t *s_room;
+static bool s_room_running;
+
+static uint32_t room_now(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static int on_room_gap(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        portENTER_CRITICAL(&s_room_mux);
+        s_room_running = false;
+        portEXIT_CRITICAL(&s_room_mux);
+    } else if (event->type == BLE_GAP_EVENT_DISC &&
+               event->disc.event_type != BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP) {
+        jr_security_kind_t kind;
+        if (!jr_security_room_classify(event->disc.data, event->disc.length_data, &kind)) return 0;
+        portENTER_CRITICAL(&s_room_mux);
+        if (s_room) {
+            jr_security_room_observe(s_room, room_now(), CONFIG_JR_SECURITY_ROOM_WINDOW_MS,
+                                     event->disc.addr.type, event->disc.addr.val, kind);
+        }
+        portEXIT_CRITICAL(&s_room_mux);
+    }
+    return 0;
+}
+
+static void on_room_reset(int reason)
+{
+    (void)reason;
+    portENTER_CRITICAL(&s_room_mux);
+    s_room_running = false;
+    if (s_room) memset(s_room, 0, sizeof *s_room);
+    portEXIT_CRITICAL(&s_room_mux);
+}
+
+static void on_room_sync(void)
+{
+    portENTER_CRITICAL(&s_room_mux);
+    const bool wanted = s_room != NULL;
+    portEXIT_CRITICAL(&s_room_mux);
+    if (!wanted) return;
+    /* Passive mode does not send scan requests. Repeated reports refresh the
+     * sliding window, so controller duplicate filtering must stay off. */
+    const struct ble_gap_disc_params params = {
+        .passive = 1,
+        .filter_duplicates = 0,
+    };
+    int err = ble_gap_disc(BLE_OWN_ADDR_PUBLIC, BLE_HS_FOREVER, &params, on_room_gap, NULL);
+    portENTER_CRITICAL(&s_room_mux);
+    s_room_running = s_room && err == 0;
+    portEXIT_CRITICAL(&s_room_mux);
+}
+
+esp_err_t jr_ble_room_start(void)
+{
+    if (atomic_flag_test_and_set(&s_boot_claimed)) return ESP_ERR_INVALID_STATE;
+    s_room = heap_caps_calloc(1, sizeof *s_room, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_room) return ESP_ERR_NO_MEM;
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        free(s_room);
+        s_room = NULL;
+        return err;
+    }
+    ble_hs_cfg.reset_cb = on_room_reset;
+    ble_hs_cfg.sync_cb = on_room_sync;
+    nimble_port_freertos_init(host_main);
+    return ESP_OK;
+}
+
+bool jr_ble_room_view(jr_security_room_view_t *out)
+{
+    portENTER_CRITICAL(&s_room_mux);
+    const bool running = s_room_running;
+    if (running) *out = jr_security_room_view(s_room, room_now(), CONFIG_JR_SECURITY_ROOM_WINDOW_MS);
+    portEXIT_CRITICAL(&s_room_mux);
+    return running;
+}
+
+void jr_ble_room_stop(void)
+{
+    portENTER_CRITICAL(&s_room_mux);
+    jr_security_room_t *room = s_room;
+    s_room = NULL;
+    s_room_running = false;
+    portEXIT_CRITICAL(&s_room_mux);
+    (void)ble_gap_disc_cancel();
+    if (room) {
+        explicit_bzero(room, sizeof *room);
+        free(room);
+    }
 }
 
 esp_err_t jr_ble_release_for_wifi(void)
