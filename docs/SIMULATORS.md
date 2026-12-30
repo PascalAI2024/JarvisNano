@@ -37,7 +37,7 @@ ESP32SIM_ROM_DIR=~/.esp32sim/roms ./esp32sim-0.5.0-linux-x86_64/esp32sim --board
 ```
 
 - **Touch:** `--script touch.txt`, with lines such as `20.0 touch 233 327 1` and `20.12 touch 233 327 0`.
-- **Wi-Fi and HTTP:** `--realtime --wifi ssid=simnet,psk=simpass123 --hostfwd tcp:127.0.0.1:8099-10.0.2.15:80 --flash-at 0x9000=nvs.bin`. Build `nvs.bin` with ESP-IDF's `nvs_partition_gen.py` (size 0x6000), namespace `app`, keys `wifi_ssid`, `wifi_password` and `pair_token_h` (SHA-256 of a made-up token).
+- **Wi-Fi and HTTP:** `--realtime --wifi ssid=simnet,psk=simpass123 --hostfwd tcp:127.0.0.1:8099-GUEST_IP:80 --flash-at 0x9000=nvs.bin`. `GUEST_IP` is the address after `got ip:` in the device's log. Build `nvs.bin` with ESP-IDF's `nvs_partition_gen.py` (size 0x6000), namespace `app`, keys `wifi_ssid`, `wifi_password` and `pair_token_h` (SHA-256 of a made-up token).
 - **Missing chips:** `--board custom --device 2:466:466:6:co5300` in place of the board.
 
 ### A firmware bug it found
