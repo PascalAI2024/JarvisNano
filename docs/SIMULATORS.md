@@ -40,9 +40,30 @@ ESP32SIM_ROM_DIR=~/.esp32sim/roms ./esp32sim-0.5.0-linux-x86_64/esp32sim --board
 - **Wi-Fi and HTTP:** `--realtime --wifi ssid=simnet,psk=simpass123 --hostfwd tcp:127.0.0.1:8099-10.0.2.15:80 --flash-at 0x9000=nvs.bin`. Build `nvs.bin` with ESP-IDF's `nvs_partition_gen.py` (size 0x6000), namespace `app`, keys `wifi_ssid`, `wifi_password` and `pair_token_h` (SHA-256 of a made-up token).
 - **Missing chips:** `--board custom --device 2:466:466:6:co5300` in place of the board.
 
-### A firmware bug it found
+### The check on every build
 
-The firmware logs `AXP2101 online` even when no power chip is there. `power_bring_up()` ignores the I2C errors and marks itself ready (`components/jr_power/src/jr_power.c`). QEMU and Jumperly showed the same message. Not fixed yet.
+The [Firmware boot check](../.github/workflows/firmware-boot.yml) job builds the release image, merges it into a 32 MB flash image and runs [`scripts/sim-boot.sh`](../scripts/sim-boot.sh), which starts it twice:
+
+| Run | Board | Passes when |
+|---|---|---|
+| `board` | `waveshare-amoled175` | `boot complete` appears, and `AXP2101 online` |
+| `no-i2c-chips` | Bare module and screen, no I2C chips | `boot complete` appears, the log warns `AXP2101 @0x34 not answering`, and never says `AXP2101 online` |
+
+- The script downloads esp32sim v0.5.0 and Espressif's chip ROMs (`esp-rom-elfs` 20260528) and checks both against a SHA-256 written in the script.
+- The simulator gets no `--wifi` and runs in an empty network namespace, so the simulated device can't reach anything. No secrets are used.
+- The log and screenshot of each run are kept as the job's `sim-boot` artifact.
+
+To run it on Linux x86_64, after the build and merge commands above:
+
+```bash
+./scripts/sim-boot.sh build/full32.bin sim-out
+```
+
+A pass means the image starts in the simulator. It says nothing about the real board.
+
+### A firmware bug it found (fixed)
+
+The firmware used to log `AXP2101 online` even when no power chip was there, because `power_bring_up()` ignored the I2C errors. QEMU and Jumperly showed the same message. Now it asks the chip for its address before writing anything and reads it again after setup. If either fails it warns once, carries on starting, and reports the power state as unknown (`components/jr_power/src/jr_power.c`). Checked in host tests and esp32sim, not on a real board.
 
 ## All the tools tried
 

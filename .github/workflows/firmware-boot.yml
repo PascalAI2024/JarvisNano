@@ -1,0 +1,39 @@
+name: Firmware boot check
+
+# Builds the release image and starts it in esp32sim, with and without the I2C
+# chips. See docs/SIMULATORS.md. A pass here is not a test on the board.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    name: Build and boot in esp32sim
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Build the release firmware
+        run: ./scripts/build-v5.sh
+      - name: Merge a 32 MB flash image
+        run: >-
+          docker run --rm -v "$PWD:/project" -w /project/build espressif/idf:v5.5.6
+          bash -lc 'python -m esptool --chip esp32s3 merge_bin
+          --fill-flash-size 32MB -o full32.bin @flash_args'
+      - name: Boot in the simulator
+        run: ./scripts/sim-boot.sh build/full32.bin sim-out
+      - name: Keep the logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-boot
+          path: sim-out/
+          if-no-files-found: warn
