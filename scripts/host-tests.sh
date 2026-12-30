@@ -25,6 +25,7 @@
 #   jr_display_glass3_screens_tests components/jr_display/tests Glass 3 screens
 #   jr_display_board_tests    components/jr_display/tests   production panel transport
 #   jr_display_quiet_vendor_tests components/jr_display/tests pinned playback and frame retry
+#   jr_power_bringup_tests    components/jr_power/tests   PMIC present, missing, failing halfway
 #   jr_main_shell_tests       main/tests/                   production input routing
 #   jr_charge_http_tests      main/tests/                   actual paired charge handler
 #   jr_display_http_tests     main/tests/                   actual transfer timing JSON
@@ -223,6 +224,7 @@ run_c_suites() {
     run_production_python_c_suite jr_touch_gestures_tests components/jr_hal/tests/test_touch_gestures.py
     run_production_python_c_suite jr_board_gate_tests main/tests/test_board_gate.py
     run_production_python_c_suite jr_imu_wom_tests components/jr_imu/tests/test_wom.py
+    run_production_python_c_suite jr_power_bringup_tests components/jr_power/tests/test_power_bringup.py
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_host_tests "$ROOT/host/build/jr_host_tests"
     run_ctest_suite "$ROOT/components/jr_tools/host" "$ROOT/build-tools-host" jr_tools_template_tests

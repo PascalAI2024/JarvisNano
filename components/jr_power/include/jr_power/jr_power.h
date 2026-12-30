@@ -52,6 +52,8 @@ typedef struct {
     uint16_t millivolts;   /* battery voltage in mV, 0 when no battery           */
     uint32_t sample_seq;   /* increments per published sample; 0 = never sampled */
     uint32_t age_ms;       /* ms since this snapshot was published               */
+    bool     absent;       /* the chip did not answer: every value is unknown.
+                            * Set even when jr_power_read() fails. */
 } jr_power_t;
 
 /* Consume latched physical power-key presses (counts since last call). The
@@ -65,7 +67,8 @@ void jr_power_pkey_take(uint32_t *out_short, uint32_t *out_long);
  *
  * Lazily acquires the shared bus and AXP2101 handle, enables the battery ADC
  * channel and presence detection, then spawns a 1 Hz battery sampler. Safe to call
- * twice. Never fatal: on failure the device reports present=false.
+ * twice. Never fatal: if the chip does not answer, returns ESP_ERR_NOT_FOUND,
+ * warns once and reports the power state as unknown; a later call retries.
  */
 esp_err_t jr_power_start(void);
 

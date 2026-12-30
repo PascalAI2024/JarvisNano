@@ -70,6 +70,7 @@
 #define AXP2101_DIE_TEMP_INVALID     ((int8_t)-128)
 
 #define AXP2101_I2C_TIMEOUT_MS  100
+#define AXP2101_PRESENCE_TRIES  3
 /* At most ONE diagnostic burst after PKEY/battery per pass. Do not add seven
  * 100 ms timeouts to the power-key polling interval on a broken bus. */
 #define POWER_CHARGE_TIMEOUT_MS 20
@@ -91,6 +92,7 @@ static const char *TAG = "jr_power";
 
 static i2c_master_dev_handle_t s_dev;
 static bool s_ready;
+static _Atomic bool s_absent;     /* bring-up failed: the chip did not answer */
 static TaskHandle_t s_task;
 static volatile bool s_run;
 /* True when the task stack came from PSRAM via xTaskCreateWithCaps — such a
@@ -116,9 +118,6 @@ static uint8_t  s_active_icc_code  = AXP2101_ICC_FALLBACK_CODE;
 static uint16_t s_active_cv_mv     = 4200u;
 
 static jr_power_care_status_t s_care_pub = {
-    .cv_mv          = 4200u,
-    .icc_ma         = 200u,
-    .factory_icc_ma = 200u,
     .pmic_die_c     = AXP2101_DIE_TEMP_INVALID,
 };
 
@@ -311,13 +310,17 @@ static void power_care_publish_locked(void)
 {
     if (s_snap_lock != NULL &&
         xSemaphoreTake(s_snap_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        /* Without an answering chip there is nothing to report but the
+         * saved preference: zero, not the power-on defaults. */
         s_care_pub.enabled          = s_care_enabled;
-        s_care_pub.holding          = s_care_holding;
-        s_care_pub.thermal_throttle = s_thermal_throttle;
-        s_care_pub.thermal_pause    = s_thermal_pause;
-        s_care_pub.cv_mv            = s_active_cv_mv;
-        s_care_pub.icc_ma           = pmic_icc_code_to_ma(s_active_icc_code);
-        s_care_pub.factory_icc_ma   = pmic_icc_code_to_ma(s_factory_icc_code);
+        s_care_pub.holding          = s_ready && s_care_holding;
+        s_care_pub.thermal_throttle = s_ready && s_thermal_throttle;
+        s_care_pub.thermal_pause    = s_ready && s_thermal_pause;
+        s_care_pub.cv_mv            = s_ready ? s_active_cv_mv : 0u;
+        s_care_pub.icc_ma           = s_ready
+            ? pmic_icc_code_to_ma(s_active_icc_code) : 0u;
+        s_care_pub.factory_icc_ma   = s_ready
+            ? pmic_icc_code_to_ma(s_factory_icc_code) : 0u;
         xSemaphoreGive(s_snap_lock);
     }
 }
@@ -329,7 +332,7 @@ uint32_t jr_power_i2c_errors(void)
 
 esp_err_t jr_power_boot_status(uint8_t *on_src, uint8_t *off_src)
 {
-    if (s_dev == NULL || on_src == NULL || off_src == NULL) {
+    if (!s_ready || on_src == NULL || off_src == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     /* AXP2101 0x20 = power-on source, 0x21 = power-off source: what the PMIC
@@ -345,7 +348,7 @@ esp_err_t jr_power_boot_status(uint8_t *on_src, uint8_t *off_src)
 
 esp_err_t jr_power_off(void)
 {
-    if (s_dev == NULL) {
+    if (!s_ready) {
         return ESP_ERR_INVALID_STATE;
     }
     /* Fail-safe: ALWAYS restore 0x18 bit1 (cell_chg_en = 1) and bit3
@@ -386,6 +389,25 @@ esp_err_t jr_power_off(void)
                           (uint8_t)(common | AXP2101_COMMON_PWROFF));
 }
 
+/* The chip did not answer: say so once, publish no power values, and let a
+ * later jr_power_start() try again. */
+static esp_err_t power_not_answering(const char *why)
+{
+    static bool warned;
+    atomic_store(&s_absent, true);
+    if (s_care_i2c_lock != NULL &&
+        xSemaphoreTake(s_care_i2c_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        power_care_publish_locked();
+        xSemaphoreGive(s_care_i2c_lock);
+    }
+    if (!warned) {
+        warned = true;
+        ESP_LOGW(TAG, "AXP2101 @0x%02X not answering (%s): power state unknown",
+                 AXP2101_I2C_ADDR, why);
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
 static esp_err_t power_bring_up(void)
 {
     if (s_ready) {
@@ -395,8 +417,17 @@ static esp_err_t power_bring_up(void)
     i2c_master_bus_handle_t bus = NULL;
     esp_err_t err = esp_board_manager_get_periph_handle("i2c_master", (void **)&bus);
     if (err != ESP_OK || bus == NULL) {
-        ESP_LOGW(TAG, "i2c_master bus handle unavailable: %s", esp_err_to_name(err));
-        return (err != ESP_OK) ? err : ESP_ERR_INVALID_STATE;
+        return power_not_answering("no I2C bus");
+    }
+
+    /* Ask for the address before touching a register. A probe reads and
+     * writes nothing, and the driver logs no error when nobody replies. */
+    err = ESP_FAIL;
+    for (int i = 0; i < AXP2101_PRESENCE_TRIES && err != ESP_OK; ++i) {
+        err = i2c_master_probe(bus, AXP2101_I2C_ADDR, AXP2101_I2C_TIMEOUT_MS);
+    }
+    if (err != ESP_OK) {
+        return power_not_answering("no reply to its address");
     }
 
     const i2c_device_config_t cfg = {
@@ -404,12 +435,13 @@ static esp_err_t power_bring_up(void)
         .device_address  = AXP2101_I2C_ADDR,
         .scl_speed_hz    = 400000,
     };
-    err = i2c_master_bus_add_device(bus, &cfg, &s_dev);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "add AXP2101 @0x%02X failed: %s", AXP2101_I2C_ADDR,
-                 esp_err_to_name(err));
-        return err;
+    /* Added once and kept: a retry reuses it. */
+    if (s_dev == NULL &&
+        i2c_master_bus_add_device(bus, &cfg, &s_dev) != ESP_OK) {
+        s_dev = NULL;
+        return power_not_answering("cannot add the I2C device");
     }
+    const bool cv_was_pending = s_care_cv_pending;
 
     /* Enable continuous ADC channels 0x30 = 0x1D (VBAT|VBUS|VSYS|TDIE) while
      * explicitly keeping TS bit1 = 0 (no NTC on board). Touches ZERO rails. */
@@ -480,7 +512,6 @@ static esp_err_t power_bring_up(void)
         s_active_chg_en = true;
     }
 
-    power_care_publish_locked();
     if (locked) {
         xSemaphoreGive(s_care_i2c_lock);
     }
@@ -494,7 +525,26 @@ static esp_err_t power_bring_up(void)
     }
     (void)pmic_write_reg(AXP2101_REG_INTSTS2, 0xFF);
 
+    /* The errors above are not fatal one by one, so check that the chip is
+     * still there before calling it online. */
+    uint8_t status = 0;
+    err = ESP_FAIL;
+    for (int i = 0; i < AXP2101_PRESENCE_TRIES && err != ESP_OK; ++i) {
+        err = pmic_read_reg(AXP2101_REG_STATUS1, &status);
+    }
+    if (err != ESP_OK) {
+        s_care_cv_pending = cv_was_pending;
+        return power_not_answering("stopped replying during setup");
+    }
+
+    const bool relocked = (s_care_i2c_lock != NULL) &&
+                          (xSemaphoreTake(s_care_i2c_lock, pdMS_TO_TICKS(100)) == pdTRUE);
     s_ready = true;
+    atomic_store(&s_absent, false);
+    power_care_publish_locked();
+    if (relocked) {
+        xSemaphoreGive(s_care_i2c_lock);
+    }
     ESP_LOGI(TAG, "AXP2101 online (0x%02X, factory ICC=%u mA, CV=%u mV, thermal=80C)",
              AXP2101_I2C_ADDR, (unsigned)pmic_icc_code_to_ma(s_factory_icc_code),
              (unsigned)s_active_cv_mv);
@@ -709,6 +759,7 @@ esp_err_t jr_power_read(jr_power_t *out)
     }
     memset(out, 0, sizeof(*out));
     out->percent = 0xFF;
+    out->absent = atomic_load(&s_absent);
     if (s_snap_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
     }

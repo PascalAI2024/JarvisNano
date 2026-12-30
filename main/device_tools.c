@@ -1677,10 +1677,30 @@ bool device_try_local_tool(const jr_command_t *cmd)
             xSemaphoreGive(s_brain_lock);
         }
         const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        /* A silent power chip: null, not "not charging, no USB". */
+        char power_json[192];
+        if (bat.absent) {
+            strlcpy(power_json,
+                    "\"battery_pct\":-1,\"charging\":null,\"usb\":null,"
+                    "\"care_enabled\":null,\"care_holding\":null,"
+                    "\"pmic_die_c\":null,\"eta_min\":null,\"rate_pct_hr\":null",
+                    sizeof power_json);
+        } else {
+            snprintf(power_json, sizeof power_json,
+                "\"battery_pct\":%d,\"charging\":%s,\"usb\":%s,"
+                "\"care_enabled\":%s,\"care_holding\":%s,\"pmic_die_c\":%s,"
+                "\"eta_min\":%d,\"rate_pct_hr\":%.1f",
+                batt_pct,
+                (have_bat && bat.charging) ? "true" : "false",
+                (have_bat && bat.usb_present) ? "true" : "false",
+                care.enabled ? "true" : "false",
+                care.holding ? "true" : "false",
+                pmic_c_str,
+                (int)eta_min,
+                (double)ana.rate_pct_x10_hr / 10.0);
+        }
         const int written = snprintf(out, cap,
-            "{\"battery_pct\":%d,\"charging\":%s,\"usb\":%s,"
-            "\"care_enabled\":%s,\"care_holding\":%s,\"pmic_die_c\":%s,"
-            "\"eta_min\":%d,\"rate_pct_hr\":%.1f,"
+            "{%s,"
             "\"wifi_rssi\":%d,\"chip_temp_c\":%d,\"volume\":%d,"
             "\"brightness\":%u,\"watch_style\":\"%s\",\"character\":\"%s\",\"screen\":\"%s\","
             "\"desk_mode\":\"%s\",\"muted\":%s,\"hbm\":%s,\"holo\":%s,\"ui_sounds\":%s,"
@@ -1688,14 +1708,7 @@ bool device_try_local_tool(const jr_command_t *cmd)
             "\"fps\":%u,\"render_ms\":%u,\"flush_errors\":%u,"
             "\"tools\":%u,\"show_expression\":%s,"
             "\"heap\":%u,\"largest_block\":%u}",
-            batt_pct,
-            (have_bat && bat.charging) ? "true" : "false",
-            (have_bat && bat.usb_present) ? "true" : "false",
-            care.enabled ? "true" : "false",
-            care.holding ? "true" : "false",
-            pmic_c_str,
-            (int)eta_min,
-            (double)ana.rate_pct_x10_hr / 10.0,
+            power_json,
             have_net ? (int)net.rssi : 0,
             have_temp ? (int)lroundf(temp_c) : 0,
             s_out_vol,

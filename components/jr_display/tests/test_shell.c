@@ -501,6 +501,13 @@ static void test_status_sheet_is_the_device_in_nine_rows(void)
     CHECK(strcmp(s_detail_value[1], "ON USB") == 0, "no gauge on usb, got '%s'",
           s_detail_value[1]);
 
+    jr_display_power_unknown();
+    sp_compose();
+    CHECK(strcmp(s_detail_value[0], "UNKNOWN") == 0, "silent chip, got '%s'",
+          s_detail_value[0]);
+    CHECK(strcmp(s_detail_value[1], "UNKNOWN") == 0, "silent chip power, got '%s'",
+          s_detail_value[1]);
+
     /* At rest the UPDATE row answers readiness instead of naming a non-event. */
     jr_display_ota_set(JR_DISPLAY_OTA_IDLE, 0U, 0U, 0xFFU, true);
     sp_compose();
@@ -586,6 +593,11 @@ static void test_status_headline_says_the_worst_thing_first(void)
     jr_display_power_set(0xFFU, 0U, true, false);
     h = sp_headline(JR_DISPLAY_SPACE_STATUS);
     CHECK(strcmp(h, "NO BATTERY") == 0, "no gauge outranks all, got '%s'", h);
+    /* A silent power chip is unknown, not "no battery" and not "on cell". */
+    jr_display_power_unknown();
+    h = sp_headline(JR_DISPLAY_SPACE_STATUS);
+    CHECK(strcmp(h, "PWR UNKNOWN") == 0, "silent power chip, got '%s'", h);
+    CHECK(strcmp(sp_power_word(s_power_word), "UNKNOWN") == 0, "power word");
     jr_display_ota_set(JR_DISPLAY_OTA_RECEIVING, 42U, 0U, 1U, true);
     h = sp_headline(JR_DISPLAY_SPACE_STATUS);
     CHECK(strcmp(h, "UPDATE 42%") == 0, "an update outranks everything");
@@ -929,6 +941,31 @@ static uint16_t *render_frame(void)
         apply_space_overlay(&s_display, y, y2, fb + (size_t)y * HUD_W);
     }
     return fb;
+}
+
+/* The status face, in both looks, must not draw a silent power chip the same
+ * way it draws an empty battery holder. */
+static void test_status_face_shows_a_silent_power_chip(void)
+{
+    static const jr_glass3_mode_t looks[] = { JR_GLASS3_CLASSIC, JR_GLASS3_AUTO };
+    for (int i = 0; i < 2; ++i) {
+        reset_nav();
+        jr_display_glass3_set(looks[i]);
+        stage_ring_at_rest(JR_DISPLAY_SPACE_STATUS, JR_DISPLAY_OTA_IDLE, 0U);
+        jr_display_power_set(0xFFU, 0U, false, false);
+        sp_compose();
+        uint16_t *none = render_frame();
+        jr_display_power_unknown();
+        sp_compose();
+        uint16_t *unknown = render_frame();
+        CHECK(none && unknown &&
+                  memcmp(none, unknown, (size_t)HUD_W * HUD_H * sizeof *none) != 0,
+              "look %d draws unknown like no battery", i);
+        free(none);
+        free(unknown);
+    }
+    jr_display_glass3_set(JR_GLASS3_CLASSIC);
+    reset_nav();
 }
 
 static int radius_of(int i)
@@ -9164,6 +9201,7 @@ int main(void)
     test_ota_names_fit_their_column();
     test_status_sheet_is_the_device_in_nine_rows();
     test_status_headline_says_the_worst_thing_first();
+    test_status_face_shows_a_silent_power_chip();
     test_status_face_follows_the_links();
     test_shade_readouts_survive_at_100();
 

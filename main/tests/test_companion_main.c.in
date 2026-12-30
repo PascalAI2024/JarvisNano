@@ -21,7 +21,7 @@ typedef struct {
     uint32_t sample_seq, age_ms;
     uint16_t millivolts;
     uint8_t percent;
-    bool charging, usb_present;
+    bool charging, usb_present, absent;
 } jr_power_t;
 static _Atomic bool s_voice_privacy_paused, s_ota_active;
 static uint32_t s_companion_activity_ms, s_glance_until_ms, s_rtc_sleep_magic;
@@ -66,6 +66,7 @@ static void jr_display_set_hud_env(uint8_t pct, bool charging, bool privacy,
 static void jr_display_power_set(uint8_t pct, uint16_t mv, bool usb, bool charging) {
     (void)mv; (void)usb; (void)charging; power_percent = pct;
 }
+static void jr_display_power_unknown(void) { power_percent = UINT8_MAX; }
 static void jr_display_clock_set(bool valid, int h, int m, int s) {
     (void)s; clock_valid = valid; clock_hour = h; clock_minute = m; ++clock_calls;
 }
@@ -180,6 +181,10 @@ int main(void) {
         CHECK(s_companion_activity_ms == 2000 && s_voice_privacy_paused);
         CHECK(voice_busy == (flag == 8));
     }
+    reset(); power = (jr_power_t){.percent = UINT8_MAX, .absent = true};
+    power_error = 1;
+    companion_boot_seed();
+    CHECK(power_percent == UINT8_MAX && env_percent == UINT8_MAX);
     for (int cause = 0; cause < 4; ++cause) {
         for (int magic = 0; magic < 2; ++magic) {
             for (int valid = 0; valid < 2; ++valid) {

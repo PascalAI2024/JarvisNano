@@ -853,6 +853,9 @@ void jr_display_ota_set(jr_display_ota_state_t state, uint8_t percent,
                         uint8_t active_slot, uint8_t target_slot,
                         bool preflight_ok);
 
+/* The power chip does not answer: STATUS says unknown, not "no battery". */
+void jr_display_power_unknown(void);
+
 /* AXP2101 truth for STATUS and the charging rim. percent is 0..100 or
  * 0xff when no battery sample exists. Edge animations are owned by the caller;
  * this setter only publishes bounded state. */

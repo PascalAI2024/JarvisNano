@@ -1,0 +1,291 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * The real jr_power.c against a fake AXP2101: chip present, chip missing,
+ * chip that stops answering halfway.
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fake_idf.h"
+
+__PRODUCTION_SOURCE__
+
+static unsigned checks;
+#define CHECK(test) do { ++checks; if (!(test)) { \
+    fprintf(stderr, "FAIL line=%d: %s\n", __LINE__, #test); exit(1); } } while (0)
+
+/* ---- the fake chip ------------------------------------------------------ */
+
+static struct {
+    uint8_t regs[256];
+    unsigned transactions, fail_from, fail_once_at;
+    bool missing;
+    char writes[1024];
+    char trace[2048];                 /* every transaction, in order */
+    unsigned write_count, devices, tasks;
+    char log[4096];
+    unsigned warnings;
+} chip;
+
+static void chip_reset(void)
+{
+    memset(&chip, 0, sizeof chip);
+    chip.regs[0x00] = 0x28;   /* USB good, battery present */
+    chip.regs[0x01] = 0x20;   /* charging */
+    chip.regs[0x18] = 0x02;   /* charger on, gauge off: bring-up turns it on */
+    chip.regs[0x30] = 0x02;   /* TS on: bring-up clears it */
+    chip.regs[0x62] = 0x0A;   /* 400 mA */
+    chip.regs[0x64] = 0x03;   /* 4.2 V */
+    chip.regs[0x65] = 0x02;
+}
+
+static void traced(char kind, uint8_t reg)
+{
+    const size_t used = strlen(chip.trace);
+    snprintf(chip.trace + used, sizeof chip.trace - used, "%c%02X ", kind, reg);
+}
+
+static bool chip_answers(void)
+{
+    ++chip.transactions;
+    if (chip.missing) return false;
+    if (chip.fail_from != 0 && chip.transactions >= chip.fail_from) return false;
+    return chip.transactions != chip.fail_once_at;
+}
+
+void fake_log(char level, const char *format, ...)
+{
+    const size_t used = strlen(chip.log);
+    va_list args;
+    va_start(args, format);
+    if (used + 2 < sizeof chip.log) {
+        chip.log[used] = level;
+        chip.log[used + 1] = ' ';
+        vsnprintf(chip.log + used + 2, sizeof chip.log - used - 3, format, args);
+        strcat(chip.log, "\n");
+    }
+    va_end(args);
+    if (level == 'W') ++chip.warnings;
+}
+
+const char *esp_err_to_name(esp_err_t err) { (void)err; return "err"; }
+
+esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus,
+                                    const i2c_device_config_t *cfg,
+                                    i2c_master_dev_handle_t *out)
+{
+    CHECK(cfg->device_address == 0x34);
+    ++chip.devices;
+    *out = &chip;
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_probe(i2c_master_bus_handle_t bus, uint16_t address,
+                           int timeout_ms)
+{
+    CHECK(address == 0x34);
+    traced('p', (uint8_t)address);
+    return chip_answers() ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t *tx,
+                              size_t tx_len, int timeout_ms)
+{
+    CHECK(dev == &chip && tx_len == 2);
+    const size_t used = strlen(chip.writes);
+    snprintf(chip.writes + used, sizeof chip.writes - used, "%02X=%02X ",
+             tx[0], tx[1]);
+    ++chip.write_count;
+    traced('w', tx[0]);
+    if (!chip_answers()) return ESP_FAIL;
+    if (tx[0] != 0x49) chip.regs[tx[0]] = tx[1];
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t dev,
+                                      const uint8_t *tx, size_t tx_len,
+                                      uint8_t *rx, size_t rx_len,
+                                      int timeout_ms)
+{
+    CHECK(dev == &chip && tx_len == 1);
+    traced('r', tx[0]);
+    if (!chip_answers()) return ESP_FAIL;
+    memcpy(rx, &chip.regs[tx[0]], rx_len);
+    return ESP_OK;
+}
+
+esp_err_t esp_board_manager_get_periph_handle(const char *name, void **out)
+{
+    static int bus;
+    *out = &bus;
+    return ESP_OK;
+}
+
+int64_t esp_timer_get_time(void) { return 1000000; }
+void *heap_caps_malloc(size_t size, int caps) { return calloc(1, size); }
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *b) { return b; }
+int xSemaphoreTake(SemaphoreHandle_t lock, int ticks) { return pdTRUE; }
+int xSemaphoreGive(SemaphoreHandle_t lock) { return pdTRUE; }
+BaseType_t xTaskCreate(void (*fn)(void *), const char *name, int stack,
+                       void *arg, int priority, TaskHandle_t *out)
+{
+    ++chip.tasks;
+    *out = &chip;
+    return pdPASS;
+}
+void vTaskDelay(int ticks) { }
+void vTaskDelete(TaskHandle_t task) { }
+void vTaskDeleteWithCaps(TaskHandle_t task) { }
+
+/* ---- cases -------------------------------------------------------------- */
+
+/* Every write bring-up makes to a healthy chip in chip_reset() state. */
+#define HEALTHY_WRITES \
+    "30=1D 68=01 65=01 18=0A 41=0C 49=FF "
+
+static void check_unknown(void)
+{
+    jr_power_t power;
+    jr_power_care_status_t care;
+    CHECK(jr_power_read(&power) == ESP_ERR_INVALID_STATE);
+    CHECK(power.sample_seq == 0 && power.percent == 0xFF);
+    CHECK(power.millivolts == 0);
+#ifdef JR_HAS_ABSENT
+    CHECK(power.absent);
+#endif
+    jr_power_care_status(&care);
+    CHECK(care.cv_mv == 0 && care.icc_ma == 0 && care.factory_icc_ma == 0);
+    CHECK(care.vbus_mv == 0 && care.vsys_mv == 0 && care.pmic_die_c == -128);
+    CHECK(!care.holding && !care.thermal_pause && !care.thermal_throttle);
+}
+
+static void present(void)
+{
+    jr_power_t power;
+    jr_power_care_status_t care;
+    CHECK(jr_power_start() == ESP_OK);
+    CHECK(strcmp(chip.writes, HEALTHY_WRITES) == 0);
+    CHECK(strstr(chip.log, "AXP2101 online (0x34, factory ICC=400 mA, CV=4200 mV"));
+    CHECK(chip.warnings == 0 && chip.tasks == 1);
+    /* The two checks: an address probe before anything else, and a status read
+     * after the last write. Everything between is as it was. */
+    CHECK(strcmp(chip.trace,
+                 "p34 r30 w30 r68 w68 r62 r65 w65 r64 r18 w18 r41 w41 w49 r00 ") == 0);
+    jr_power_care_status(&care);
+    CHECK(care.cv_mv == 4200 && care.icc_ma == 400 && care.factory_icc_ma == 400);
+    CHECK(jr_power_read(&power) == ESP_ERR_INVALID_STATE);   /* warming up */
+#ifdef JR_HAS_ABSENT
+    CHECK(!power.absent);
+#endif
+}
+
+static void present_one_glitch(void)
+{
+    /* One lost transaction is not a missing chip, whichever one it is. */
+    chip.fail_once_at = 1;
+    CHECK(jr_power_start() == ESP_OK);
+    CHECK(strcmp(chip.writes, HEALTHY_WRITES) == 0);
+    CHECK(strstr(chip.log, "AXP2101 online"));
+}
+
+static void missing(void)
+{
+    chip.missing = true;
+    CHECK(jr_power_start() != ESP_OK);
+    CHECK(chip.write_count == 0 && chip.tasks == 0);
+    CHECK(strstr(chip.log, "online") == NULL);
+    CHECK(chip.warnings == 1);
+    check_unknown();
+    CHECK(jr_power_start() != ESP_OK);        /* /api/sensors retries */
+    CHECK(chip.warnings == 1);
+    CHECK(chip.devices == 0);                 /* nothing to talk to */
+
+    uint8_t on = 7, off = 7;
+    const unsigned before = chip.transactions;
+    CHECK(jr_power_off() == ESP_ERR_INVALID_STATE);
+    CHECK(jr_power_boot_status(&on, &off) == ESP_ERR_INVALID_STATE);
+    CHECK(jr_power_set_battery_care(true) == ESP_ERR_INVALID_STATE);
+    jr_power_care_tick(true, 90, 70);
+    CHECK(chip.transactions == before && chip.write_count == 0);
+    CHECK(jr_power_get_battery_care());       /* the preference is kept */
+}
+
+static void halfway(void)
+{
+    /* Stop answering after each transaction of a healthy bring-up in turn. */
+    CHECK(jr_power_start() == ESP_OK);
+    const unsigned total = chip.transactions;
+    CHECK(total > 6);
+    for (unsigned n = 2; n <= total; ++n) {
+        chip_reset();
+        s_ready = false;
+        s_task = NULL;
+        chip.fail_from = n;
+        CHECK(jr_power_start() != ESP_OK);
+        CHECK(chip.tasks == 0);
+        CHECK(strstr(chip.log, "online") == NULL);
+        check_unknown();
+    }
+}
+
+static void recovers(void)
+{
+    chip.missing = true;
+    CHECK(jr_power_start() != ESP_OK);
+    (void)jr_power_set_battery_care(true);    /* restored from NVS */
+    chip.missing = false;
+    CHECK(jr_power_start() == ESP_OK);
+    CHECK(strstr(chip.log, "AXP2101 online"));
+    CHECK(chip.regs[0x64] == 0x01);           /* the pending 4.0 V landed */
+    jr_power_care_status_t care;
+    jr_power_care_status(&care);
+    CHECK(care.enabled && care.cv_mv == 4000);
+    jr_power_t power;
+    (void)jr_power_read(&power);
+#ifdef JR_HAS_ABSENT
+    CHECK(!power.absent);
+#endif
+}
+
+static void halfway_keeps_pending_care(void)
+{
+    (void)jr_power_set_battery_care(true);    /* before the chip is up */
+    CHECK(jr_power_start() == ESP_OK);
+    const unsigned total = chip.transactions;
+    chip_reset();
+    s_ready = false;
+    s_task = NULL;
+    s_care_cv_pending = true;
+    chip.fail_from = total;                   /* dies after the CV write */
+    CHECK(jr_power_start() != ESP_OK);
+    CHECK(s_care_cv_pending);
+}
+
+static const struct {
+    const char *name;
+    void (*run)(void);
+} CASES[] = {
+    {"present", present},
+    {"present_one_glitch", present_one_glitch},
+    {"missing", missing},
+    {"halfway", halfway},
+    {"recovers", recovers},
+    {"halfway_keeps_pending_care", halfway_keeps_pending_care},
+};
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 2);
+    for (size_t i = 0; i < sizeof CASES / sizeof CASES[0]; ++i) {
+        if (strcmp(argv[1], "--list") == 0) {
+            puts(CASES[i].name);
+        } else if (strcmp(argv[1], CASES[i].name) == 0) {
+            chip_reset();
+            CASES[i].run();
+            printf("ok %s checks=%u\n", CASES[i].name, checks);
+            return 0;
+        }
+    }
+    return strcmp(argv[1], "--list") == 0 ? 0 : 2;
+}

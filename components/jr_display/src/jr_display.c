@@ -3523,6 +3523,7 @@ typedef struct {
 static RTC_NOINIT_ATTR act_rtc_t s_act_rtc;
 static bool s_act_restored;               /* app task only */
 static volatile uint32_t s_power_word = 0xFFu; /* pct | mv<<8 | usb/charge */
+#define SP_POWER_UNKNOWN_BIT (1u << 26)        /* the power chip is silent  */
 /* STATUS links: bit0 wifi, bit1 session open, bits3:2 tools (0 none,
  * 1 starting, 2 ready), bit4 desk live, bit5 radio saving, bits15:8 -dBm,
  * bits23:16 die temperature + 40 (0 = no reading), bits27:24 CPU MHz / 20. */
@@ -3878,6 +3879,9 @@ static int sp_uptime(char *dst, int len, int cap, uint32_t secs)
 static const char *sp_power_word(uint32_t w)
 {
     const uint32_t pct = w & 0xFFu;
+    if ((w & SP_POWER_UNKNOWN_BIT) != 0u) {
+        return "UNKNOWN";
+    }
     if ((w & (1u << 25)) != 0u) {
         return "CHARGING";
     }
@@ -4251,7 +4255,8 @@ static void sp_compose_detail(int space)
                 (void)sp_volts(s_detail_value[0], len, SP_COL_MAX, millivolts);
             }
         } else {
-            sp_str(s_detail_value[0], 0, SP_COL_MAX, "NONE");
+            sp_str(s_detail_value[0], 0, SP_COL_MAX,
+                   (w & SP_POWER_UNKNOWN_BIT) != 0u ? "UNKNOWN" : "NONE");
         }
         sp_str(s_detail_label[1], 0, SP_COL_MAX, "POWER");
         sp_str(s_detail_value[1], 0, SP_COL_MAX, sp_power_word(w));
@@ -9146,7 +9151,8 @@ static void sp_focal_status(const jr_display_ctx_t *ctx, int y1, int y2,
             lh = sp_str(hdr, lh, (int)sizeof hdr, "% CARE");
         } else {
             lh = sp_str(hdr, 0, (int)sizeof hdr, charging ? "CHG  " : "PWR  ");
-            lh = sp_str(hdr, lh, (int)sizeof hdr, pctbuf);
+            lh = sp_str(hdr, lh, (int)sizeof hdr,
+                        (w & SP_POWER_UNKNOWN_BIT) != 0u ? "UNKNOWN" : pctbuf);
             if (have_gauge) lh = sp_str(hdr, lh, (int)sizeof hdr, "%");
         }
         lh = sp_fit_width(GLASS_FONT_TEXT, hdr, lh, 1, 210);
@@ -10083,6 +10089,9 @@ static const char *sp_headline(int space)
         const uint32_t lk = __atomic_load_n(&s_links_word, __ATOMIC_ACQUIRE);
         const uint32_t pct = w & 0xFFu;
         const bool charging = (w & (1u << 25)) != 0u;
+        if ((w & SP_POWER_UNKNOWN_BIT) != 0u) {
+            return "PWR UNKNOWN";    /* 12 glyphs at most on the focal face */
+        }
         if (pct > 100u) {
             return "NO BATTERY";
         }
@@ -15873,6 +15882,17 @@ void jr_display_activity_push(const char *kind, const char *summary)
     n = n < (uint32_t)ACT_MAX ? n + 1u : n;
     __atomic_store_n(&s_act_count, n, __ATOMIC_RELEASE);
     act_rtc_save(n);
+    data_rev_bump();
+    nav_wake();
+}
+
+void jr_display_power_unknown(void)
+{
+    const uint32_t word = 0xFFu | SP_POWER_UNKNOWN_BIT;
+    if (__atomic_load_n(&s_power_word, __ATOMIC_ACQUIRE) == word) {
+        return;
+    }
+    __atomic_store_n(&s_power_word, word, __ATOMIC_RELEASE);
     data_rev_bump();
     nav_wake();
 }
