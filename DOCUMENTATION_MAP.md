@@ -21,6 +21,7 @@ When two files disagree, trust them in this order:
 | [Start here](docs/START_HERE.md) | [Interactive showcase](https://pascalai2024.github.io/JarvisNano/), [simulator](https://pascalai2024.github.io/JarvisNano/deck/), hardware and pairing paths |
 | [`README.md`](README.md) | Product showcase, live display gallery, capabilities, workflows, quick start |
 | [Interactive showcase](docs/SHOWCASE.md) | Build and preview the static GitHub Pages site and offline simulator |
+| [Simulators](docs/SIMULATORS.md) | What can stand in for the board, and which ESP32 simulators agents could try |
 | [Energy and performance](docs/ENERGY_RESEARCH.md) | Research shortlist, board measurements, refresh policy and follow-up experiments |
 | [Guided tour](docs/TOUR.md) | Voice navigation, hands-on practice and read-only checks |
 | [Codex Studio](docs/CODEX.md) | Offline demo, expressions, images, progress cards, physical replies and the paired CLI |
