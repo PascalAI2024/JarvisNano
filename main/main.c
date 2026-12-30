@@ -7231,7 +7231,6 @@ void app_main(void)
     ESP_LOGI(TAG, "=====================================================");
     ESP_LOGI(TAG, " JarvisRobot v5  |  hexagonal core  |  voice boot     ");
     ESP_LOGI(TAG, "=====================================================");
-    abort();   /* DELIBERATE BREAK: proves the start-up check goes red */
 
     /* Route cJSON parse/print trees to PSRAM first (internal fallback) to
      * keep internal SRAM fragmentation low for Wi-Fi/TLS handshakes. */
