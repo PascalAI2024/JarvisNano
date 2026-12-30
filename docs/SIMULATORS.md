@@ -66,7 +66,7 @@ A green job means the image starts in the simulator. It says nothing about a rea
 
 The firmware used to log `AXP2101 online` even when no power chip was there, because `power_bring_up()` in `components/jr_power/src/jr_power.c` ignored the I2C errors. QEMU and Jumperly showed the same message.
 
-Fixed on December 30, 2026. The firmware now says the chip is online only when every start-up exchange with it worked. Otherwise it tries the whole sequence up to three times, logs one `AXP2101 not answering` warning, and starts normally with the power state unknown: `PWR UNKNOWN` on the status screen and `null` or `-1` over HTTP. Host tests cover the chip present, missing and failing at every step. **Nobody has tested the fix on a real board.**
+Fixed on December 30, 2026. The firmware now says the chip is online only when every start-up exchange with it worked. Otherwise it tries the whole sequence up to three times, logs one `AXP2101 not answering` warning, and starts normally with the power state unknown: `PWR --` on the status screen, `UNKNOWN` on its detail sheet, and `null` or an existing "no reading" value (`-1`, `-128`) over HTTP. Host tests cover the chip present, missing and failing at every step. **Nobody has tested the fix on a real board.**
 
 ## All the tools tried
 
