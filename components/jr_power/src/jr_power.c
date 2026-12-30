@@ -71,6 +71,7 @@
 
 #define AXP2101_I2C_TIMEOUT_MS  100
 #define AXP2101_PRESENCE_TRIES  3
+#define AXP2101_PRESENCE_GAP_MS 20   /* ride out a brief bus fault */
 /* At most ONE diagnostic burst after PKEY/battery per pass. Do not add seven
  * 100 ms timeouts to the power-key polling interval on a broken bus. */
 #define POWER_CHARGE_TIMEOUT_MS 20
@@ -424,6 +425,9 @@ static esp_err_t power_bring_up(void)
      * writes nothing, and the driver logs no error when nobody replies. */
     err = ESP_FAIL;
     for (int i = 0; i < AXP2101_PRESENCE_TRIES && err != ESP_OK; ++i) {
+        if (i > 0) {
+            vTaskDelay(pdMS_TO_TICKS(AXP2101_PRESENCE_GAP_MS));
+        }
         err = i2c_master_probe(bus, AXP2101_I2C_ADDR, AXP2101_I2C_TIMEOUT_MS);
     }
     if (err != ESP_OK) {
@@ -530,6 +534,9 @@ static esp_err_t power_bring_up(void)
     uint8_t status = 0;
     err = ESP_FAIL;
     for (int i = 0; i < AXP2101_PRESENCE_TRIES && err != ESP_OK; ++i) {
+        if (i > 0) {
+            vTaskDelay(pdMS_TO_TICKS(AXP2101_PRESENCE_GAP_MS));
+        }
         err = pmic_read_reg(AXP2101_REG_STATUS1, &status);
     }
     if (err != ESP_OK) {

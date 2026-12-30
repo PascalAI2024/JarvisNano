@@ -182,11 +182,22 @@ static void present(void)
 
 static void present_one_glitch(void)
 {
-    /* One lost transaction is not a missing chip, whichever one it is. */
+    /* A lost address probe is retried and changes nothing. */
     chip.fail_once_at = 1;
     CHECK(jr_power_start() == ESP_OK);
     CHECK(strcmp(chip.writes, HEALTHY_WRITES) == 0);
     CHECK(strstr(chip.log, "AXP2101 online"));
+    const unsigned total = chip.transactions;
+    /* Losing any one later transaction is not a missing chip either. A lost
+     * read may skip the write that depends on it, as before. */
+    for (unsigned n = 2; n <= total; ++n) {
+        chip_reset();
+        s_ready = false;
+        s_task = NULL;
+        chip.fail_once_at = n;
+        CHECK(jr_power_start() == ESP_OK);
+        CHECK(strstr(chip.log, "AXP2101 online"));
+    }
 }
 
 static void missing(void)
