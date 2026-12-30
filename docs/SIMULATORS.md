@@ -42,7 +42,7 @@ ESP32SIM_ROM_DIR=~/.esp32sim/roms ./esp32sim-0.5.0-linux-x86_64/esp32sim --board
 
 ### A firmware bug it found
 
-The firmware logs `AXP2101 online` even when no power chip is there. `power_bring_up()` ignores the I2C errors and marks itself ready (`components/jr_power/src/jr_power.c`). QEMU and Jumperly showed the same message. Not fixed yet.
+The firmware logs `AXP2101 online` even when no power chip is there. `power_bring_up()` ignores the I2C errors and marks itself ready (`components/jr_power/src/jr_power.c`). QEMU and Jumperly showed the same message. A fix and a start-up check for every build are in progress.
 
 ## All the tools tried
 
