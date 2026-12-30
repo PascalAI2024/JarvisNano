@@ -7388,7 +7388,6 @@ void app_main(void)
         ESP_LOGW(TAG, "PCF85063 unavailable: %s", esp_err_to_name(rtc_err));
     }
 #else
-    abort();  /* TEMPORARY: proves the boot check goes red; reverted next */
     ESP_LOGI(TAG, "wall clock: 1.75C has no PCF85063; using SNTP");
 #endif
     /* Seed with the CURRENT tick, not 0: the first mood step runs ~14 s into
