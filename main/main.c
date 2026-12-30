@@ -1163,8 +1163,13 @@ static void restore_battery_care(void)
     if (nvs_open("app", NVS_READONLY, &h) == ESP_OK) {
         if (nvs_get_u8(h, "bat_care", &v) == ESP_OK) {
             (void)jr_power_set_battery_care(v != 0U);
-            ESP_LOGI(TAG, "battery care restored: %s",
-                     v != 0U ? "desk 80%" : "travel 100%");
+            if (jr_power_unavailable()) {
+                ESP_LOGI(TAG, "battery care not applied, power chip unavailable: saved %s",
+                         v != 0U ? "desk 80%" : "travel 100%");
+            } else {
+                ESP_LOGI(TAG, "battery care restored: %s",
+                         v != 0U ? "desk 80%" : "travel 100%");
+            }
         }
         nvs_close(h);
     }
@@ -1849,10 +1854,14 @@ static void companion_boot_seed(void)
     jr_display_set_hud_env(have_power ? battery.percent : UINT8_MAX,
                           have_power && battery.charging,
                           atomic_load(&s_voice_privacy_paused), 0.0f, 0.0f);
-    jr_display_power_set(have_power ? battery.percent : UINT8_MAX,
-                        have_power ? battery.millivolts : 0U,
-                        have_power && battery.usb_present,
-                        have_power && battery.charging);
+    if (jr_power_unavailable()) {
+        jr_display_power_unknown_set();
+    } else {
+        jr_display_power_set(have_power ? battery.percent : UINT8_MAX,
+                            have_power ? battery.millivolts : 0U,
+                            have_power && battery.usb_present,
+                            have_power && battery.charging);
+    }
     struct tm local;
     const bool valid = device_wall_time(&local);
     jr_display_clock_set(valid, valid ? local.tm_hour : 0,
@@ -4386,11 +4395,15 @@ static void voice_task(void *arg)
                 have_imu ? imu.roll_deg : 0.0f,
                 have_imu ? imu.pitch_deg : 0.0f);
             shell_update_light(have_imu ? &imu : NULL);
-            jr_display_power_set(
-                have_power ? bat.percent : 0xFFU,
-                have_power ? bat.millivolts : 0U,
-                have_power && bat.usb_present,
-                have_power && bat.charging);
+            if (jr_power_unavailable()) {
+                jr_display_power_unknown_set();
+            } else {
+                jr_display_power_set(
+                    have_power ? bat.percent : 0xFFU,
+                    have_power ? bat.millivolts : 0U,
+                    have_power && bat.usb_present,
+                    have_power && bat.charging);
+            }
 
             static bool power_seen;
             static bool last_usb;
@@ -7362,7 +7375,7 @@ void app_main(void)
         ESP_LOGW(TAG, "imu sampler unavailable: %s", esp_err_to_name(imu_err));
     }
     esp_err_t pwr_err = jr_power_start();
-    if (pwr_err != ESP_OK) {
+    if (pwr_err != ESP_OK && !jr_power_unavailable()) {   /* jr_power warned */
         ESP_LOGW(TAG, "battery sampler unavailable: %s", esp_err_to_name(pwr_err));
     }
     jr_power_analytics_init(&s_power_analytics);

@@ -30,6 +30,7 @@ static bool image_in_probation(void) { return s_test_probation; }
 static int esp_sleep_get_wakeup_cause(void) { return s_test_wake_cause; }
 esp_err_t jr_power_read(jr_power_t *out)
 { *out = s_test_power; return s_test_power_error; }
+bool jr_power_unavailable(void) { return false; }
 static bool device_wall_time(struct tm *out)
 {
     memset(out, 0, sizeof *out);

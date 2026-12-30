@@ -591,6 +591,38 @@ static void test_status_headline_says_the_worst_thing_first(void)
     CHECK(strcmp(h, "UPDATE 42%") == 0, "an update outranks everything");
 }
 
+/* A power chip that does not answer is "unknown", never "no battery". */
+static void test_unknown_power_says_so(void)
+{
+    stage_power(JR_DISPLAY_OTA_IDLE, 0U, JR_DISPLAY_OVERLAY_DETAIL);
+    links(true, -40, "198.51.100.7", false, 2U, false, true);
+
+    jr_display_power_set(0xFFU, 0U, false, false);
+    sp_compose();
+    CHECK(strcmp(sp_headline(JR_DISPLAY_SPACE_STATUS), "NO BATTERY") == 0, "old headline");
+    CHECK(strcmp(s_detail_value[0], "NONE") == 0, "old battery row, got '%s'", s_detail_value[0]);
+    CHECK(strcmp(s_detail_value[1], "ON CELL") == 0, "old power row, got '%s'", s_detail_value[1]);
+
+    uint32_t revision = atomic_load(&s_data_rev);
+    jr_display_power_unknown_set();
+    CHECK(atomic_load(&s_data_rev) != revision, "the change is published");
+    revision = atomic_load(&s_data_rev);
+    jr_display_power_unknown_set();
+    CHECK(atomic_load(&s_data_rev) == revision, "a repeat is not");
+    sp_compose();
+    const char *h = sp_headline(JR_DISPLAY_SPACE_STATUS);
+    CHECK(strcmp(h, "PWR UNKNOWN") == 0 && strlen(h) < (size_t)SP_LABEL_CAP,
+          "headline, got '%s'", h);
+    CHECK(strcmp(s_detail_value[0], "UNKNOWN") == 0, "battery row, got '%s'", s_detail_value[0]);
+    CHECK(strcmp(s_detail_value[1], "UNKNOWN") == 0, "power row, got '%s'", s_detail_value[1]);
+    CHECK(strcmp(sp_power_word(s_power_word), "UNKNOWN") == 0, "power word");
+
+    jr_display_power_set(74U, 4020U, true, true);
+    sp_compose();
+    CHECK(strcmp(s_detail_value[0], "74% 4.02V") == 0 &&
+          strcmp(s_detail_value[1], "CHARGING") == 0, "readings come back");
+}
+
 /* THE CLOSED FACE FOLLOWS THE LINKS. Lamps: "LINK TOOLS" above the ring,
  * ink when up, dim when not — counted as ink pixels in the lamp band. Bars:
  * accent pixels inside the ring's bottom line rise with RSSI and vanish when
@@ -9164,6 +9196,7 @@ int main(void)
     test_ota_names_fit_their_column();
     test_status_sheet_is_the_device_in_nine_rows();
     test_status_headline_says_the_worst_thing_first();
+    test_unknown_power_says_so();
     test_status_face_follows_the_links();
     test_shade_readouts_survive_at_100();
 

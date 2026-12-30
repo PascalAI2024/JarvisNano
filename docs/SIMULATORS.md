@@ -37,12 +37,36 @@ ESP32SIM_ROM_DIR=~/.esp32sim/roms ./esp32sim-0.5.0-linux-x86_64/esp32sim --board
 ```
 
 - **Touch:** `--script touch.txt`, with lines such as `20.0 touch 233 327 1` and `20.12 touch 233 327 0`.
-- **Wi-Fi and HTTP:** `--realtime --wifi ssid=simnet,psk=simpass123 --hostfwd tcp:127.0.0.1:8099-10.0.2.15:80 --flash-at 0x9000=nvs.bin`. Build `nvs.bin` with ESP-IDF's `nvs_partition_gen.py` (size 0x6000), namespace `app`, keys `wifi_ssid`, `wifi_password` and `pair_token_h` (SHA-256 of a made-up token).
+- **Wi-Fi and HTTP:** `--realtime --wifi ssid=simnet,psk=simpass123 --hostfwd tcp:127.0.0.1:8099-GUEST_IP:80 --flash-at 0x9000=nvs.bin`. `GUEST_IP` is the address after `got ip:` in the device's log. Build `nvs.bin` with ESP-IDF's `nvs_partition_gen.py` (size 0x6000), namespace `app`, keys `wifi_ssid`, `wifi_password` and `pair_token_h` (SHA-256 of a made-up token).
 - **Missing chips:** `--board custom --device 2:466:466:6:co5300` in place of the board.
 
-### A firmware bug it found
+### The start-up check on every build
 
-The firmware logs `AXP2101 online` even when no power chip is there. `power_bring_up()` ignores the I2C errors and marks itself ready (`components/jr_power/src/jr_power.c`). QEMU and Jumperly showed the same message. Not fixed yet.
+The [Firmware boot](../.github/workflows/firmware-boot.yml) job runs on every pull request and every push to `main`. It builds the release firmware, then `scripts/sim-boot-check.sh` starts that image twice:
+
+| Run | Setup | Passes when |
+|---|---|---|
+| `board` | The board model with its chips | The log says `boot complete` and `AXP2101 online`, and there is a screenshot |
+| `chips-missing` | A bare screen, no I2C chips | The log says `boot complete`, never says `AXP2101 online`, has exactly one `AXP2101 not answering` warning, and there is a screenshot |
+
+- **Fixed downloads:** the script pins the simulator (v0.5.0) and Espressif's chip ROMs (release 20260528) by version and SHA-256, and stops if a file differs. The ROM checksum matches the one Espressif publishes. The simulator's authors publish none, so that one only proves the file hasn't changed since we tested it.
+- **No internet, no keys:** the simulator runs in a container without a network, never gets `--wifi`, and the job uses no secrets.
+- **Results:** the job keeps both logs and screenshots for 7 days as `firmware-boot`, with MAC addresses masked. It never uploads the firmware.
+
+To run it yourself on Linux with Docker:
+
+```bash
+./scripts/build-v5.sh
+./scripts/sim-boot-check.sh   # logs and screenshots in build/sim/
+```
+
+A green job means the image starts in the simulator. It says nothing about a real board.
+
+### A firmware bug it found, now fixed
+
+The firmware used to log `AXP2101 online` even when no power chip was there, because `power_bring_up()` in `components/jr_power/src/jr_power.c` ignored the I2C errors. QEMU and Jumperly showed the same message.
+
+Fixed on December 30, 2026. The firmware now says the chip is online only when every start-up exchange with it worked. Otherwise it tries the whole sequence up to three times, logs one `AXP2101 not answering` warning, and starts normally with the power state unknown: `PWR --` on the status screen, `UNKNOWN` on its detail sheet, and `null` or an existing "no reading" value (`-1`, `-128`) over HTTP. Host tests cover the chip present, missing and failing at every step. **Nobody has tested the fix on a real board.**
 
 ## All the tools tried
 

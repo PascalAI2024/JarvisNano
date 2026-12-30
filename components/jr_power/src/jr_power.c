@@ -70,6 +70,7 @@
 #define AXP2101_DIE_TEMP_INVALID     ((int8_t)-128)
 
 #define AXP2101_I2C_TIMEOUT_MS  100
+#define POWER_BRING_UP_TRIES    3
 /* At most ONE diagnostic burst after PKEY/battery per pass. Do not add seven
  * 100 ms timeouts to the power-key polling interval on a broken bus. */
 #define POWER_CHARGE_TIMEOUT_MS 20
@@ -91,6 +92,8 @@ static const char *TAG = "jr_power";
 
 static i2c_master_dev_handle_t s_dev;
 static bool s_ready;
+static _Atomic bool s_unavailable;   /* the last bring-up failed */
+static _Atomic bool s_warned;
 static TaskHandle_t s_task;
 static volatile bool s_run;
 /* True when the task stack came from PSRAM via xTaskCreateWithCaps — such a
@@ -386,42 +389,25 @@ esp_err_t jr_power_off(void)
                           (uint8_t)(common | AXP2101_COMMON_PWROFF));
 }
 
-static esp_err_t power_bring_up(void)
+/* One pass over the bring-up registers, stopping at the first I2C failure. */
+static esp_err_t power_bring_up_attempt(void)
 {
-    if (s_ready) {
-        return ESP_OK;
-    }
-
-    i2c_master_bus_handle_t bus = NULL;
-    esp_err_t err = esp_board_manager_get_periph_handle("i2c_master", (void **)&bus);
-    if (err != ESP_OK || bus == NULL) {
-        ESP_LOGW(TAG, "i2c_master bus handle unavailable: %s", esp_err_to_name(err));
-        return (err != ESP_OK) ? err : ESP_ERR_INVALID_STATE;
-    }
-
-    const i2c_device_config_t cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address  = AXP2101_I2C_ADDR,
-        .scl_speed_hz    = 400000,
-    };
-    err = i2c_master_bus_add_device(bus, &cfg, &s_dev);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "add AXP2101 @0x%02X failed: %s", AXP2101_I2C_ADDR,
-                 esp_err_to_name(err));
-        return err;
-    }
+    bool locked = false;
 
     /* Enable continuous ADC channels 0x30 = 0x1D (VBAT|VBUS|VSYS|TDIE) while
      * explicitly keeping TS bit1 = 0 (no NTC on board). Touches ZERO rails. */
     uint8_t ch = 0;
-    if (pmic_read_reg(AXP2101_REG_ADC_CH_CTRL, &ch) == ESP_OK) {
-        const uint8_t want_ch = (uint8_t)((ch & (uint8_t)~AXP2101_ADC_CH_TS) |
-                                          AXP2101_ADC_CH_CONTINUOUS);
-        if (want_ch != ch) {
-            (void)pmic_write_reg(AXP2101_REG_ADC_CH_CTRL, want_ch);
+    esp_err_t err = pmic_read_reg(AXP2101_REG_ADC_CH_CTRL, &ch);
+    if (err != ESP_OK) {
+        goto out;
+    }
+    const uint8_t want_ch = (uint8_t)((ch & (uint8_t)~AXP2101_ADC_CH_TS) |
+                                      AXP2101_ADC_CH_CONTINUOUS);
+    if (want_ch != ch) {
+        err = pmic_write_reg(AXP2101_REG_ADC_CH_CTRL, want_ch);
+        if (err != ESP_OK) {
+            goto out;
         }
-    } else {
-        (void)pmic_write_reg(AXP2101_REG_ADC_CH_CTRL, AXP2101_ADC_CH_CONTINUOUS);
     }
 
     /* Enable battery-presence detection. Without this STATUS1[3] can read 0 even
@@ -429,20 +415,26 @@ static esp_err_t power_bring_up(void)
      * the ADC enable this is a detection bit only — no power rail is touched.
      * (XPowersLib enableBattDetection(): BAT_DET_CTRL 0x68 bit0.) */
     uint8_t det = 0;
-    if (pmic_read_reg(AXP2101_REG_BAT_DET_CTRL, &det) == ESP_OK &&
-        !(det & AXP2101_BAT_DET_ENABLE)) {
-        pmic_write_reg(AXP2101_REG_BAT_DET_CTRL, det | AXP2101_BAT_DET_ENABLE);
+    err = pmic_read_reg(AXP2101_REG_BAT_DET_CTRL, &det);
+    if (err == ESP_OK && !(det & AXP2101_BAT_DET_ENABLE)) {
+        err = pmic_write_reg(AXP2101_REG_BAT_DET_CTRL, det | AXP2101_BAT_DET_ENABLE);
+    }
+    if (err != ESP_OK) {
+        goto out;
     }
 
     /* Latch factory 0x62 ICC ceiling (never exceed), set HW thermal foldback
      * 0x65 bits[1:0] = 1 (80 C, RMW preserving 0xFC), and sync CV/CHG_EN state.
      * Touches ZERO DCDC/LDO rail registers (0x80..0x9A). */
-    const bool locked = (s_care_i2c_lock != NULL) &&
-                        (xSemaphoreTake(s_care_i2c_lock, pdMS_TO_TICKS(100)) == pdTRUE);
+    locked = (s_care_i2c_lock != NULL) &&
+             (xSemaphoreTake(s_care_i2c_lock, pdMS_TO_TICKS(100)) == pdTRUE);
 
     uint8_t cc_raw = 0;
-    if (pmic_read_reg(AXP2101_REG_CC_SETTING, &cc_raw) == ESP_OK &&
-        (cc_raw & 0x1Fu) > 0u && (cc_raw & 0x1Fu) <= 21u) {
+    err = pmic_read_reg(AXP2101_REG_CC_SETTING, &cc_raw);
+    if (err != ESP_OK) {
+        goto out;
+    }
+    if ((cc_raw & 0x1Fu) > 0u && (cc_raw & 0x1Fu) <= 21u) {
         s_factory_icc_code = (uint8_t)(cc_raw & 0x1Fu);
     } else {
         s_factory_icc_code = AXP2101_ICC_FALLBACK_CODE;
@@ -450,55 +442,125 @@ static esp_err_t power_bring_up(void)
     s_active_icc_code = s_factory_icc_code;
 
     uint8_t th = 0;
-    if (pmic_read_reg(AXP2101_REG_THERMAL_THRES, &th) == ESP_OK) {
-        const uint8_t want_th = (uint8_t)((th & 0xFCu) | 0x01u); /* 80 C */
-        if (want_th != th) {
-            (void)pmic_write_reg(AXP2101_REG_THERMAL_THRES, want_th);
+    err = pmic_read_reg(AXP2101_REG_THERMAL_THRES, &th);
+    if (err != ESP_OK) {
+        goto out;
+    }
+    const uint8_t want_th = (uint8_t)((th & 0xFCu) | 0x01u); /* 80 C */
+    if (want_th != th) {
+        err = pmic_write_reg(AXP2101_REG_THERMAL_THRES, want_th);
+        if (err != ESP_OK) {
+            goto out;
         }
     }
 
     if (s_care_cv_pending) {
-        if (pmic_write_cv(s_care_enabled) == ESP_OK) {
-            s_active_cv_mv = s_care_enabled ? 4000u : 4200u;
-            s_care_cv_pending = false;
+        err = pmic_write_cv(s_care_enabled);
+        if (err != ESP_OK) {
+            goto out;
         }
+        s_active_cv_mv = s_care_enabled ? 4000u : 4200u;
     } else {
         uint8_t cv_raw = 0;
-        if (pmic_read_reg(AXP2101_REG_CV_SETTING, &cv_raw) == ESP_OK) {
-            s_active_cv_mv = pmic_cv_code_to_mv(cv_raw);
+        err = pmic_read_reg(AXP2101_REG_CV_SETTING, &cv_raw);
+        if (err != ESP_OK) {
+            goto out;
         }
+        s_active_cv_mv = pmic_cv_code_to_mv(cv_raw);
     }
 
     uint8_t chg_ctrl = 0;
-    if (pmic_read_reg(AXP2101_REG_CHARGE_GAUGE_WDT, &chg_ctrl) == ESP_OK) {
-        s_active_chg_en = (chg_ctrl & AXP2101_CELL_CHG_EN_BIT) != 0u;
-        if ((chg_ctrl & AXP2101_GAUGE_EN_BIT) == 0u) {
-            (void)pmic_write_reg(AXP2101_REG_CHARGE_GAUGE_WDT,
-                                 (uint8_t)(chg_ctrl | AXP2101_GAUGE_EN_BIT));
-        }
-    } else {
-        s_active_chg_en = true;
+    err = pmic_read_reg(AXP2101_REG_CHARGE_GAUGE_WDT, &chg_ctrl);
+    if (err != ESP_OK) {
+        goto out;
     }
-
-    power_care_publish_locked();
-    if (locked) {
-        xSemaphoreGive(s_care_i2c_lock);
+    s_active_chg_en = (chg_ctrl & AXP2101_CELL_CHG_EN_BIT) != 0u;
+    if ((chg_ctrl & AXP2101_GAUGE_EN_BIT) == 0u) {
+        err = pmic_write_reg(AXP2101_REG_CHARGE_GAUGE_WDT,
+                             (uint8_t)(chg_ctrl | AXP2101_GAUGE_EN_BIT));
+        if (err != ESP_OK) {
+            goto out;
+        }
     }
 
     /* Arm PKEY short/long IRQ latching and clear anything stale. */
     uint8_t inten2 = 0;
-    if (pmic_read_reg(AXP2101_REG_INTEN2, &inten2) == ESP_OK) {
-        (void)pmic_write_reg(AXP2101_REG_INTEN2,
-                             inten2 | AXP2101_PKEY_SHORT_BIT |
-                             AXP2101_PKEY_LONG_BIT);
+    err = pmic_read_reg(AXP2101_REG_INTEN2, &inten2);
+    if (err != ESP_OK) {
+        goto out;
     }
-    (void)pmic_write_reg(AXP2101_REG_INTSTS2, 0xFF);
+    err = pmic_write_reg(AXP2101_REG_INTEN2,
+                         inten2 | AXP2101_PKEY_SHORT_BIT | AXP2101_PKEY_LONG_BIT);
+    if (err != ESP_OK) {
+        goto out;
+    }
+    err = pmic_write_reg(AXP2101_REG_INTSTS2, 0xFF);
+    if (err != ESP_OK) {
+        goto out;
+    }
 
+    /* Only now: a failed pass leaves a saved care setting pending. */
+    s_care_cv_pending = false;
     s_ready = true;
+    power_care_publish_locked();
+out:
+    if (locked) {
+        xSemaphoreGive(s_care_i2c_lock);
+    }
+    return err;
+}
+
+/* The handle is added once and kept, also after a failure. */
+static esp_err_t power_open(void)
+{
+    if (s_dev != NULL) {
+        return ESP_OK;
+    }
+    i2c_master_bus_handle_t bus = NULL;
+    esp_err_t err = esp_board_manager_get_periph_handle("i2c_master", (void **)&bus);
+    if (err != ESP_OK || bus == NULL) {
+        return (err != ESP_OK) ? err : ESP_ERR_INVALID_STATE;
+    }
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address  = AXP2101_I2C_ADDR,
+        .scl_speed_hz    = 400000,
+    };
+    return i2c_master_bus_add_device(bus, &cfg, &s_dev);
+}
+
+static esp_err_t power_bring_up(void)
+{
+    if (s_ready) {
+        return ESP_OK;
+    }
+    esp_err_t err = power_open();
+    if (err == ESP_OK) {
+        for (int i = 0; i < POWER_BRING_UP_TRIES; ++i) {
+            err = power_bring_up_attempt();
+            if (err == ESP_OK) {
+                break;
+            }
+        }
+    }
+    if (err != ESP_OK) {
+        atomic_store(&s_unavailable, true);
+        if (!atomic_exchange(&s_warned, true)) {
+            ESP_LOGW(TAG, "AXP2101 not answering at 0x%02X (%s): power state unknown",
+                     AXP2101_I2C_ADDR, esp_err_to_name(err));
+        }
+        return err;
+    }
+    atomic_store(&s_unavailable, false);
     ESP_LOGI(TAG, "AXP2101 online (0x%02X, factory ICC=%u mA, CV=%u mV, thermal=80C)",
              AXP2101_I2C_ADDR, (unsigned)pmic_icc_code_to_ma(s_factory_icc_code),
              (unsigned)s_active_cv_mv);
     return ESP_OK;
+}
+
+bool jr_power_unavailable(void)
+{
+    return atomic_load(&s_unavailable);
 }
 
 static bool power_sample(jr_power_t *s, bool *out_adc_ok,
@@ -804,6 +866,9 @@ bool jr_power_get_battery_care(void)
 
 void jr_power_care_tick(bool usb_present, int pct, int chip_temp_c)
 {
+    if (jr_power_unavailable()) {
+        return;
+    }
     int8_t pmic_die_c = AXP2101_DIE_TEMP_INVALID;
     if (s_snap_lock != NULL &&
         xSemaphoreTake(s_snap_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
@@ -893,10 +958,14 @@ void jr_power_care_status(jr_power_care_status_t *out)
         xSemaphoreTake(s_snap_lock, pdMS_TO_TICKS(20)) != pdTRUE) {
         return;
     }
-    *out = s_care_pub;
-    out->pmic_die_c = s_adc_die_c;
-    out->vbus_mv = s_adc_vbus_mv;
-    out->vsys_mv = s_adc_vsys_mv;
+    if (jr_power_unavailable()) {
+        out->enabled = s_care_pub.enabled;   /* saved preference, not a reading */
+    } else {
+        *out = s_care_pub;
+        out->pmic_die_c = s_adc_die_c;
+        out->vbus_mv = s_adc_vbus_mv;
+        out->vsys_mv = s_adc_vsys_mv;
+    }
     xSemaphoreGive(s_snap_lock);
 }
 

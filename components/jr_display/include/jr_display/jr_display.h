@@ -859,6 +859,9 @@ void jr_display_ota_set(jr_display_ota_state_t state, uint8_t percent,
 void jr_display_power_set(uint8_t percent, uint16_t millivolts,
                           bool usb_present, bool charging);
 
+/* The power chip does not answer: STATUS says unknown, not "no battery". */
+void jr_display_power_unknown_set(void);
+
 /* Live power/charging telemetry for Nightstand & Cortex STATUS (lock-free). */
 void jr_display_power_info_set(bool care_enabled, bool care_holding,
                                int32_t eta_min, int16_t rate_pct_x10_hr,
