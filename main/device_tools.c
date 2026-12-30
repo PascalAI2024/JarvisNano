@@ -1667,6 +1667,13 @@ bool device_try_local_tool(const jr_command_t *cmd)
         } else {
             strlcpy(pmic_c_str, "null", sizeof pmic_c_str);
         }
+        /* null, not false or zero, when the power chip does not answer. */
+        const bool pk = !jr_power_unavailable();
+        char rate_str[16] = "null";
+        if (pk) {
+            snprintf(rate_str, sizeof rate_str, "%.1f",
+                     (double)ana.rate_pct_x10_hr / 10.0);
+        }
         /* Read counters only. A fresh screenshot would wake the compositor
          * and wait for frame completion on the voice task. */
         jr_display_diag_t display = {0};
@@ -1680,7 +1687,7 @@ bool device_try_local_tool(const jr_command_t *cmd)
         const int written = snprintf(out, cap,
             "{\"battery_pct\":%d,\"charging\":%s,\"usb\":%s,"
             "\"care_enabled\":%s,\"care_holding\":%s,\"pmic_die_c\":%s,"
-            "\"eta_min\":%d,\"rate_pct_hr\":%.1f,"
+            "\"eta_min\":%d,\"rate_pct_hr\":%s,"
             "\"wifi_rssi\":%d,\"chip_temp_c\":%d,\"volume\":%d,"
             "\"brightness\":%u,\"watch_style\":\"%s\",\"character\":\"%s\",\"screen\":\"%s\","
             "\"desk_mode\":\"%s\",\"muted\":%s,\"hbm\":%s,\"holo\":%s,\"ui_sounds\":%s,"
@@ -1689,13 +1696,13 @@ bool device_try_local_tool(const jr_command_t *cmd)
             "\"tools\":%u,\"show_expression\":%s,"
             "\"heap\":%u,\"largest_block\":%u}",
             batt_pct,
-            (have_bat && bat.charging) ? "true" : "false",
-            (have_bat && bat.usb_present) ? "true" : "false",
-            care.enabled ? "true" : "false",
-            care.holding ? "true" : "false",
+            !pk ? "null" : (have_bat && bat.charging) ? "true" : "false",
+            !pk ? "null" : (have_bat && bat.usb_present) ? "true" : "false",
+            !pk ? "null" : care.enabled ? "true" : "false",
+            !pk ? "null" : care.holding ? "true" : "false",
             pmic_c_str,
             (int)eta_min,
-            (double)ana.rate_pct_x10_hr / 10.0,
+            rate_str,
             have_net ? (int)net.rssi : 0,
             have_temp ? (int)lroundf(temp_c) : 0,
             s_out_vol,

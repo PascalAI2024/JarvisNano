@@ -1,0 +1,269 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* The whole production jr_power.c against a fake AXP2101 register file. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "jr_power/jr_power.h"
+
+#include "__PRODUCTION_SOURCE__"
+
+#ifdef NO_UNAVAILABLE   /* a driver from before jr_power_unavailable() */
+bool jr_power_unavailable(void) { return false; }
+#endif
+
+/* ---- fake chip and ports ------------------------------------------------ */
+static uint8_t regs[256];
+static char trace[256][12];
+static unsigned transactions, writes, fail_from, fail_only, tasks, warnings, online;
+static int held;
+static char last_online[160];
+
+static bool failing(void)
+{
+    return (fail_from && transactions >= fail_from) || transactions == fail_only;
+}
+static void note(const char *fmt, unsigned a, unsigned b)
+{
+    if (transactions < 256) snprintf(trace[transactions], sizeof trace[0], fmt, a, b);
+    ++transactions;
+}
+esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t d, const uint8_t *w, size_t wn,
+                                      uint8_t *r, size_t rn, int ms)
+{
+    (void)d; (void)ms;
+    if (wn != 1 || rn != 1) note("R%02X/%u", w[0], (unsigned)rn);
+    else note("R%02X", w[0], 0);
+    if (failing()) return ESP_FAIL;
+    memcpy(r, regs + w[0], rn);
+    return ESP_OK;
+}
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t d, const uint8_t *w, size_t n, int ms)
+{
+    (void)d; (void)ms;
+    if (n != 2) abort();
+    note("W%02X=%02X", w[0], w[1]);
+    ++writes;
+    if (failing()) return ESP_FAIL;
+    regs[w[0]] = w[1];
+    return ESP_OK;
+}
+static unsigned devices_added;
+esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t b, const i2c_device_config_t *c,
+                                    i2c_master_dev_handle_t *out)
+{
+    (void)b; (void)c;
+    ++devices_added;
+    *out = (i2c_master_dev_handle_t)regs;
+    return ESP_OK;
+}
+esp_err_t esp_board_manager_get_periph_handle(const char *name, void **out)
+{ (void)name; *out = regs; return ESP_OK; }
+const char *esp_err_to_name(esp_err_t e) { return e == ESP_OK ? "ESP_OK" : "ESP_FAIL"; }
+int64_t esp_timer_get_time(void) { return 1000000; }
+void *heap_caps_malloc(size_t n, unsigned caps) { (void)caps; return malloc(n); }
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *b) { return b; }
+int xSemaphoreTake(SemaphoreHandle_t s, TickType_t t) { (void)s; (void)t; ++held; return pdTRUE; }
+int xSemaphoreGive(SemaphoreHandle_t s) { (void)s; --held; return pdTRUE; }
+BaseType_t xTaskCreate(void (*fn)(void *), const char *name, unsigned stack, void *arg,
+                       unsigned prio, TaskHandle_t *out)
+{
+    (void)fn; (void)name; (void)stack; (void)arg; (void)prio;
+    ++tasks;
+    *out = regs;
+    return pdPASS;
+}
+void vTaskDelay(TickType_t t) { (void)t; }
+void vTaskDelete(TaskHandle_t t) { (void)t; }
+void vTaskDeleteWithCaps(TaskHandle_t t) { (void)t; }
+void fake_log(char level, const char *tag, const char *fmt, ...)
+{
+    (void)tag;
+    char line[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (level == 'W' || level == 'E') ++warnings;
+    if (strncmp(line, "AXP2101 online", 14) == 0) {
+        ++online;
+        snprintf(last_online, sizeof last_online, "%s", line);
+    }
+}
+
+/* ---- checks -------------------------------------------------------------- */
+static unsigned checks, failures;
+static const char *scenario;
+#define CHECK(c, what) do { ++checks; if (!(c)) { ++failures; \
+    printf("FAIL %s: %s\n", scenario, what); } } while (0)
+
+/* 0x30 0x68 0x62 0x65 0x64 0x18 0x41 */
+static void chip(char which)
+{
+    static const uint8_t at[7] = {0x30, 0x68, 0x62, 0x65, 0x64, 0x18, 0x41};
+    static const uint8_t dirty[7] = {0x03, 0x00, 0x0A, 0x02, 0x03, 0x02, 0x00};
+    static const uint8_t clean[7] = {0x1D, 0x01, 0x08, 0x01, 0x03, 0x0A, 0x0C};
+    for (int i = 0; i < 7; ++i) regs[at[i]] = which == 'b' ? clean[i] : dirty[i];
+}
+
+static const char *const seq_a[] = {"R30", "W30=1D", "R68", "W68=01", "R62", "R65", "W65=01",
+    "R64", "R18", "W18=0A", "R41", "W41=0C", "W49=FF", NULL};
+static const char *const seq_b[] = {"R30", "R68", "R62", "R65", "R64", "R18", "R41",
+    "W41=0C", "W49=FF", NULL};
+static const char *const seq_c[] = {"R30", "W30=1D", "R68", "W68=01", "R62", "R65", "W65=01",
+    "R64", "W64=01", "R18", "W18=0A", "R41", "W41=0C", "W49=FF", NULL};
+
+static const char *const *sequence(char which)
+{ return which == 'a' ? seq_a : which == 'b' ? seq_b : seq_c; }
+static unsigned length(const char *const *s) { unsigned n = 0; while (s[n]) ++n; return n; }
+
+static void setup(char which)
+{
+    chip(which);
+    if (which == 'c') {
+        CHECK(jr_power_set_battery_care(true) == ESP_ERR_INVALID_STATE, "care saved before start");
+        CHECK(transactions == 0, "saving care does no I2C");
+    }
+}
+
+/* trace[from..] is the first `n` entries of the sequence */
+static bool traced(unsigned from, const char *const *s, unsigned n)
+{
+    for (unsigned i = 0; i < n; ++i) {
+        if (from + i >= transactions || strcmp(trace[from + i], s[i])) return false;
+    }
+    return true;
+}
+
+static void check_online(char which)
+{
+    CHECK(online == 1, "one online line");
+    CHECK(tasks == 1, "sampler created");
+    CHECK(!jr_power_unavailable(), "not marked unavailable");
+    CHECK(held == 0, "every lock released");
+    CHECK(strstr(last_online, which == 'c' ? "CV=4000" : "CV=4200") != NULL, "CV in online line");
+    CHECK(regs[0x64] == (which == 'c' ? 0x01 : 0x03), "CV register");
+    CHECK(regs[0x30] == 0x1D && (regs[0x68] & 1) && (regs[0x18] & 8) && regs[0x41] == 0x0C,
+          "chip configured");
+}
+
+static void present(char which)
+{
+    setup(which);
+    CHECK(jr_power_start() == ESP_OK, "start succeeds");
+    CHECK(transactions == length(sequence(which)), "transaction count");
+    CHECK(traced(0, sequence(which), length(sequence(which))), "exact transaction list");
+    CHECK(warnings == 0, "no warning");
+    CHECK(devices_added == 1, "one device handle");
+    check_online(which);
+    jr_power_care_status_t care;
+    jr_power_care_status(&care);
+    CHECK(care.cv_mv == (which == 'c' ? 4000 : 4200) && care.icc_ma > 0, "care published");
+}
+
+static void check_unknown(bool enabled)
+{
+    jr_power_t p;
+    jr_power_charge_t charge;
+    jr_power_care_status_t care;
+    jr_probe_pmic_t probe;
+    CHECK(jr_power_read(&p) != ESP_OK && p.percent == 0xFF && !p.present, "read has no sample");
+    CHECK(jr_power_charge_read(&charge) != ESP_OK, "charge read has no sample");
+    jr_power_care_status(&care);
+    CHECK(care.enabled == enabled, "care preference kept");
+    CHECK(care.cv_mv == 0 && care.icc_ma == 0 && care.factory_icc_ma == 0 &&
+          care.vbus_mv == 0 && care.vsys_mv == 0 && !care.holding &&
+          !care.thermal_throttle && !care.thermal_pause && care.pmic_die_c == -128,
+          "care status unknown");
+    jr_power_probe(&probe);
+    CHECK(!probe.ok, "probe not ok");
+}
+
+static void missing(void)
+{
+    scenario = "missing chip";
+    chip('a');
+    fail_from = 1;
+    for (int i = 0; i < 5; ++i) CHECK(jr_power_start() != ESP_OK, "start fails");
+    CHECK(jr_power_unavailable(), "marked unavailable");
+    CHECK(online == 0, "no online line");
+    CHECK(writes == 0, "no writes at all");
+    CHECK(warnings == 1, "exactly one warning after five calls");
+    CHECK(tasks == 0, "no sampler task");
+    CHECK(devices_added == 1, "handle added once");
+    CHECK(held == 0, "every lock released");
+    check_unknown(false);
+    CHECK(jr_power_set_battery_care(true) != ESP_OK, "care set reports an error");
+    check_unknown(true);
+    const unsigned before = transactions;
+    jr_power_care_tick(true, 90, 70);
+    CHECK(transactions == before, "care tick does no I2C");
+    jr_power_care_status_t care;
+    jr_power_care_status(&care);
+    CHECK(!care.holding && !care.thermal_pause, "care tick changes nothing");
+}
+
+/* The bus dies at transaction n and stays dead; later the chip comes back. */
+static void halfway(char which, unsigned n)
+{
+    const char *const *s = sequence(which);
+    setup(which);
+    fail_from = n;
+    CHECK(jr_power_start() != ESP_OK, "start fails");
+    CHECK(online == 0 && tasks == 0, "not online");
+    CHECK(warnings == 1, "one warning");
+    CHECK(jr_power_unavailable(), "marked unavailable");
+    CHECK(held == 0, "every lock released");
+    /* first attempt stops at n; the two retries die on their first read */
+    CHECK(transactions == n + 2 && traced(0, s, n) && traced(n, s, 1) && traced(n + 1, s, 1),
+          "nothing sent after a failure");
+    check_unknown(which == 'c');
+    CHECK(jr_power_start() != ESP_OK && warnings == 1, "still one warning");
+    fail_from = 0;
+    CHECK(jr_power_start() == ESP_OK, "recovers");
+    CHECK(warnings == 1, "recovery adds no warning");
+    check_online(which);
+}
+
+static void glitch(char which, unsigned n)
+{
+    setup(which);
+    fail_only = n;
+    CHECK(jr_power_start() == ESP_OK, "one glitch still ends online");
+    CHECK(transactions > n, "retried");
+    CHECK(warnings == 0, "no warning");
+    check_online(which);
+}
+
+static void later(void)
+{
+    scenario = "chip appears later";
+    chip('a');
+    fail_from = 1;
+    CHECK(jr_power_start() != ESP_OK, "absent at first");
+    fail_from = 0;
+    const unsigned from = transactions;
+    CHECK(jr_power_start() == ESP_OK, "goes online");
+    CHECK(transactions == from + length(seq_a) && traced(from, seq_a, length(seq_a)),
+          "normal bring-up sequence");
+    CHECK(warnings == 1 && devices_added == 1, "one warning, one handle");
+    check_online('a');
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 4) return 2;
+    const char which = argv[2][0];
+    const unsigned n = (unsigned)strtoul(argv[3], NULL, 10);
+    static char name[48];
+    snprintf(name, sizeof name, "%s %c%s%.0u", argv[1], which, n ? " at " : "", n);
+    scenario = name;
+    if (!strcmp(argv[1], "present")) present(which);
+    else if (!strcmp(argv[1], "missing")) missing();
+    else if (!strcmp(argv[1], "halfway")) halfway(which, n);
+    else if (!strcmp(argv[1], "glitch")) glitch(which, n);
+    else if (!strcmp(argv[1], "later")) later();
+    else return 2;
+    printf("checks=%u failures=%u\n", checks, failures);
+    return failures != 0;
+}

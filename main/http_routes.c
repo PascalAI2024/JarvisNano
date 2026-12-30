@@ -3053,6 +3053,21 @@ static esp_err_t power_care_post_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* Power values are null, not zero or false, when the power chip does not answer. */
+static const char *power_bool(bool known, bool v)
+{
+    return !known ? "null" : v ? "true" : "false";
+}
+
+static const char *power_num(char out[16], bool known, double v, int decimals)
+{
+    if (!known) {
+        return "null";
+    }
+    snprintf(out, 16, "%.*f", decimals, v);
+    return out;
+}
+
 static esp_err_t sensors_handler(httpd_req_t *req)
 {
     http_note_activity();
@@ -3077,6 +3092,8 @@ static esp_err_t sensors_handler(httpd_req_t *req)
     } else {
         strlcpy(pmic_die_str, "null", sizeof pmic_die_str);
     }
+    const bool pk = !jr_power_unavailable();
+    char num[10][16];
 
     char body[1536];
     int n = snprintf(body, sizeof body,
@@ -3087,17 +3104,17 @@ static esp_err_t sensors_handler(httpd_req_t *req)
         "\"motion_mg\":%.1f,\"moving\":%s,\"shake\":%s,"
         "\"sample_seq\":%u,\"age_ms\":%u},"
         "\"battery\":{\"available\":%s,\"present\":%s,\"charging\":%s,"
-        "\"usb_present\":%s,\"percent\":%d,\"millivolts\":%u,"
+        "\"usb_present\":%s,\"percent\":%d,\"millivolts\":%s,"
         "\"sample_seq\":%u,\"age_ms\":%u},"
-        "\"pmic_die_c\":%s,\"vbus_mv\":%u,\"vsys_mv\":%u,"
+        "\"pmic_die_c\":%s,\"vbus_mv\":%s,\"vsys_mv\":%s,"
         "\"pmic_i2c_err\":%u,\"imu_i2c_err\":%u,"
         "\"power_care\":{\"enabled\":%s,\"holding\":%s,"
         "\"thermal_throttle\":%s,\"thermal_pause\":%s,"
-        "\"cv_mv\":%u,\"icc_ma\":%u},"
-        "\"battery_analytics\":{\"rate_valid\":%s,\"rate_pct_hr\":%.1f,"
-        "\"mv_per_hr\":%d,\"eta_empty_min\":%d,\"eta_full_min\":%d,"
-        "\"sag_mv\":%u,\"chip_c_max\":%d,\"pmic_c_max\":%d,"
-        "\"time_on_bat_s\":%u,\"time_on_usb_s\":%u}}",
+        "\"cv_mv\":%s,\"icc_ma\":%s},"
+        "\"battery_analytics\":{\"rate_valid\":%s,\"rate_pct_hr\":%s,"
+        "\"mv_per_hr\":%s,\"eta_empty_min\":%d,\"eta_full_min\":%d,"
+        "\"sag_mv\":%s,\"chip_c_max\":%d,\"pmic_c_max\":%d,"
+        "\"time_on_bat_s\":%s,\"time_on_usb_s\":%s}}",
         have_imu ? "true" : "false",
         imu.present ? "true" : "false",
         (unsigned)imu.i2c_addr,
@@ -3110,33 +3127,33 @@ static esp_err_t sensors_handler(httpd_req_t *req)
         imu.shake ? "true" : "false",
         (unsigned)imu.sample_seq, (unsigned)imu.age_ms,
         have_bat ? "true" : "false",
-        bat.present ? "true" : "false",
-        bat.charging ? "true" : "false",
-        bat.usb_present ? "true" : "false",
+        power_bool(pk, bat.present),
+        power_bool(pk, bat.charging),
+        power_bool(pk, bat.usb_present),
         bat.percent == 0xFF ? -1 : (int)bat.percent,
-        (unsigned)bat.millivolts,
+        power_num(num[0], pk, bat.millivolts, 0),
         (unsigned)bat.sample_seq, (unsigned)bat.age_ms,
         pmic_die_str,
-        (unsigned)care.vbus_mv,
-        (unsigned)care.vsys_mv,
+        power_num(num[1], pk, care.vbus_mv, 0),
+        power_num(num[2], pk, care.vsys_mv, 0),
         (unsigned)jr_power_i2c_errors(),
         (unsigned)jr_imu_i2c_errors(),
-        care.enabled ? "true" : "false",
-        care.holding ? "true" : "false",
-        care.thermal_throttle ? "true" : "false",
-        care.thermal_pause ? "true" : "false",
-        (unsigned)care.cv_mv,
-        (unsigned)care.icc_ma,
+        power_bool(pk, care.enabled),
+        power_bool(pk, care.holding),
+        power_bool(pk, care.thermal_throttle),
+        power_bool(pk, care.thermal_pause),
+        power_num(num[3], pk, care.cv_mv, 0),
+        power_num(num[4], pk, care.icc_ma, 0),
         ana.rate_valid ? "true" : "false",
-        (double)ana.rate_pct_x10_hr / 10.0,
-        (int)ana.mv_per_hr,
+        power_num(num[5], pk, (double)ana.rate_pct_x10_hr / 10.0, 1),
+        power_num(num[6], pk, ana.mv_per_hr, 0),
         (int)ana.eta_empty_min,
         (int)ana.eta_full_min,
-        (unsigned)ana.sag_mv,
+        power_num(num[7], pk, ana.sag_mv, 0),
         (int)ana.chip_c_max,
         (int)ana.pmic_c_max,
-        (unsigned)ana.time_on_bat_s,
-        (unsigned)ana.time_on_usb_s);
+        power_num(num[8], pk, ana.time_on_bat_s, 0),
+        power_num(num[9], pk, ana.time_on_usb_s, 0));
     if (n < 0 || (size_t)n >= sizeof body) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                             "sensor status encoding failed");
@@ -5153,14 +5170,16 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
             app_power_analytics_get(&ana);
             const int32_t care_eta_min = (have_bat && bat.usb_present)
                 ? ana.eta_full_min : ana.eta_empty_min;
+            const bool pk = !jr_power_unavailable();
+            char mv_num[16], rate_num[16];
             n = snprintf(body + used, COCKPIT_BODY_CAP - used,
                 "]},\"weather\":{\"ok\":%s,\"temp_f\":%d,\"hi_f\":%d,"
                 "\"lo_f\":%d,\"cond\":\"%s\",\"rain_pct\":%u,\"age_s\":%u,"
                 "\"sun_rise_min\":%d,\"sun_set_min\":%d},"
-                "\"power\":{\"percent\":%d,\"mv\":%u,\"charging\":%s,"
+                "\"power\":{\"percent\":%d,\"mv\":%s,\"charging\":%s,"
                 "\"usb\":%s,\"chip_c\":%d,\"cpu_mhz\":%d},"
                 "\"power_care\":{\"enabled\":%s,\"holding\":%s,"
-                "\"eta_min\":%d,\"rate_pct_hr\":%.1f,"
+                "\"eta_min\":%d,\"rate_pct_hr\":%s,"
                 "\"pmic_die_c\":%d,\"thermal_throttle\":%s,\"thermal_pause\":%s},"
                 "\"operator\":{\"active\":%s,\"mode\":\"%s\",\"owner\":\"%s\",\"ttl_ms\":%u},"
                 "\"brain\":{\"voice_route\":\"%s\","
@@ -5179,18 +5198,18 @@ static esp_err_t cockpit_handler(httpd_req_t *req)
                 (unsigned)wx_age_s,
                 (int)s_wx_sun_rise_min, (int)s_wx_sun_set_min,
                 (have_bat && bat.percent <= 100U) ? (int)bat.percent : -1,
-                have_bat ? (unsigned)bat.millivolts : 0U,
-                (have_bat && bat.charging) ? "true" : "false",
-                (have_bat && bat.usb_present) ? "true" : "false",
+                power_num(mv_num, pk, have_bat ? bat.millivolts : 0U, 0),
+                power_bool(pk, have_bat && bat.charging),
+                power_bool(pk, have_bat && bat.usb_present),
                 have_chip ? (int)lroundf(chip_c) : 0,
                 atomic_load(&s_cpu_mhz),
-                care.enabled ? "true" : "false",
-                care.holding ? "true" : "false",
+                power_bool(pk, care.enabled),
+                power_bool(pk, care.holding),
                 (int)care_eta_min,
-                (double)ana.rate_pct_x10_hr / 10.0,
+                power_num(rate_num, pk, (double)ana.rate_pct_x10_hr / 10.0, 1),
                 (int)care.pmic_die_c,
-                care.thermal_throttle ? "true" : "false",
-                care.thermal_pause ? "true" : "false",
+                power_bool(pk, care.thermal_throttle),
+                power_bool(pk, care.thermal_pause),
                 op_active ? "true" : "false",
                 operator_owner_name(op_owner),
                 op_owner == OPERATOR_OWNER_NONE

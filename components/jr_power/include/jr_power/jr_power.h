@@ -65,9 +65,14 @@ void jr_power_pkey_take(uint32_t *out_short, uint32_t *out_long);
  *
  * Lazily acquires the shared bus and AXP2101 handle, enables the battery ADC
  * channel and presence detection, then spawns a 1 Hz battery sampler. Safe to call
- * twice. Never fatal: on failure the device reports present=false.
+ * twice. Never fatal: if the chip does not answer it returns an error, no sampler
+ * runs, jr_power_read() has no sample, and a later call tries again.
  */
 esp_err_t jr_power_start(void);
+
+/** @brief True after a bring-up was tried and failed: power state is unknown.
+ *         False before any attempt and once one succeeds. Lock-free. */
+bool jr_power_unavailable(void);
 
 /** @brief Suspend sampling (Phase 5 power moods). */
 void jr_power_stop(void);

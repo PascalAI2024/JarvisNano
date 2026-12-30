@@ -27,6 +27,7 @@
 #   jr_display_quiet_vendor_tests components/jr_display/tests pinned playback and frame retry
 #   jr_main_shell_tests       main/tests/                   production input routing
 #   jr_charge_http_tests      main/tests/                   actual paired charge handler
+#   jr_power_json_tests       main/tests/                   power JSON, unavailable vs present
 #   jr_display_http_tests     main/tests/                   actual transfer timing JSON
 #   jr_crash_http_tests       main/tests/                   crash JSON and flash map limits
 #   jr_aquarium_http_tests    main/tests/                   paired feeding and mirror coordinates
@@ -38,6 +39,7 @@
 #   jr_voice_expression_tests main/tests/                   local voice reactions
 #   jr_board_gate_tests       main/tests/                   no gateway key, no board poll
 #   jr_imu_wom_tests          components/jr_imu/tests       actual command/arming handshake
+#   jr_power_bring_up_tests   components/jr_power/tests     whole PMIC driver, fake register file
 #   jr_probe_board_json_tests components/jr_probe/tests     the board probe's JSON, real encoder
 #   jr_host_tests             host/                         jr_core + jr_dsp + jr_transport
 #   jr_tools_template_tests   components/jr_tools/host      the generated JS template
@@ -210,6 +212,7 @@ run_c_suites() {
     run_main_shell_suite
     run_charge_http_suite
     run_production_python_c_suite jr_display_http_tests main/tests/test_display_http.py
+    run_production_python_c_suite jr_power_json_tests main/tests/test_power_json.py
     run_production_python_c_suite jr_crash_http_tests main/tests/test_crash_http.py
     run_production_python_c_suite jr_aquarium_http_tests main/tests/test_aquarium_http.py
     run_production_python_c_suite jr_companion_main_tests main/tests/test_companion_main.py
@@ -223,6 +226,7 @@ run_c_suites() {
     run_production_python_c_suite jr_touch_gestures_tests components/jr_hal/tests/test_touch_gestures.py
     run_production_python_c_suite jr_board_gate_tests main/tests/test_board_gate.py
     run_production_python_c_suite jr_imu_wom_tests components/jr_imu/tests/test_wom.py
+    run_production_python_c_suite jr_power_bring_up_tests components/jr_power/tests/test_bring_up.py
     run_production_python_c_suite jr_probe_board_json_tests components/jr_probe/tests/test_board_json.py
     run_cmake_suite "$ROOT/host" "$ROOT/host/build" jr_host_tests "$ROOT/host/build/jr_host_tests"
     run_ctest_suite "$ROOT/components/jr_tools/host" "$ROOT/build-tools-host" jr_tools_template_tests

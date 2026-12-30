@@ -59,6 +59,8 @@ static void jr_display_rest_set(jr_display_rest_mode_t m, bool u, bool n) {
 static int64_t esp_timer_get_time(void) { return (int64_t)now_ms * 1000; }
 static int esp_sleep_get_wakeup_cause(void) { return wake_cause; }
 static int jr_power_read(jr_power_t *out) { *out = power; return power_error; }
+static bool jr_power_unavailable(void) { return false; }
+static void jr_display_power_unknown_set(void) { power_percent = UINT8_MAX; }
 static void jr_display_set_hud_env(uint8_t pct, bool charging, bool privacy,
                                    float roll, float pitch) {
     (void)charging; (void)roll; (void)pitch; env_percent = pct; env_privacy = privacy;

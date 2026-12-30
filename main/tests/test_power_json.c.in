@@ -1,0 +1,155 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Production power serializers: GET /api/sensors, the cockpit's power tail and
+ * the device_status tool. Only the ports are faked. */
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "jr_imu/jr_imu.h"
+#include "jr_power/jr_power.h"
+
+typedef struct { int unused; } httpd_req_t;
+#define HTTPD_500_INTERNAL_SERVER_ERROR 500
+static int mode;   /* 0 chip answers, 1 no sample yet, 2 chip unavailable */
+static char response[4096];
+
+bool jr_power_unavailable(void) { return mode == 2; }
+esp_err_t jr_power_start(void) { return mode == 2 ? ESP_FAIL : ESP_OK; }
+esp_err_t jr_power_read(jr_power_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->percent = 0xFF;
+    if (mode != 0) return ESP_ERR_INVALID_STATE;
+    *out = (jr_power_t){ .present = true, .charging = true, .usb_present = true,
+        .percent = 74, .millivolts = 4020, .sample_seq = 9, .age_ms = 120 };
+    return ESP_OK;
+}
+void jr_power_care_status(jr_power_care_status_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->enabled = true;
+    out->pmic_die_c = -128;
+    if (mode == 2) return;
+    out->cv_mv = 4000; out->icc_ma = 400; out->factory_icc_ma = 400;
+    if (mode == 0) {
+        out->holding = true; out->thermal_throttle = true;
+        out->pmic_die_c = 41; out->vbus_mv = 5010; out->vsys_mv = 4400;
+    }
+}
+uint32_t jr_power_i2c_errors(void) { return 3; }
+void app_power_analytics_get(jr_power_analytics_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->eta_empty_min = out->eta_full_min = -1;
+    out->chip_c_max = out->pmic_c_max = -128;
+    if (mode != 0) return;
+    out->rate_valid = true; out->rate_pct_x10_hr = -125; out->mv_per_hr = -40;
+    out->eta_full_min = 33; out->sag_mv = 12; out->chip_c_max = 50;
+    out->pmic_c_max = 42; out->time_on_bat_s = 70; out->time_on_usb_s = 4000000000u;
+}
+static void http_note_activity(void) {}
+static size_t strlcpy_(char *d, const char *s, size_t n)
+{ snprintf(d, n, "%s", s); return strlen(s); }
+#define strlcpy strlcpy_
+esp_err_t jr_imu_start(void) { return ESP_OK; }
+esp_err_t jr_imu_read(jr_imu_t *out) { memset(out, 0, sizeof *out); return ESP_FAIL; }
+uint32_t jr_imu_i2c_errors(void) { return 0; }
+static esp_err_t httpd_resp_send_err(httpd_req_t *r, int e, const char *s)
+{ (void)r; (void)e; (void)s; abort(); }
+static esp_err_t httpd_resp_set_type(httpd_req_t *r, const char *s) { (void)r; (void)s; return ESP_OK; }
+static esp_err_t httpd_resp_set_hdr(httpd_req_t *r, const char *n, const char *s)
+{ (void)r; (void)n; (void)s; return ESP_OK; }
+static esp_err_t httpd_resp_send(httpd_req_t *r, const char *s, size_t n)
+{ (void)r; if (n >= sizeof response) abort(); memcpy(response, s, n); response[n] = 0; return ESP_OK; }
+
+__SENSORS__
+
+/* ---- cockpit: the statements that format weather .. spectrum ------------- */
+#define COCKPIT_BODY_CAP 4096
+typedef int operator_mode_owner_t;
+#define OPERATOR_OWNER_NONE 0
+static struct { bool valid; int temp_f, hi_f, lo_f; char condition[8]; int rain_pct; } s_weather;
+static int s_wx_sun_rise_min, s_wx_sun_set_min;
+static _Atomic int s_cpu_mhz = 240;
+static _Atomic uint32_t s_operator_lease_until_ms;
+static _Atomic int s_operator_mode_owner;
+static struct { bool active; struct { int kind; char title[8]; } view; } brain_surface;
+static void jr_audio_get_spectrum(uint8_t *s) { memset(s, 0, 16); }
+static bool operator_mode_active(uint32_t now) { (void)now; return false; }
+static const char *operator_owner_name(int o) { (void)o; return "none"; }
+static const char *brain_surface_kind_name(int k) { (void)k; return "none"; }
+
+static void cockpit(void)
+{
+    char body[COCKPIT_BODY_CAP];
+    size_t used = 0;
+    int n;
+    const uint32_t now = 1, wx_age_s = 0, surface_ttl_ms = 0;
+    const uint32_t brain_inbox_next = 1, brain_event_cursor = 2;
+    const char *voice_route = "device";
+    const bool desk_connected = false, have_chip = true;
+    const float chip_c = 52.0f;
+    jr_power_t bat = {0};
+    const bool have_bat = jr_power_read(&bat) == ESP_OK && bat.present;
+__COCKPIT__
+    if (n < 0 || (size_t)n >= COCKPIT_BODY_CAP - used) abort();
+    printf("{\"a\":{\"b\":[%s\n", body);
+}
+
+/* ---- device_status tool --------------------------------------------------- */
+typedef struct { bool sta_connected; int rssi; } jr_net_status_t;
+typedef struct { int mode; } desk_mode_snap_t;
+typedef struct { unsigned actual_fps, render_frame_us, flush_errors; } jr_display_diag_t;
+typedef struct { int status; } local_tool_result_t;
+#define JR_TOOL_STATUS_INTERNAL_ERROR 1
+#define MALLOC_CAP_INTERNAL 1u
+#define MALLOC_CAP_8BIT 2u
+#define pdTRUE 1
+static _Atomic bool s_voice_privacy_paused, s_ui_sounds;
+static bool s_flip_muted;
+static void *s_brain_lock;
+static int s_out_vol = 50, s_timers;
+static unsigned s_brightness_cap = 80;
+static int jr_net_get_status(jr_net_status_t *n) { memset(n, 0, sizeof *n); return ESP_FAIL; }
+static bool device_chip_temp_c(float *c) { *c = 52.0f; return true; }
+static void desk_mode_snapshot(desk_mode_snap_t *d) { d->mode = 0; }
+static void jr_display_get_diag(jr_display_diag_t *d) { memset(d, 0, sizeof *d); }
+static int xSemaphoreTake(void *s, int t) { (void)s; (void)t; return 0; }
+static void xSemaphoreGive(void *s) { (void)s; }
+static bool voice_expression_available(uint32_t now) { (void)now; return false; }
+static int jr_display_watch_style(void) { return 0; }
+static int jr_display_character(void) { return 0; }
+static const char *jr_display_watch_style_name(int v) { (void)v; return "dress"; }
+static const char *jr_display_character_name(int v) { (void)v; return "iris"; }
+static const char *voice_glass_view(void) { return "jarvis"; }
+static const char *desk_mode_api_name(int m) { (void)m; return "off"; }
+static bool jr_display_get_hbm(void) { return false; }
+static bool jr_display_holo_get(void) { return false; }
+static unsigned jr_timer_active_count(const int *t) { (void)t; return 0; }
+static int device_declared_tools(void) { return 1; }
+static unsigned heap_caps_get_free_size(uint32_t c) { (void)c; return 1000; }
+static unsigned heap_caps_get_largest_free_block(uint32_t c) { (void)c; return 500; }
+
+static void device_status(void)
+{
+    char out[2048];
+    const size_t cap = sizeof out;
+    const uint32_t now_ms = 5000;
+    local_tool_result_t result = {0}, *slot = &result;
+__DEVICE_STATUS__
+    if (slot->status) abort();
+    puts(out);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    mode = atoi(argv[1]);
+    httpd_req_t req = {0};
+    if (sensors_handler(&req) != ESP_OK) return 1;
+    puts(response);
+    cockpit();
+    device_status();
+    return 0;
+}
