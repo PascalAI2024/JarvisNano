@@ -1,0 +1,41 @@
+name: Firmware boot
+
+# Builds the release image and starts it in a simulator (docs/SIMULATORS.md):
+# once on the board model, once with the chips missing. No path filters: a
+# change anywhere in the repository can stop the firmware from starting.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    name: Release image starts in esp32sim
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the release firmware
+        run: ./scripts/build-v5.sh
+      - name: Check the flash manifest and image sizes
+        run: ./scripts/smoke-build.sh
+      - name: Start the image, with and without its chips
+        run: ./scripts/sim-boot-check.sh
+      - name: Upload logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-boot
+          # Never the firmware itself.
+          path: |
+            build/sim/*.log
+            build/sim/*.png
+          if-no-files-found: warn
+          retention-days: 7
